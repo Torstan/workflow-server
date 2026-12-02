@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go Workflow V12 · 当前实现架构</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23132031'/%3E%3Cpath d='M16 8v8m0 0H8v8m8-8h8v8' fill='none' stroke='%23ffb547' stroke-width='2'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f2f6fa; --surface: #fff; --border: #d6e0ea; --outline: #727f8e;
+    --ink: #0f1a26; --muted: #4d6074; --main: #a34700; --worker: #145f99; --notice: #1c7443;
+    --accent-bg: #fff4e8;
+    --sans: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "IBM Plex Mono", "SFMono-Regular", Consolas, "PingFang SC", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1520; --surface: #132031; --border: #22324a; --outline: #657692;
+      --ink: #e3ecf5; --muted: #a1b4ca; --main: #ffb547; --worker: #7cc0f0; --notice: #6fd3a0;
+      --accent-bg: #33291f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { font-size: 17px; scroll-padding-top: 5rem; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 1rem/1.55 var(--sans); }
+  main, .nav-inner { width: min(64rem, calc(100% - 3rem)); margin-inline: auto; }
+  main { padding-block: 1.5rem 4.5rem; }
+  nav { position: sticky; top: 0; z-index: 2; background: var(--surface); border-bottom: 1px solid var(--border); }
+  .nav-inner { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; align-items: center; padding-block: .75rem; }
+  .nav-inner a { color: var(--muted); font-size: .875rem; text-decoration: none; white-space: nowrap; }
+  .nav-inner a:first-child { color: var(--ink); font-weight: 600; }
+  a { color: var(--worker); text-underline-offset: .19em; overflow-wrap: anywhere; }
+  a:hover, .nav-inner a:hover { color: var(--main); text-decoration: underline; }
+  a:focus, .stage:focus { outline: 2px solid var(--main); outline-offset: 4px; }
+  .skip { position: absolute; top: .25rem; left: .75rem; z-index: 3; background: var(--surface); padding: .5rem; }
+  .skip:not(:focus) { clip-path: inset(50%); }
+  h1, h2, h3, p, figure { margin: 0; }
+  h1 { font-size: clamp(2.25rem, 4vw, 3rem); line-height: 1.12; letter-spacing: -.035em; }
+  h2 { font-size: 1.625rem; line-height: 1.25; letter-spacing: -.015em; }
+  h3 { font-size: 1rem; }
+  p, figcaption { text-wrap: pretty; }
+  .lead { margin-top: .5rem; color: var(--muted); }
+  section + section { border-top: 1px solid var(--border); margin-top: 4.5rem; padding-top: 2rem; }
+  section > h2 + p { margin-top: .5rem; max-width: 65ch; color: var(--muted); }
+  figure { margin-top: 1rem; }
+  .stage {
+    border: 1px solid var(--border); border-radius: 4px; overflow: auto;
+    background-image: linear-gradient(color-mix(in srgb, var(--border) 48%, transparent) 1px, transparent 1px),
+                      linear-gradient(90deg, color-mix(in srgb, var(--border) 48%, transparent) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+  svg.diagram { display: block; width: 100%; min-width: 944px; font-family: var(--sans); }
+  .defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+  .node rect, .db { fill: var(--surface); stroke: var(--outline); stroke-width: 1.4; }
+  .node.core rect { stroke: var(--main); stroke-width: 2; fill: var(--accent-bg); }
+  .boundary { fill: none; stroke: var(--outline); stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .node-title, .db-title { fill: var(--ink); font-size: 17px; font-weight: 600; }
+  #overview .node-title { font-size: 16px; }
+  .sub, .layer, .edge-label { fill: var(--muted); font-size: 14px; }
+  .layer, .mono, .fig, code { font-family: var(--mono); }
+  .layer { font-weight: 600; }
+  .edge-label { paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
+  .edge { fill: none; stroke: var(--muted); stroke-width: 1.65; marker-end: url(#arrow); }
+  .edge.main { stroke: var(--main); stroke-width: 2; marker-end: url(#arrow-main); }
+  .edge.notice { stroke: var(--notice); stroke-dasharray: 2 4; marker-end: url(#arrow-notice); }
+  .edge.optional { stroke-dasharray: 5 4; }
+  .mark-neutral { fill: var(--muted); } .mark-main { fill: var(--main); }
+  .mark-notice { fill: var(--notice); }
+  svg a:hover rect, svg a:focus rect, svg a:hover .db, svg a:focus .db {
+    stroke: var(--worker); stroke-width: 2.6;
+  }
+  svg a:hover > text.sub, svg a:focus > text.sub { fill: var(--worker); text-decoration: underline; }
+  figcaption { margin-top: .5rem; color: var(--muted); }
+  .fig { margin-right: .6rem; font-size: .75rem; color: var(--main); white-space: nowrap; }
+  .legend, .refs { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin-top: .75rem; color: var(--muted); font-size: .875rem; }
+  .legend span::before {
+    content: ""; display: inline-block; width: 1.5rem; margin-right: .4rem; vertical-align: .22em; border-top: 2px solid var(--muted);
+  }
+  .legend .submit::before { border-color: var(--main); }
+  .legend .notify::before { border-top: 2px dotted var(--notice); }
+  .notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem; margin-top: 1.25rem; }
+  .notes > div { border-top: 1px solid var(--outline); padding-top: .75rem; }
+  .notes p { margin-top: .25rem; color: var(--muted); }
+  code { font-size: .875em; overflow-wrap: anywhere; }
+  .flow { padding: 1rem; }
+  .track { display: grid; grid-template-columns: 1fr 1.15fr 1.15fr 1fr; align-items: stretch; gap: 1.5rem; }
+  .track + .track { margin-top: 1rem; }
+  .track > div { min-width: 0; position: relative; padding: .75rem; border: 1px solid var(--outline); background: var(--surface); border-radius: 4px; }
+  .track strong, .track small { display: block; }
+  .track small { color: var(--muted); font-size: .875rem; }
+  .track > div + div::before { content: "→"; position: absolute; left: -1.22rem; top: .9rem; color: var(--main); }
+  .table-wrap { overflow: auto; margin-top: 1rem; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; text-align: left; }
+  th, td { padding: .65rem .85rem; vertical-align: top; }
+  th { font-size: .875rem; color: var(--muted); }
+  th, tbody tr + tr { border-block-start: 1px solid var(--border); }
+  .source-list { padding-left: 1.2rem; }
+  .source-list li + li { margin-top: .5rem; }
+  @media print {
+    :root { color-scheme: light; --bg: #fff; --surface: #fff; --border: #d6e0ea; --outline: #727f8e; --ink: #0f1a26; --muted: #4d6074; --main: #a34700; --worker: #145f99; --notice: #1c7443; --accent-bg: #fff4e8; }
+    nav, .skip { display: none; }
+    main { width: 100%; }
+    figure, .table-wrap { break-inside: avoid; }
+    svg.diagram { min-width: 0; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#overview">跳到总图</a>
+<svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="mark-neutral" d="M0 0 8 4 0 8Z"/></marker>
+    <marker id="arrow-main" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="mark-main" d="M0 0 8 4 0 8Z"/></marker>
+    <marker id="arrow-notice" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="mark-notice" d="M0 0 8 4 0 8Z"/></marker>
+  </defs>
+</svg>
+<nav aria-label="架构图导航">
+  <div class="nav-inner">
+    <a href="#overview">架构总图</a><a href="#submission">业务提交</a><a href="#scheduler">调度与存储</a>
+    <a href="#notification">最终结果通知</a><a href="#sources">源码与契约</a>
+  </div>
+</nav>
+<main>
+<section id="overview" tabindex="-1" aria-labelledby="page-title">
+  <header>
+    <h1 id="page-title">Go Workflow V12 架构</h1>
+    <p class="lead">业务方提交工作流并取得 ID。Scheduler 准备步骤并管理工作流期限。业务步骤停在 READY，终态通知由业务层投递。</p>
+  </header>
+  <figure>
+    <div class="stage" tabindex="0" aria-label="架构总图，可横向滚动">
+      <svg class="diagram" viewBox="0 0 1086 550" xmlns="http://www.w3.org/2000/svg" role="group" aria-labelledby="map-title" aria-describedby="map-desc">
+        <title id="map-title">从业务提交到最终结果的分层架构</title>
+        <desc id="map-desc">业务提交在创建事务提交和内存登记后返回 202。Scheduler 在后台检查依赖、条件、总期限并汇总状态。CompletionWatcher 经工作流服务读取同一数据库中的终态与结果，再由 Notifier 发送给业务接收器。</desc>
+        <rect class="boundary" x="99" y="104" width="965" height="337" rx="4"/>
+        <text class="layer edge-label" x="117" y="109">cmd/app 进程</text>
+        <text class="layer" x="22" y="42">调用方</text>
+        <text class="layer" x="22" y="153">接入</text>
+        <text class="layer" x="22" y="235">业务</text>
+        <text class="layer" x="22" y="320">引擎</text>
+        <text class="layer" x="22" y="510">依赖</text>
+        <path class="edge main" d="M530 60 V123"/>
+        <path class="edge main" d="M425 123 V60"/>
+        <path class="edge main" d="M530 171 V206"/>
+        <path class="edge main" d="M530 254 V290"/>
+        <path class="edge main" d="M530 338 V375"/>
+        <path class="edge main" d="M668 399 H751"/>
+        <path class="edge main" d="M903 423 V470"/>
+        <path class="edge main" d="M668 147 H780 V206"/>
+        <path class="edge notice" d="M751 236 H714 V314 H668"/>
+        <path class="edge notice" d="M899 206 V60"/>
+        <path class="edge" d="M230 423 V450 H790 V424"/>
+        <text class="edge-label" x="420" y="444">到期处理、依赖推进、汇总</text>
+        <text class="edge-label mono" x="543" y="87">POST /v1/submit</text>
+        <text class="edge-label mono" x="412" y="87" text-anchor="end">202 + WorkflowID</text>
+        <text class="edge-label mono" x="543" y="194">Submit</text>
+        <text class="edge-label mono" x="543" y="277">Create</text>
+        <text class="edge-label mono" x="543" y="360">Create / Get / GetResult</text>
+        <text class="edge-label" x="710" y="389" text-anchor="middle">事务</text>
+        <text class="edge-label" x="917" y="453">读写调度状态</text>
+        <text class="edge-label" x="720" y="137" text-anchor="middle">登记 ID</text>
+        <text class="edge-label" x="728" y="303">轮询终态与结果</text>
+        <text class="edge-label mono" x="913" y="87">POST callback_url</text>
+
+        <a class="node" href="#submission" aria-label="业务调用方，查看提交详情">
+          <rect x="392" y="12" width="276" height="48" rx="4"/>
+          <text class="node-title" x="408" y="32">业务调用方</text>
+          <text class="sub mono" x="408" y="53">cmd/demo/async-client</text>
+        </a>
+        <a class="node" href="#notification" aria-label="结果接收器，查看通知详情">
+          <rect x="751" y="12" width="304" height="48" rx="4"/>
+          <text class="node-title" x="767" y="32">业务结果接收器</text>
+          <text class="sub mono" x="767" y="53">demo · POST /result</text>
+        </a>
+        <a class="node" href="#submission" aria-label="HTTPServer，查看业务提交入口">
+          <rect x="392" y="123" width="276" height="48" rx="4"/>
+          <text class="node-title mono" x="408" y="143">HTTPServer</text>
+          <text class="sub" x="408" y="164">解码业务提交</text>
+        </a>
+        <a class="node" href="#submission" aria-label="业务服务和 Builder，查看 DAG 定义">
+          <rect x="392" y="206" width="276" height="48" rx="4"/>
+          <text class="node-title" x="408" y="226">业务提交与 Builder</text>
+          <text class="sub mono" x="408" y="247">business/app · business/demo</text>
+        </a>
+        <a class="node" href="#notification" aria-label="CompletionWatcher 和 Notifier，查看终态投递">
+          <rect x="751" y="206" width="304" height="48" rx="4"/>
+          <text class="node-title mono" x="767" y="226">CompletionWatcher</text>
+          <text class="sub" x="767" y="247">内存追踪 · Notifier 投递</text>
+        </a>
+        <a class="node" href="#submission" aria-label="workflow.Service，查看进程内接口">
+          <rect x="392" y="290" width="276" height="48" rx="4"/>
+          <text class="node-title mono" x="408" y="310">workflow.Service</text>
+          <text class="sub" x="408" y="331">进程内 Workflow / Step API</text>
+        </a>
+        <a class="node" href="#scheduler" aria-label="Postgres Store，查看数据归属">
+          <rect x="751" y="375" width="304" height="48" rx="4"/>
+          <text class="node-title mono" x="767" y="395">Postgres Store</text>
+          <text class="sub" x="767" y="416">Scheduler 私有事务与锁</text>
+        </a>
+        <a class="node" href="#scheduler" aria-label="后台维护，查看依赖与期限">
+          <rect x="120" y="375" width="220" height="48" rx="4"/>
+          <text class="node-title" x="136" y="395">Scheduler 维护循环</text>
+          <text class="sub" x="136" y="416">按周期计算 DAG 状态</text>
+        </a>
+        <a class="node core" href="#scheduler" aria-label="Scheduler，查看状态与调度">
+          <rect x="392" y="375" width="276" height="48" rx="4"/>
+          <text class="node-title mono" x="408" y="395">Scheduler</text>
+          <text class="sub" x="408" y="416">创建、查询与取消工作流</text>
+        </a>
+        <a href="#scheduler" aria-label="PostgreSQL，查看持久化表">
+          <path class="db" d="M751 480h304v47c0 14-304 14-304 0z"/><ellipse class="db" cx="903" cy="480" rx="152" ry="10"/>
+          <text class="db-title mono" x="767" y="507">PostgreSQL</text>
+          <text class="sub mono" x="767" y="526">workflow · task · task_dependency</text>
+        </a>
+      </svg>
+    </div>
+    <div class="legend" aria-label="连线图例">
+      <span class="submit">提交等待落库和登记</span><span>后台维护</span>
+      <span class="notify">终态通知旁路</span>
+    </div>
+    <figcaption><span class="fig">图 1</span>提交响应只等待工作流入库和内存登记。依赖准备、工作流到期处理和最终结果通知都在后台推进。</figcaption>
+  </figure>
+  <div class="notes">
+    <div><h3>PostgreSQL 不可用</h3><p>工作流无法创建，步骤推进和终态读取一并受阻。</p></div>
+    <div><h3>步骤就绪</h3><p>调度器将可执行步骤保存在 READY。当前版本在取消或工作流总期限到达时关闭这些步骤。</p></div>
+    <div><h3>业务接收器不可用</h3><p>工作流终态仍可落库。通知留在内存等待后续扫描，后端重启会丢失待通知记录。</p></div>
+  </div>
+</section>
+
+<section id="submission" tabindex="-1">
+  <h2>业务请求决定工作流的 DAG</h2>
+  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型、Base64 编码的 protobuf 业务消息和 <code>callback_url</code>。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>。</p>
+  <figure>
+    <div class="stage" tabindex="0" aria-label="工作流创建路径，可横向滚动">
+      <svg class="diagram" viewBox="0 0 1086 172" role="img" aria-labelledby="submit-title" xmlns="http://www.w3.org/2000/svg">
+        <title id="submit-title">业务服务选择 Builder，调度器在事务中创建工作流，HTTP 入口登记 ID 后返回</title>
+        <path class="edge main" d="M205 72 H267"/><path class="edge main" d="M473 72 H536"/>
+        <path class="edge main" d="M738 72 H800"/><path class="edge main" d="M930 104 V147 H115 V104"/>
+        <text class="edge-label mono" x="236" y="62" text-anchor="middle">Submit</text>
+        <text class="edge-label mono" x="504" y="62" text-anchor="middle">Create</text>
+        <text class="edge-label" x="769" y="62" text-anchor="middle">建图</text>
+        <text class="edge-label" x="522" y="138" text-anchor="middle">事务提交后返回工作流 ID，业务层保存回调地址并登记待通知 ID</text>
+        <g class="node">
+          <rect x="26" y="42" width="179" height="62" rx="4"/>
+          <text class="node-title mono" x="115" y="67" text-anchor="middle">HTTPServer</text>
+          <text class="sub mono" x="115" y="88" text-anchor="middle">POST /v1/submit</text>
+        </g>
+        <g class="node">
+          <rect x="267" y="42" width="206" height="62" rx="4"/>
+          <text class="node-title" x="370" y="67" text-anchor="middle">业务服务与 Builder</text>
+          <text class="sub" x="370" y="88" text-anchor="middle">验证业务输入并生成 DAG</text>
+        </g>
+        <g class="node">
+          <rect x="536" y="42" width="202" height="62" rx="4"/>
+          <text class="node-title mono" x="637" y="67" text-anchor="middle">workflow.Service</text>
+          <text class="sub" x="637" y="88" text-anchor="middle">转换为调度器命令</text>
+        </g>
+        <g class="node core">
+          <rect x="800" y="42" width="260" height="62" rx="4"/>
+          <text class="node-title" x="930" y="67" text-anchor="middle">Scheduler / Postgres Store</text>
+          <text class="sub" x="930" y="88" text-anchor="middle">写入工作流、步骤和依赖边</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><span class="fig">图 2</span>创建事务写入 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>。无环校验通过后，事务提交 <code>RUNNING</code> 的工作流。</figcaption>
+  </figure>
+  <figure>
+    <div class="stage flow" role="img" aria-label="两个业务 DAG 的步骤和输入绑定，两个结果步骤的业务类型都是 FormatOutput。">
+      <div class="track">
+        <div><strong><code>demo.process</code></strong><small><code>StringValue.value</code></small></div>
+        <div><strong><code>http</code> · enrich</strong><small>准备 <code>EnrichInput</code></small></div>
+        <div><strong><code>grpc</code> · format</strong><small>读取 <code>http.output.text</code></small></div>
+        <div><strong><code>demo.FormatOutput</code></strong><small>来自 <code>grpc</code> 步骤</small></div>
+      </div>
+      <div class="track">
+        <div><strong><code>demo.async</code></strong><small><code>EnrichInput.text / suffix</code></small></div>
+        <div><strong><code>enrich</code></strong><small>准备 <code>EnrichInput</code></small></div>
+        <div><strong><code>format</code></strong><small>读取 <code>enrich.output.text</code></small></div>
+        <div><strong><code>demo.FormatOutput</code></strong><small>来自 <code>format</code> 步骤</small></div>
+      </div>
+    </div>
+    <figcaption><span class="fig">图 3</span>两个业务定义都选择下游步骤作为结果来源。当前阶段根步骤准备好后等待执行，工作流到期时使用配置的 fallback。</figcaption>
+  </figure>
+  <p class="refs"><a href="cmd/app/main.go">cmd/app · main</a><a href="business/app/http.go">HTTPServer.Handler</a><a href="business/app/service.go">Service.Submit</a><a href="business/demo/builder.go">Builder.Build</a><a href="business/demo/async_builder.go">AsyncBuilder.Build</a><a href="workflow/service.go">workflow.Service</a></p>
+</section>
+
+<section id="scheduler" tabindex="-1">
+  <h2>Scheduler 拥有步骤状态和数据库事务</h2>
+  <p>维护循环读取工作流总期限和步骤依赖，更新状态并汇总结果。两个 Scheduler 可以共享一个 PostgreSQL。业务方可在等待期间查询或取消工作流。</p>
+  <figure>
+    <div class="stage" tabindex="0" aria-label="当前可发生的步骤状态转换，可横向滚动">
+      <svg class="diagram" viewBox="0 0 1086 272" role="img" aria-labelledby="state-title" xmlns="http://www.w3.org/2000/svg">
+        <title id="state-title">步骤按依赖、条件和绑定进入 READY、SKIPPED 或 FAILED。工作流取消或到期会关闭未完成步骤。</title>
+        <path class="edge main" d="M225 135 H278 V60 H550"/>
+        <path class="edge" d="M225 135 H550"/>
+        <path class="edge" d="M225 135 H278 V210 H550"/>
+        <path class="edge" d="M710 60 H859"/>
+        <path class="edge" d="M138 109 V21 H945 V33"/>
+        <text class="edge-label" x="550" y="17" text-anchor="middle">上游失败或取消、工作流取消或到期</text>
+        <text class="edge-label" x="413" y="52" text-anchor="middle">依赖就绪、条件为真、输入已绑定</text>
+        <text class="edge-label" x="413" y="126" text-anchor="middle">条件为假</text>
+        <text class="edge-label" x="413" y="201" text-anchor="middle">条件或字段绑定出错</text>
+        <text class="edge-label" x="785" y="50" text-anchor="middle">工作流取消或到期</text>
+        <g class="node"><rect x="54" y="109" width="171" height="52" rx="4"/><text class="node-title mono" x="139" y="141" text-anchor="middle">BLOCKED</text></g>
+        <g class="node core"><rect x="552" y="34" width="158" height="52" rx="4"/><text class="node-title mono" x="631" y="67" text-anchor="middle">READY</text></g>
+        <g class="node"><rect x="552" y="109" width="158" height="52" rx="4"/><text class="node-title mono" x="631" y="141" text-anchor="middle">SKIPPED</text></g>
+        <g class="node"><rect x="552" y="184" width="158" height="52" rx="4"/><text class="node-title mono" x="631" y="216" text-anchor="middle">FAILED</text></g>
+        <g class="node"><rect x="862" y="34" width="166" height="52" rx="4"/><text class="node-title mono" x="945" y="67" text-anchor="middle">CANCELLED</text></g>
+      </svg>
+    </div>
+    <figcaption><span class="fig">图 4</span>当前阶段的就绪业务步骤保留在 READY。工作流到期会写入 FAILED，并为未完成步骤写入 CANCELLED。</figcaption>
+  </figure>
+  <div class="notes">
+    <div><h3>准备输入</h3><p>读取依赖、工作流输入及需要的上游输出，求值条件并绑定 protobuf 字段。准备好的输入保存在步骤行。</p></div>
+    <div><h3>工作流期限与取消</h3><p>先锁工作流，再关闭未完成步骤。到期时写入创建工作流时配置的 fallback，提交方可查询该结果。</p></div>
+    <div><h3>汇总终态</h3><p>当所有步骤都跳过时，工作流经 REPORTING 进入 SUCCEEDED。当前后端由业务层投递通知。步骤准备失败会使工作流失败。</p></div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">状态归属</th><th scope="col">数据与用途</th></tr></thead>
+      <tbody>
+        <tr><td><code>workflow</code></td><td>输入、终态、结果、fallback、总期限和工作流并发计数。</td></tr>
+        <tr><td><code>task</code></td><td>步骤定义、绑定后的输入、状态、结果和错误。阶段一保持尝试计数为零。</td></tr>
+        <tr><td><code>task_dependency</code></td><td>工作流内部的依赖边，供建图校验和调度推进读取。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="refs"><a href="workflow/scheduler/runtime/engine.go">Engine.Run</a><a href="workflow/scheduler/internal/store/postgres.go">Postgres Store</a><a href="schema.sql">数据库结构</a><a href="DECISIONS.md#d001-调度状态由-scheduler-持有">状态归属决策</a></p>
+</section>
+
+<section id="notification" tabindex="-1">
+  <h2>Notifier 在工作流达到终态后通知业务方</h2>
+  <p>业务方通过提交时提供的 <code>callback_url</code> 接收最终结果。<code>CompletionWatcher.Run</code> 每秒扫描已登记的工作流 ID，读取 Scheduler 持久化的终态和结果。回调地址和待通知 ID 保存在业务进程内存中。</p>
+  <figure>
+    <div class="stage" tabindex="0" aria-label="终态通知路径，可横向滚动">
+      <svg class="diagram" viewBox="0 0 1086 330" role="img" aria-labelledby="notice-title" xmlns="http://www.w3.org/2000/svg">
+        <title id="notice-title">CompletionWatcher 扫描待通知记录，经工作流服务读取终态，再由 Notifier 投递</title>
+        <path class="edge notice" d="M335 58 H240"/>
+        <path class="edge notice" d="M600 58 H760"/>
+        <path class="edge notice" d="M468 88 V151"/>
+        <path class="edge notice" d="M600 181 H760"/>
+        <path class="edge optional" d="M468 211 V281 H760"/>
+        <text class="edge-label" x="287" y="49" text-anchor="middle">读取记录</text>
+        <text class="edge-label mono" x="680" y="49" text-anchor="middle">Get / GetResult</text>
+        <text class="edge-label" x="482" y="125">终态才投递</text>
+        <text class="edge-label mono" x="680" y="172" text-anchor="middle">POST callback_url</text>
+        <text class="edge-label mono" x="749" y="272" text-anchor="end">/workflow.worker.Callback/Report</text>
+        <g class="node">
+          <rect x="34" y="28" width="206" height="60" rx="4"/>
+          <text class="node-title" x="50" y="53">业务进程内存</text>
+          <text class="sub" x="50" y="74">回调地址和待通知 ID</text>
+        </g>
+        <g class="node core">
+          <rect x="335" y="28" width="265" height="60" rx="4"/>
+          <text class="node-title mono" x="351" y="53">CompletionWatcher</text>
+          <text class="sub" x="351" y="74">定时扫描待通知工作流</text>
+        </g>
+        <g class="node">
+          <rect x="760" y="28" width="292" height="60" rx="4"/>
+          <text class="node-title" x="776" y="53">workflow.Service → Scheduler</text>
+          <text class="sub" x="776" y="74">读 PostgreSQL 中的 workflow 终态和结果</text>
+        </g>
+        <g class="node">
+          <rect x="335" y="151" width="265" height="60" rx="4"/>
+          <text class="node-title mono" x="351" y="176">Notifier</text>
+          <text class="sub" x="351" y="197">发送结果 Any</text>
+        </g>
+        <g class="node">
+          <rect x="760" y="151" width="292" height="60" rx="4"/>
+          <text class="node-title" x="776" y="176">业务 HTTP 接收器</text>
+          <text class="sub" x="776" y="197">demo 使用 POST /result，返回 204</text>
+        </g>
+        <g class="node">
+          <rect x="760" y="251" width="292" height="60" rx="4"/>
+          <text class="node-title" x="776" y="276">业务 gRPC 接收器</text>
+          <text class="sub" x="776" y="297">进程内配置可选，箭头为默认方法</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><span class="fig">图 5</span>读取 <code>SUCCEEDED</code>、<code>FAILED</code> 或 <code>CANCELLED</code> 后投递。HTTP 请求携带二进制 <code>Any</code>、<code>X-Workflow-ID</code> 和 <code>X-Workflow-Status</code>。收到 2xx 后清除内存记录，失败留待后续扫描。</figcaption>
+  </figure>
+  <p class="lead">当前 HTTP 提交入口固定使用 HTTP 通知。进程内业务配置可以在 <code>Insecure=true</code> 时选用 gRPC。默认方法 <code>/workflow.worker.Callback/Report</code> 已在 proto 中标为弃用，供兼容原业务接收器。<a href="proto/workflow/worker/worker.proto">业务结果通知 RPC</a></p>
+  <p class="refs"><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/contract/callback.go">Submission</a><a href="business/contract/contracts.go">Completion</a><a href="cmd/demo/async-client/main.go">demo /result 接收器</a><a href="DECISIONS.md#d004-业务层按终态投递最终结果">终态通知决策</a></p>
+</section>
+
+<section id="sources" tabindex="-1">
+  <h2>源码、契约与运行边界</h2>
+  <ul class="source-list">
+    <li>实际网络入口以 <code>cmd/app</code> 注册为准。业务和工作流 proto 中还声明了业务提交、结果接收、查询和取消等接口。后端当前提供业务 HTTP 提交。查询、取结果、详情与取消可通过进程内 Workflow API 调用。 <a href="cmd/app/main.go">后端组装</a> · <a href="proto/business/api/backend.proto">业务 proto</a> · <a href="proto/workflow/api/workflow.proto">Workflow proto</a></li>
+    <li>当前状态和后续 worker 领取的实施范围记录于 D005。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="README.md">工作流运行与配置</a></li>
+    <li>仓库用独立契约验证网络协议和调度行为。PostgreSQL 契约测试的两个 Scheduler 实例属于测试接线。 <a href="tests/worker/surface_test.go">公开协议断言</a> · <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a></li>
+  </ul>
+  <p class="lead">图示依据仓库源码和默认配置。部署拓扑、现场配置与外部服务可用性需以部署环境为准。</p>
+</section>
+</main>
+</body>
+</html>

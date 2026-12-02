@@ -1,0 +1,54 @@
+syntax = "proto3";
+package workflow.api;
+option go_package = "workflowmvp/gen/workflow/api;workflowapi";
+
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+service WorkflowService {
+  rpc CreateWorkflow(CreateWorkflowRequest) returns (CreateWorkflowResponse);
+  rpc GetWorkflow(GetWorkflowRequest) returns (GetWorkflowResponse);
+  rpc GetWorkflowResult(GetWorkflowResultRequest) returns (GetWorkflowResultResponse);
+  rpc CancelWorkflow(CancelWorkflowRequest) returns (CancelWorkflowResponse);
+}
+
+message Binding { string target=1; string source=2; }
+message TaskDefinition {
+  reserved 4, 11;
+  reserved "executor", "timeout";
+  string task_key=1;
+  string task_type=2;
+  int32 task_version=3;
+  string input_type_url=5;
+  repeated Binding bindings=6;
+  repeated string depends_on=7;
+  string condition=8;
+  int32 priority=9;
+  int32 max_attempts=10;
+}
+message CreateWorkflowRequest {
+  string request_id=1;
+  string workflow_type=2;
+  int32 workflow_version=3;
+  int32 priority=4;
+  int32 max_concurrency=5;
+  google.protobuf.Duration timeout=6;
+  google.protobuf.Any input=7;
+  google.protobuf.Any fallback=8;
+  string result_task_key=9;
+  repeated TaskDefinition tasks=10;
+  // FileDescriptorSet bytes. Framework registers these descriptors only to perform
+  // generic protobuf field binding; it does not link/import business generated code.
+  bytes protobuf_descriptor_set=11;
+}
+message CreateWorkflowResponse { string workflow_id=1; }
+message GetWorkflowRequest { string workflow_id=1; }
+message GetWorkflowResponse {
+  string workflow_id=1; string status=2; string error_message=3;
+  google.protobuf.Timestamp deadline_at=4;
+}
+message GetWorkflowResultRequest { string workflow_id=1; }
+message GetWorkflowResultResponse { string status=1; google.protobuf.Any result=2; string error_message=3; }
+message CancelWorkflowRequest { string workflow_id=1; }
+message CancelWorkflowResponse { bool cancelled=1; }

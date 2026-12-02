@@ -1,0 +1,91 @@
+# 仓库协作规则
+
+本文件适用于本仓库的设计、编码、测试和代码审查。使用中文沟通；代码和协议名称沿用项目既有术语。
+
+## 设计与编码依据
+
+开始相关工作前，阅读并应用以下 skill；如果当前会话已提供完整内容，无需重复读取：
+
+- [go-rules](/Users/ginobili/.agents/skills/go-rules/SKILL.md)：Go 实现、错误处理、资源所有权、context、并发和测试。
+- [karpathy-guidelines](/Users/ginobili/.codex/skills/karpathy-guidelines/SKILL.md)：KISS、YAGNI、最小完整修改和可验证目标。
+- [software-design-practice](/Users/ginobili/.codex/skills/software-design-practice/SKILL.md)：模块职责、信息归属、对外契约和维护成本。
+
+上述路径是本机 skill 位置；其他环境应查找同名 skill。不可用时说明限制，不假称已读取；本文件中的项目规则仍然适用。
+
+用户当前要求、项目设计契约、已有公共 API 和 `go.mod` 约束优先于通用设计偏好。不要为了套用规则升级 Go、修改公共签名或增加框架。发生真实契约冲突时说明影响；仅对无法从上下文确定的行为取舍提问。
+
+- 先理解相关实现、调用者、测试和失败路径，再确定可验证的目标。局部修改不要求另写架构方案。
+- 只实现当前需求。优先具体类型或函数；仅在当前消费者确有需要时引入接口、抽象层和配置。
+- 按职责、知识归属和生命周期组织代码，不按固定行数拆分，不机械增加 `common`、`shared` 或 `interfaces` 包。
+- 只修改本次所需代码，清理本次改动造成的未使用内容；无关问题可指出，不顺带重构。
+- 返回或处理有意义的错误，保持已承诺的错误识别语义；跨公共边界不要无意泄露内部驱动细节。
+- 明确资源的获取、移交和释放责任。沿调用链传递 context，释放派生 context，确保 goroutine 有 owner、退出条件和可观察的完成方式。
+- 共享可变状态必须有所有权或同步机制；按实际资源预算限制并发与队列，不用无限 goroutine 承接无界输入。
+- 注释解释契约、不变量和原因。生成代码通过生成器更新，不手工修改。
+- 用户只要求 review 时，默认不修改代码。发现应包含位置、触发条件、影响和最小建议；设计偏好与行为缺陷分开，没有实质问题时直接说明。
+
+<!-- CODEGRAPH_START -->
+## CodeGraph
+
+当仓库根目录存在 `.codegraph/` 时，需要定位或理解代码，应先使用 CodeGraph，再按需要使用 `rg` 或读取未覆盖的文件：
+
+- 优先调用 `codegraph_explore`，传入本仓库绝对路径 `projectPath`，在 query 中明确相关文件、符号或调用链问题。工具延迟加载时，先按名称发现工具。
+- MCP 不可用时，可在仓库根目录执行 `codegraph explore "符号或问题"`。
+- 利用返回的源码、调用链和依赖范围核对修改影响；已经返回的完整源码不重复读取。
+- CodeGraph 不可用或结果不足时，说明限制并用 `rg`、文件读取及测试补足；Git 状态、diff 和非代码文档可直接读取。
+- 根目录没有 `.codegraph/` 时跳过 CodeGraph。索引由用户决定，不擅自初始化、重建或提交 `.codegraph/`。
+<!-- CODEGRAPH_END -->
+
+## 目录职责与依赖方向
+
+业务方经 `POST /v1/submit` 提交工作流。业务服务、Scheduler 和结果通知在同一后端进程中运行。当前版本完成执行机制替换的第一步，业务步骤可就绪，worker 领取和执行在第二步接入。[当前架构图](architecture.html) · [分步决策 D005](DECISIONS.md#d005-分两步替换步骤执行机制)
+
+- `business/app` 按业务类型调用 `business/demo` 构建 DAG，经 `workflow.Service` 创建工作流。创建事务提交、回调地址和待通知 ID 在内存中登记后，HTTP 返回 202 和工作流 ID。
+- Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency`。后台检查依赖、条件和输入绑定，就绪步骤停在 `READY`。工作流取消或到期时，同一事务关闭未完成步骤。到期的工作流返回创建时配置的 fallback。
+- `CompletionWatcher` 经 `workflow.Service` 读取终态和结果，`Notifier` 向业务接收器投递。接收器故障会延迟通知。后端重启会丢失进程内待通知记录，已提交的工作流仍在 PostgreSQL 中。
+
+使用、配置和验证见 [README.md](README.md)，架构硬约束见 [ARCHITECTURE.md](ARCHITECTURE.md)，状态归属和通知边界见 [DECISIONS.md](DECISIONS.md)。
+
+| 位置 | 职责与约束 |
+| --- | --- |
+| `cmd/app`、`cmd/demo/async-client` | 后端组装入口与演示提交／接收最终通知的客户端。 |
+| `business/app`、`business/demo` | 业务提交、DAG 构建与最终结果通知，通过公开 workflow API 使用引擎。 |
+| `business/contract` | 业务提交、回调配置和完成通知的数据契约。 |
+| `workflow` | 面向业务的 Workflow／Step API、公开类型和 protobuf 辅助入口。 |
+| `workflow/scheduler`、`workflow/scheduler/internal/store` | 工作流创建、查询、取消、期限和依赖推进，以及 PostgreSQL 事务与锁。 |
+| `workflow/internal` | 引擎私有模型、条件、字段绑定和可选的工作流结果报告。 |
+| `proto`、`gen` | 协议声明及生成代码。修改 `.proto` 后运行 `make proto`。 |
+| `tests/contract`、`tests/contract_postgres`、`tests/worker` | 工作流行为契约、真实 PostgreSQL 的相同断言，以及公开 protobuf 契约。 |
+| `tests/internal`、`workflow/integration/postgres`、`tests/scripts` | 契约验证用的内存参考实现、PG 驱动和测试运行设施。 |
+| `schema.sql` | 首次建库的运行时数据库结构。 |
+
+## 必须遵守的设计契约
+
+工作前阅读 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+1. 用户请求创建 Workflow。公开接口表达 Workflow／Step，数据库行 ID、持有者和锁细节属于 Scheduler。
+2. 只有 Scheduler 所属代码访问工作流与步骤状态表并执行转换。依赖、条件与输入绑定由同一调度维护流程处理。
+3. 步骤声明业务类型、版本和 DAG 约束。工作流总期限和步骤的业务定义分别由其所属层维护。
+4. 业务层在终态后通知提交方。修改通知协议要同步发送方、接收方、生成代码、测试与文档。
+
+## 测试与验证
+
+- 测试依赖 contract，验证可观察行为，不复制生产算法，不以私有字段、SQL 布局或内部调用顺序固定实现。
+- 行为契约测试通过 `tests/contract` 使用系统；网络协议契约测试可以依赖生成的 protobuf 包。实现接线放在 `implementation_fixture_test.go` 或既有测试驱动中；契约断言不得导入实现包或查询 PostgreSQL。
+- `tests/contract` 与 `tests/contract_postgres` 中的 `suite_test.go`、`workflow_contract_test.go` 必须保持逐字一致；不得为 PG 实现降低断言要求。
+- 契约变更先定义测试；修复缺陷优先验证用例在修复前失败、修复后通过。只有公开契约有意调整时，才相应修改测试预期。
+- 普通包级测试遵循已有位置；跨模块、协议和集成测试遵循上述目录。纯文档或无行为修改不补机械测试。
+- Go 修改执行 `gofmt` 和相关包测试；共享协议或跨包影响扩大验证范围，并发改动按风险运行 race。使用真实边界测试验证网络和数据库行为，不以 mock 通过替代。
+- 按改动范围选择命令，不对每次局部修改机械执行全部检查：
+
+  ```bash
+  go test ./...
+  go vet ./...
+  go test -race ./tests/contract ./tests/worker -count=1
+  # 使用允许创建、删除测试 schema 的数据库；设置 TEST_DATABASE_URL 后运行：
+  go test -race ./tests/contract_postgres -count=1
+  git diff --check
+  ```
+
+- PG 测试环境按 README 和 `tests/scripts/test-postgres-contract.sh` 配置。未配置数据库导致的跳过不算 PG 验证通过。
+- 交付说明行为变化、实际执行的验证和剩余限制；区分未运行、环境阻塞与已有失败。测试通过后仅在有新改动或未解决风险时重复验证。

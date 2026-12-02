@@ -1,0 +1,111 @@
+package scheduler
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"log/slog"
+	"workflowmvp/workflow/internal/model"
+	"workflowmvp/workflow/scheduler/internal/store"
+	"workflowmvp/workflow/scheduler/runtime"
+)
+
+type TaskDefinition struct {
+	Key, Type             string
+	Version               int
+	InputTypeURL          string
+	Bindings              []model.Binding
+	DependsOn             []string
+	Condition             string
+	Priority, MaxAttempts int
+}
+type CreateCommand struct {
+	Type                              string
+	Version, Priority, MaxConcurrency int
+	Timeout                           time.Duration
+	Input, Fallback                   model.ProtoEnvelope
+	ResultTaskKey                     string
+	Tasks                             []TaskDefinition
+}
+type Step struct {
+	Name    string
+	Status  model.Status
+	Message string
+}
+type Detail struct {
+	Workflow model.Workflow
+	Steps    []Step
+}
+type API interface {
+	Create(context.Context, CreateCommand) (string, error)
+	Get(context.Context, string) (model.Workflow, error)
+	Detail(context.Context, string) (Detail, error)
+	Cancel(context.Context, string) (bool, error)
+}
+
+type Scheduler struct{ repo *store.Postgres }
+
+func New(repo *store.Postgres) *Scheduler { return &Scheduler{repo: repo} }
+
+func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error) {
+	if c.Timeout <= 0 {
+		return "", errors.New("workflow timeout must be > 0")
+	}
+	if c.MaxConcurrency <= 0 {
+		return "", errors.New("max_concurrency must be > 0")
+	}
+	id := newID()
+	ts := make([]store.NewTask, 0, len(c.Tasks))
+	for _, t := range c.Tasks {
+		if t.MaxAttempts <= 0 {
+			t.MaxAttempts = 3
+		}
+		ts = append(ts, store.NewTask{ID: newID(), Key: t.Key, Type: t.Type, Version: t.Version,
+			InputTypeURL: t.InputTypeURL, Bindings: t.Bindings, DependsOn: t.DependsOn, Condition: t.Condition,
+			Priority: t.Priority, MaxAttempts: t.MaxAttempts})
+	}
+	err := s.repo.CreateWorkflow(ctx, model.Workflow{ID: id, Type: c.Type, Version: c.Version, Priority: c.Priority, MaxConcurrency: c.MaxConcurrency,
+		Input: c.Input, Fallback: c.Fallback, DeadlineAt: time.Now().Add(c.Timeout), ResultTaskKey: c.ResultTaskKey}, ts)
+	return id, err
+}
+func (s *Scheduler) Get(ctx context.Context, id string) (model.Workflow, error) {
+	return s.repo.GetWorkflow(ctx, id)
+}
+func (s *Scheduler) Detail(ctx context.Context, id string) (Detail, error) {
+	w, e := s.repo.GetWorkflow(ctx, id)
+	if e != nil {
+		return Detail{}, e
+	}
+	vs, e := s.repo.WorkflowSteps(ctx, id)
+	if e != nil {
+		return Detail{}, e
+	}
+	d := Detail{Workflow: w}
+	for _, v := range vs {
+		d.Steps = append(d.Steps, Step{Name: v.Name, Status: v.Status, Message: v.Message})
+	}
+	return d, nil
+}
+func (s *Scheduler) Cancel(ctx context.Context, id string) (bool, error) {
+	return s.repo.CancelWorkflow(ctx, id)
+}
+func newID() string {
+	var b [16]byte
+	if _, e := rand.Read(b[:]); e != nil {
+		panic(e)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func NewPostgres(db *pgxpool.Pool) *Scheduler { return New(&store.Postgres{DB: db}) }
+
+type RunConfig = engine.Config
+
+func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
+	eng := &engine.Engine{Store: s.repo, Log: slog.Default(), Config: c}
+	return eng.Run(ctx)
+}
