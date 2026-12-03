@@ -5,7 +5,6 @@ CREATE TABLE IF NOT EXISTS workflow (
   priority int NOT NULL DEFAULT 0,
   max_concurrency int NOT NULL DEFAULT 1 CHECK(max_concurrency > 0),
   running_tasks int NOT NULL DEFAULT 0 CHECK(running_tasks >= 0),
-  schedule_seq bigint NOT NULL DEFAULT 0,
   last_scheduled_at timestamptz,
   status varchar(16) NOT NULL CHECK(status IN ('PENDING','RUNNING','REPORTING','SUCCEEDED','FAILED','CANCELLED')),
   input_type_url text NOT NULL,
@@ -32,8 +31,6 @@ COMMENT ON COLUMN workflow.max_concurrency IS
   '单个工作流可以同时占用的执行名额上限，包含已预留、待首报和运行中的步骤。取值为 1 至 2147483647 的整数，默认 1，不可为 NULL。';
 COMMENT ON COLUMN workflow.running_tasks IS
   '当前已占用的执行名额数。数据库允许 0 至 2147483647 的整数，默认 0，不可为 NULL。调度器在工作流事务内保证它不超过 max_concurrency。';
-COMMENT ON COLUMN workflow.schedule_seq IS
-  '工作流调度顺序的保留字段，当前领取排序使用 last_scheduled_at。取值为 -9223372036854775808 至 9223372036854775807 的整数，默认 0，不可为 NULL。';
 COMMENT ON COLUMN workflow.last_scheduled_at IS
   '最近一次预留步骤的数据库时间，首次预留前为 NULL。同优先级时先选 NULL，再按时间从早到晚选择。';
 COMMENT ON COLUMN workflow.status IS
@@ -76,7 +73,6 @@ CREATE TABLE IF NOT EXISTS task (
   input_bindings jsonb NOT NULL DEFAULT '[]'::jsonb,
   condition text NOT NULL DEFAULT '',
   resolved_input_data bytea,
-  result_task_key varchar(128),
   result_type_url text,
   result_data bytea,
   priority int NOT NULL DEFAULT 0, attempt int NOT NULL DEFAULT 0,
@@ -84,7 +80,7 @@ CREATE TABLE IF NOT EXISTS task (
   lease_owner text, lease_expires_at timestamptz,
   error_message text,
   receipt_error_message text,
-  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, completed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
   UNIQUE(workflow_id, task_key)
 );
 
@@ -112,8 +108,6 @@ COMMENT ON COLUMN task.condition IS
   '依赖满足后求值的步骤运行条件，为假时跳过步骤。不可为 NULL，默认空字符串。空白表示没有条件，其余应为布尔表达式。';
 COMMENT ON COLUMN task.resolved_input_data IS
   '绑定完成后交给 worker 的 protobuf 输入字节，领取和重试时复用。允许空字节串或 NULL，消息类型由 input_type_url 指定。';
-COMMENT ON COLUMN task.result_task_key IS
-  '步骤行上保留的结果步骤键，当前工作流汇总读取 workflow.result_task_key。允许最多 128 个字符的文本或 NULL，默认 NULL。';
 COMMENT ON COLUMN task.result_type_url IS
   'worker 成功上报的输出类型 URL，供下游绑定、工作流汇总和同轮重报校验。有输出时为非空文本，无输出时为 NULL。';
 COMMENT ON COLUMN task.result_data IS
@@ -136,8 +130,6 @@ COMMENT ON COLUMN task.created_at IS
   '步骤创建时刻，参与依赖推进、领取和详情排序。必填时间戳，默认取创建事务的 now()。';
 COMMENT ON COLUMN task.updated_at IS
   '最近一次预留步骤的时刻，用于判断尚未写入有限首报截止的预留何时可回收。必填时间戳，默认取创建事务的 now()，预留时更新。';
-COMMENT ON COLUMN task.started_at IS
-  '旧版记录步骤首次启动的时刻。允许时间戳或 NULL，默认 NULL。当前调度器以 state_changed_at_us 记录进入当前状态的时刻。';
 COMMENT ON COLUMN task.completed_at IS
   '步骤进入 SUCCEEDED、FAILED、CANCELLED 或 SKIPPED 的时刻。终态时为数据库时间戳，其他状态为 NULL。';
 
