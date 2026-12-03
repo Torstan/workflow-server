@@ -3,6 +3,7 @@ package contract_test
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"net/http/httptest"
@@ -48,6 +49,85 @@ func newWorkers(t *testing.T) (api.Client, [2]api.WorkerEndpoint) {
 	t.Helper()
 	d := newClient(t)
 	return d, workerEndpoints(t, d)
+}
+
+type twoStepFixture struct {
+	pool                      *pgxpool.Pool
+	service                   workflow.Service
+	worker                    api.WorkerEndpoint
+	request                   workflow.CreateRequest
+	id                        string
+	beforeCreate, afterCreate time.Time
+}
+
+func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepFixture {
+	t.Helper()
+	pool := newPool(t)
+	s := scheduler.NewPostgres(pool)
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(runCtx, scheduler.RunConfig{PollInterval: 10 * time.Millisecond, ClaimBatch: 1}) }()
+	t.Cleanup(func() {
+		stop()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	})
+	rpc, _ := connectWorker(t, s)
+	service := workflow.NewService(s)
+
+	const textType = "type.googleapis.com/google.protobuf.StringValue"
+	request := workflow.CreateRequest{
+		Type: "two-step", Version: 7, Priority: 11, MaxConcurrency: 2, Timeout: time.Minute,
+		Input:         workflow.ProtoEnvelope{TypeURL: textType, Data: []byte("\x0a\x04seed")},
+		Fallback:      workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.BoolValue", Data: []byte{8, 1}},
+		ResultTaskKey: "second",
+		Tasks: []workflow.TaskDefinition{
+			{Key: "first", Type: "prepare", Version: 1, InputTypeURL: textType, Priority: 3, MaxAttempts: 1,
+				Bindings: []workflow.Binding{{Target: "value", Source: "workflow.input.value"}}},
+			{Key: "second", Type: "publish", Version: 1, InputTypeURL: textType, Priority: 5, MaxAttempts: 1,
+				Condition: "true", Bindings: []workflow.Binding{{Target: "value", Source: "workflow.input.value"}}},
+		},
+	}
+	if serial {
+		request.Tasks[1].DependsOn = []string{"first"}
+		request.Tasks[1].Bindings[0].Source = "tasks.first.output.value"
+	}
+	f := twoStepFixture{pool: pool, service: service, worker: workerEndpoint{rpc: rpc, scheduler: s}, request: request}
+	// Either the scheduler or PostgreSQL can supply a timestamp. Bound both clocks around Create.
+	if err := pool.QueryRow(ctx, "SELECT least(clock_timestamp(), $1::timestamptz)", time.Now()).Scan(&f.beforeCreate); err != nil {
+		t.Fatal(err)
+	}
+	id, err := service.Create(ctx, request)
+	if err != nil || id == "" {
+		t.Fatalf("create two-step workflow: id=%q err=%v", id, err)
+	}
+	f.id = id
+	if err := pool.QueryRow(ctx, "SELECT greatest(clock_timestamp(), $1::timestamptz)", time.Now()).Scan(&f.afterCreate); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f twoStepFixture) terminalResult(t *testing.T, ctx context.Context) workflow.Result {
+	t.Helper()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		r, err := f.service.GetResult(ctx, f.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch r.Status {
+		case workflow.Succeeded, workflow.Failed, workflow.Cancelled:
+			return r
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for workflow %s to finish: last status %s, %v", f.id, r.Status, ctx.Err())
+		case <-tick.C:
+		}
+	}
 }
 
 func workerEndpoints(t *testing.T, d *pg.Driver) [2]api.WorkerEndpoint {
