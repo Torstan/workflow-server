@@ -85,9 +85,13 @@ go run ./cmd/demo/async-client
 | `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID，包括等待结果回执的任务。调度器只返回该批中应取消的 ID。 |
 | `/workflow.worker.WorkerScheduler/ReportResult` | 提交本轮成功输出或失败原因。回执丢失可重报同一内容，下一次授予后旧执行失效。 |
 
+创建工作流时，每个步骤的版本都必须在 1 至 2147483647 之间，与 worker 的 `PullTask` 一致。任一步骤越界，创建会返回包含步骤名和版本的错误，整个 DAG 不入库。
+
 首次领取先在数据库独占任务和工作流名额。非空响应进入 gRPC 本机发送队列且 RPC 成功结束时记 `WAITING`。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。
 
 领取后满 20 秒仍未收到首报，该执行可回收且次数不变，即使节点仍为其他任务发送心跳。已确认的执行按实例判活，距最后一次有效 Pull 或 Heartbeat 的接收时间满 20 秒后可回收。实例在失联后恢复时，Scheduler 先处理该实例已到期的执行，再更新实例活动时间。步骤业务失败或执行被回收后，有剩余次数就重新就绪。用尽次数则在同一事务让工作流失败并取消其他未完成步骤。
+
+如果可重试失败已被接受、步骤尚未再次领取，取消工作流、工作流到期或其他步骤最终失败都会保留这次回执。原 worker 向任一 Scheduler 原样重报会得到 `OK`，更换失败文本或改报成功会得到 `AlreadyExists`。步骤详情仍显示关闭原因。关闭时尚未被接受的执行结果返回 `FailedPrecondition`。
 
 全局回收由 Scheduler 的维护循环执行，后端默认每秒运行一轮。每个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。通过全局回收接管时，到达 20 秒门槛后，还需等待维护循环处理和下一次匹配的 Pull。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
 
@@ -99,6 +103,16 @@ worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 
 - 主动取消会将工作流及未完成步骤设为 `CANCELLED`。工作流到达总期限时，未完成步骤也会取消，工作流进入 `FAILED` 并返回创建时配置的 fallback。
 - 所有步骤成功或跳过后，Scheduler 先将结果和 `REPORTING` 一起提交，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾。配置了回调地址时，业务层在终态后投递通知。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
 
+### 升级失败回执存储
+
+在升级任一 Scheduler 前，先在已有数据库执行以下语句。新建数据库直接使用 `schema.sql`。
+
+```sql
+ALTER TABLE task ADD COLUMN IF NOT EXISTS receipt_error_message text;
+```
+
+使用本仓库的单一后端程序时，停止所有旧实例再启动新版。若需要滚动升级，先单独发布读取新回执列的改动，等所有 `ReportResult` 接收端都能读取该列，再发布关闭事务的写入改动。回退写入逻辑时应保留兼容的读取逻辑，旧读取逻辑会把关闭原因当作原失败文本。旧版已清除的回执无法恢复。存量步骤的版本若为 0 或负数，需由业务方确定正确版本。[领取与回执决策 D006](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤)
+
 ### 升级仍有报告列的数据库
 
 如果曾启用 Scheduler 的外部 Reporter，先完成仍需送达的报告并停用旧 Reporter。在旧库为新版建立收尾索引，单独执行以下语句。它只索引 `REPORTING` 行，供维护循环按批结算。
@@ -108,7 +122,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_completion
   ON workflow(updated_at) WHERE status='REPORTING';
 ```
 
-新版可以直接使用旧表，会接续其中已汇总的工作流。所有旧后端退出后，执行以下 SQL 清理五列。PostgreSQL 会同时移除依赖 `report_next_at` 的旧报告索引。清理后如需回退旧程序，应先恢复旧表定义。[D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
+完成上述回执列升级后，新版可以使用仍有报告列的旧表，并接续其中已汇总的工作流。所有旧后端退出后，执行以下 SQL 清理五列。PostgreSQL 会同时移除依赖 `report_next_at` 的旧报告索引。清理后如需回退旧程序，应先恢复旧表定义。[D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
 
 ```sql
 ALTER TABLE workflow

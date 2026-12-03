@@ -253,7 +253,7 @@ func currentExecution(ctx context.Context, tx pgx.Tx, id string) (execution, err
 		t.lease_expires_at IS NOT NULL,w.status='RUNNING' AND w.deadline_at>clock_timestamp(),
 		coalesce(t.lease_expires_at,s.last_heartbeat_at+`+faultInterval+`,'-infinity'::timestamptz)>clock_timestamp()
 		AND t.lease_expires_at IS DISTINCT FROM 'infinity'::timestamptz,
-		t.result_type_url,t.result_data,coalesce(t.error_message,'')
+		t.result_type_url,t.result_data,coalesce(t.receipt_error_message,t.error_message,'')
 		FROM task t JOIN workflow w ON w.id=t.workflow_id LEFT JOIN worker_session s ON s.instance_id=t.lease_owner
 		WHERE t.execution_id=$1`, id).Scan(&x.workflowID, &x.step, &x.owner, &x.status, &x.attempt, &x.maxAttempts,
 		&x.pending, &x.open, &x.live, &x.outputType, &x.output, &x.message)

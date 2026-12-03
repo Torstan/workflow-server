@@ -2,7 +2,7 @@
 
 1. User requests create Workflows. There is no public CreateTask/RunTask/RetryTask API.
 2. Only Scheduler-owned code may read or write workflow and task state. All task writers serialize ownership changes on the workflow. Operations that must serialize against instance renewal acquire the worker session first, then the workflow, then its tasks.
-3. Steps declare business type, version, input bindings, dependencies, conditions and policy. The Scheduler prepares eligible steps and advances the DAG. Workers request one matching type/version per free local slot over gRPC.
+3. Steps declare business type, version, input bindings, dependencies, conditions and policy. Scheduler checks that every step version is in the positive int32 range before persisting the workflow. It prepares eligible steps and advances the DAG. Workers request one matching type/version per free local slot over gRPC.
 4. Public APIs expose Workflow and Step semantics. Database row IDs, lock ownership, scheduling queries and retry machinery are internal.
 5. Final-workflow notification belongs to the business layer. Delivery failures leave the committed workflow result available for queries.
 6. Behavior assertions import only `workflowmvp/tests/contract`. Wire assertions may use generated protobuf packages. Implementation adapters start the system. Contract assertions never query PostgreSQL or call internal scheduling functions.

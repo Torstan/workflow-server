@@ -259,6 +259,61 @@ func TestPullRetryReplayAndFailFast(t *testing.T) {
 	}
 }
 
+func TestFailedReceiptSurvivesWorkflowClosure(t *testing.T) {
+	for _, tc := range []struct {
+		close, workflow, taskType, report, reason string
+	}{
+		{"cancel", "contract.parallel", "retry", "", "workflow cancelled"},
+		{"sibling", "contract.parallel", "retry", "temporary", "workflow failed"},
+		{"deadline", "contract.active-deadline", "enrich", "temporary", "workflow deadline exceeded"},
+	} {
+		t.Run(tc.close, func(t *testing.T) {
+			c, ep := newWorkers(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			id := submit(t, ctx, c, tc.workflow)
+			work := pull(t, ctx, ep[0], "A", tc.taskType)
+			if err := ep[0].Report(ctx, "A", work, api.StepFailed, nil, tc.report); err != nil {
+				t.Fatal(err)
+			}
+			entered(t, ctx, c, id, work.StepName, api.StepReady)
+			switch tc.close {
+			case "cancel":
+				if err := c.Cancel(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+			case "sibling":
+				peer := pull(t, ctx, ep[0], "P", "peer")
+				if err := ep[0].Report(ctx, "P", peer, api.StepFailed, nil, tc.reason); err != nil {
+					t.Fatal(err)
+				}
+			case "deadline":
+				time.Sleep(work.WorkflowRemaining)
+			}
+			closedAt := entered(t, ctx, c, id, work.StepName, api.StepCancelled)
+			if err := ep[1].Report(ctx, "A", work, api.StepFailed, nil, tc.report); err != nil {
+				t.Errorf("replay of accepted failure: %v", err)
+			}
+			if err := ep[1].Report(ctx, "A", work, api.StepFailed, nil, tc.reason); !errors.Is(err, api.ErrResultConflict) {
+				t.Errorf("replay using closure reason: got %v, want result conflict", err)
+			}
+			if err := ep[1].Report(ctx, "A", work, api.StepSucceeded, nil, ""); !errors.Is(err, api.ErrResultConflict) {
+				t.Errorf("replay as success: got %v, want result conflict", err)
+			}
+			d, err := c.GetWorkflow(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range d.Steps {
+				if s.Name == work.StepName && s.Status == api.StepCancelled && s.Message == tc.reason && s.StateChangedAtUnixMicro == closedAt {
+					return
+				}
+			}
+			t.Fatalf("step %s after replays: got %+v, want CANCELLED at %d with reason %q", work.StepName, d.Steps, closedAt, tc.reason)
+		})
+	}
+}
+
 func TestWorkflowSlotHeldWhileWaitingAndRunning(t *testing.T) {
 	c, ep := newWorkers(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

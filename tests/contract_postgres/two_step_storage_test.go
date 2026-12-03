@@ -130,7 +130,8 @@ func (f twoStepFixture) checkTerminalFields(t *testing.T, ctx context.Context, r
 			       result_type_url IS NOT DISTINCT FROM nullif(@outputType, '') AS result_type_url, result_data IS NOT DISTINCT FROM @output::bytea AS result_data,
 			       priority = @priority AS priority, attempt = 1 AS attempt, max_attempts = @maxAttempts AS max_attempts,
 			       lease_owner = @owner AS lease_owner, lease_expires_at IS NULL AS lease_expires_at,
-			       error_message IS NOT DISTINCT FROM nullif(@error, '') AS error_message, created_at BETWEEN @beforeCreate AND @afterCreate AS created_at,
+			       error_message IS NOT DISTINCT FROM nullif(@error, '') AS error_message, receipt_error_message IS NULL AS receipt_error_message,
+			       created_at BETWEEN @beforeCreate AND @afterCreate AS created_at,
 			       updated_at BETWEEN @pullStarted AND @pullReturned AS updated_at,
 			       to_jsonb(t)->>'started_at' IS NULL AS started_at,
 			       completed_at BETWEEN created_at AND clock_timestamp() AS completed_at

@@ -42,7 +42,7 @@
 
 - `business/app` 用 `workflow.ProtoEnvelope` 接收提交载荷，按业务类型调用 `business/demo` 构建 DAG，经 `workflow.Service` 创建工作流。事务提交后 HTTP 返回 202 和工作流 ID。提供回调地址时，`Service` 在返回前按工作流 ID 登记一条内存记录。查询调用 `workflow.Service.GetResult` 读取持久化状态和结果，可由连接同一 PostgreSQL 的任一后端处理。
 - `cmd/app` 默认在 `127.0.0.1:9090` 提供 worker gRPC。跨主机连接要求双向 TLS，受专用 Worker CA 信任的客户端可领取任意类型的就绪步骤。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls)
-- Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency` 和 `worker_session`。维护循环检查依赖、条件和输入绑定，并全局回收到期执行。同一数据库至少需要一个运行中的维护循环。领取事务独占 READY 步骤及并发名额。发送成功记 WAITING，首个任务心跳记 RUNNING，首报即结果可直接结算。未首报和节点失联的回收门槛各为 20 秒。工作流取消、到期或步骤最终失败时，同一事务关闭未完成步骤。到期的工作流返回创建时配置的 fallback。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
+- Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency` 和 `worker_session`。创建前校验每个步骤的版本属于正 `int32` 范围。维护循环检查依赖、条件和输入绑定，并全局回收到期执行。同一数据库至少需要一个运行中的维护循环。领取事务独占 READY 步骤及并发名额。发送成功记 WAITING，首个任务心跳记 RUNNING，首报即结果可直接结算。未首报和节点失联的回收门槛各为 20 秒。工作流取消、到期或步骤最终失败时，同一事务关闭未完成步骤，保留已接受且尚未被新领取取代的失败回执。到期的工作流返回创建时配置的 fallback。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
 - 所有步骤成功或跳过后，Scheduler 在 PostgreSQL 提交汇总结果和 `REPORTING`，再将未到期的工作流结算为 `SUCCEEDED`。任一维护实例均可接续已提交的汇总。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
 - `CompletionWatcher` 每轮用一次 `workflow.Service.GetResult` 读取每条待通知工作流的状态和结果，再把 `workflow.Result` 交给 `Notifier` 投递。成功后清除登记，失败后重试。后端重启会丢失进程内待通知记录，已提交的工作流仍在 PostgreSQL 中。[业务类型决策 D012](DECISIONS.md#d012-业务层复用工作流载荷与结果)
 

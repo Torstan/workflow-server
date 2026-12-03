@@ -246,11 +246,15 @@ func (s *Postgres) PromoteDependencies(ctx context.Context) (int64, error) {
 	return total, nil
 }
 
-// All callers hold the workflow row. Closed tasks relinquish their executions,
-// including their pending first report, in the same transaction as the workflow.
+// Callers hold the workflow row. An unreserved READY step with an execution ID
+// holds an accepted failure receipt. For other open steps the subquery returns
+// no row, clearing all three receipt fields and revoking any active grant.
 func cancelOpenSteps(ctx context.Context, tx pgx.Tx, wid, reason string) error {
-	_, err := tx.Exec(ctx, `UPDATE task SET status='CANCELLED',completed_at=clock_timestamp(),error_message=$2,
-		state_changed_at_us=`+stateTimeSQL+`,lease_owner=NULL,lease_expires_at=NULL,execution_id=NULL
+	_, err := tx.Exec(ctx, `UPDATE task t SET status='CANCELLED',completed_at=clock_timestamp(),error_message=$2,
+		state_changed_at_us=`+stateTimeSQL+`,lease_expires_at=NULL,
+		(lease_owner,execution_id,receipt_error_message) = (
+			SELECT t.lease_owner,t.execution_id,coalesce(t.error_message,'')
+			WHERE t.status='READY' AND t.lease_expires_at IS NULL AND t.execution_id IS NOT NULL)
 		WHERE workflow_id=$1 AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED','SKIPPED')`, wid, reason)
 	return err
 }

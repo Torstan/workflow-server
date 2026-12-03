@@ -48,7 +48,9 @@ func (w *workflow) close(status api.WorkflowStatus, reason string, now time.Time
 	for _, s := range w.steps {
 		if s.active() || s.Status == api.StepReady || s.Status == api.StepBlocked {
 			s.enter(api.StepCancelled, reason, now)
-			s.owner, s.execution, s.result = "", "", nil
+			if s.result == nil {
+				s.owner, s.execution = "", ""
+			}
 		}
 	}
 }
@@ -84,7 +86,7 @@ func (r *Runtime) Submit(_ context.Context, q api.SubmitRequest) (api.SubmitResp
 		add("after", "format", api.StepSkipped, 1)
 		w.status = api.WorkflowSucceeded
 	case "contract.timeout", "contract.active-deadline":
-		add("slow", "enrich", api.StepReady, 1)
+		add("slow", "enrich", api.StepReady, 3)
 		w.resultStep = "slow"
 		w.deadline = now.Add(40 * time.Millisecond)
 		if q.RequestType == "contract.active-deadline" {

@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -67,6 +69,9 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 	id := newID()
 	ts := make([]store.NewTask, 0, len(c.Tasks))
 	for _, t := range c.Tasks {
+		if t.Version < 1 || t.Version > math.MaxInt32 {
+			return "", fmt.Errorf("step %q has version %d, want 1..%d", t.Key, t.Version, math.MaxInt32)
+		}
 		if t.MaxAttempts <= 0 {
 			t.MaxAttempts = 3
 		}

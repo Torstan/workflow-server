@@ -3,6 +3,9 @@ package contract_test
 import (
 	"bytes"
 	"context"
+	"math"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,6 +119,37 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 			f.checkTerminalFields(t, ctx, reports, steps, api.WorkflowResult{Status: tc.workflow, Output: wantOutput, ErrorMessage: terminal.ErrorMessage})
 		})
 	}
+}
+
+func TestCreateRejectsUnpullableStepVersion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f := newTwoStepWorkflow(t, ctx, false)
+	step := &f.request.Tasks[1]
+	invalid := []int{0, -1}
+	if strconv.IntSize > 32 {
+		maxVersion := int(math.MaxInt32)
+		invalid = append(invalid, maxVersion+1)
+	}
+	for _, version := range invalid {
+		step.Version = version
+		id, err := f.service.Create(ctx, f.request)
+		if id != "" || err == nil || !strings.Contains(err.Error(), step.Key) || !strings.Contains(err.Error(), strconv.Itoa(version)) {
+			t.Errorf("create with %s version %d: got id=%q err=%v, want empty ID and error identifying the step and version", step.Key, version, id, err)
+		}
+	}
+	step.Version = math.MaxInt32
+	id, err := f.service.Create(ctx, f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool {
+		work, err := f.worker.Pull(ctx, "B", step.Type, math.MaxInt32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return work != nil && work.WorkflowID == id && work.StepName == step.Key
+	})
 }
 
 func (f twoStepFixture) checkStepStates(t *testing.T, ctx context.Context, status api.WorkflowStatus, first, second api.StepStatus) map[string]api.StepInfo {

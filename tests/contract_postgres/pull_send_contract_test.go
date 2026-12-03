@@ -125,8 +125,9 @@ func TestWorkflowSlotHeldBeforePullResponse(t *testing.T) {
 		_, err := c.a.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "A", TaskType: "retry", TaskVersion: 1})
 		done <- err
 	}()
+	var first *pb.AssignedTask
 	select {
-	case first := <-assigned:
+	case first = <-assigned:
 		if first.GetWorkflowId() != id || first.GetStepName() != "retry" || first.GetExecutionId() == "" {
 			t.Fatalf("expected A to be assigned retry, got %v", first)
 		}
@@ -140,9 +141,20 @@ func TestWorkflowSlotHeldBeforePullResponse(t *testing.T) {
 	if err != nil || peer.GetTask() != nil {
 		t.Fatalf("sibling Pull while A's response was held: got %v, err %v, want an empty response", peer, err)
 	}
+	// The reserved READY step has an execution ID but no accepted result.
+	if err := c.Cancel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
 	close(send)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	_, err = c.b.ReportResult(ctx, &pb.CompleteRequest{
+		InstanceId: "A", WorkflowId: id, StepName: first.StepName, ExecutionId: first.ExecutionId,
+		Status: pb.CompletionStatus_COMPLETION_STATUS_FAILED,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("first report after cancellation of reserved READY step: got %v, want FailedPrecondition", err)
 	}
 }
 

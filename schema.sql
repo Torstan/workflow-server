@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS task (
   max_attempts int NOT NULL DEFAULT 3 CHECK(max_attempts > 0),
   lease_owner text, lease_expires_at timestamptz,
   error_message text,
+  receipt_error_message text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, completed_at timestamptz,
   UNIQUE(workflow_id, task_key)
 );
@@ -96,7 +97,7 @@ COMMENT ON COLUMN task.task_key IS
 COMMENT ON COLUMN task.task_type IS
   '步骤的业务类型，用来匹配 worker 的处理函数。数据库允许最多 64 个字符的非 NULL 文本，领取请求必须指定非空类型。';
 COMMENT ON COLUMN task.task_version IS
-  '步骤版本，与 task_type 一起匹配 worker。数据库允许 -2147483648 至 2147483647 的整数且不可为 NULL。worker 可领取的版本为 1 至 2147483647。';
+  '步骤版本，与 task_type 一起匹配 worker。创建和领取要求 1 至 2147483647 的整数。数据库列为非 NULL 的 integer。';
 COMMENT ON COLUMN task.execution_id IS
   '当前领取或仍保留结果回执的执行轮次 ID，用于识别迟到上报和同轮重报。每次领取生成 32 个小写十六进制字符。允许 NULL，非 NULL 值在表内唯一。';
 COMMENT ON COLUMN task.status IS
@@ -129,6 +130,8 @@ COMMENT ON COLUMN task.lease_expires_at IS
   '待首报预留的截止时间。infinity 表示已预留但尚不可发送，有限时间戳表示 20 秒首报窗口的截止时刻，NULL 表示无待首报预留。已确认的执行按实例心跳判活。';
 COMMENT ON COLUMN task.error_message IS
   '记录步骤准备失败、执行失败、回收或取消的原因，也用于比对同轮结果重报。允许文本或 NULL，NULL 表示未记录原因。';
+COMMENT ON COLUMN task.receipt_error_message IS
+  '工作流关闭时保留的本轮已接受失败原文，供重报比对。空字符串代表 worker 上报空消息，NULL 表示没有这种回执。';
 COMMENT ON COLUMN task.created_at IS
   '步骤创建时刻，参与依赖推进、领取和详情排序。必填时间戳，默认取创建事务的 now()。';
 COMMENT ON COLUMN task.updated_at IS
