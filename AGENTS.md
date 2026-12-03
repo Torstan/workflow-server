@@ -73,6 +73,7 @@
 
 ## 测试与验证
 
+- 提交代码前，在仓库根目录执行 `make test`。
 - 测试依赖 contract，验证可观察行为，不复制生产算法，不以私有字段、SQL 布局或内部调用顺序固定实现。
 - 行为契约测试通过 `tests/contract` 使用系统；网络协议契约测试可以依赖生成的 protobuf 包。实现接线放在 `implementation_fixture_test.go` 或既有测试驱动中；契约断言不得导入实现包或查询 PostgreSQL。
 - `tests/contract` 与 `tests/contract_postgres` 中的 `suite_test.go`、`workflow_contract_test.go`、`pull_contract_test.go` 必须保持逐字一致；不得为 PG 实现降低断言要求。

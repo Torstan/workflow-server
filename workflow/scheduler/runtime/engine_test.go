@@ -1,0 +1,39 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+func TestMaintenanceLogLevel(t *testing.T) {
+	running := context.Background()
+	stopped, cancel := context.WithCancel(running)
+	cancel()
+	canceledQuery := fmt.Errorf("query: %w", context.Canceled)
+	dbFailure := errors.New("connection refused")
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want slog.Level
+	}{
+		{"shutdown", stopped, canceledQuery, slog.LevelInfo},
+		{"all attempts canceled", stopped, errors.Join(context.Canceled, canceledQuery), slog.LevelInfo},
+		{"scheduler running", running, context.Canceled, slog.LevelError},
+		{"query timed out", stopped, context.DeadlineExceeded, slog.LevelError},
+		{"database failure during shutdown", stopped, fmt.Errorf("connect: %w", errors.Join(canceledQuery, dbFailure)), slog.LevelError},
+	} {
+		var output bytes.Buffer
+		e := Engine{Log: slog.New(slog.NewTextHandler(&output, nil))}
+		e.logMaintenanceError(tc.ctx, "claim reports", tc.err)
+		if !strings.Contains(output.String(), "level="+tc.want.String()+" ") {
+			t.Errorf("%s: want level %s, got %s", tc.name, tc.want, output.String())
+		}
+	}
+}

@@ -1,6 +1,6 @@
 PROTOC ?= protoc
 
-.PHONY: proto test demo-help
+.PHONY: proto test _test-checks demo-help
 
 proto:
 	$(PROTOC) \
@@ -13,8 +13,16 @@ proto:
 	$(PROTOC) --go-grpc_out=. --go-grpc_opt=module=workflowmvp \
 	  -I proto proto/workflow/worker/worker.proto
 
+test: SHELL := /bin/bash
 test:
-	go test ./...
+	@set -o pipefail; \
+	$(MAKE) --no-print-directory _test-checks 2>&1 | \
+	awk '{ print; fflush() } \
+	     /(^|[^[:alnum:]_])ERROR([^[:alnum:]_]|$$)/ { errors++ } \
+	     END { if (errors) { print "make test failed: " errors " ERROR log line(s)"; exit 1 } }'
+
+_test-checks: verify-formal
+	bash tests/scripts/test-postgres-contract.sh ./...
 
 demo-help:
 	@echo "1. make proto"
@@ -26,3 +34,9 @@ demo-help:
 .PHONY: contract-test
 contract-test:
 	go test ./tests/contract -v
+
+.PHONY: verify-formal
+verify-formal:
+	docker run --rm --platform linux/amd64 -v "$(CURDIR):/src:ro" \
+		ghcr.io/viperproject/gobra@sha256:11876e2d20efe71560db6fa963ed4d537b0c0e7ca277e9416a17e2b4d0aa1910 \
+		--overflow --int32 --module workflowmvp -I /src -i /src/workflow/scheduler/internal/store/settlement.go

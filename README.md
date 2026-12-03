@@ -101,10 +101,24 @@ worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 
 
 ## 验证
 
+`make test` 先执行 Gobra，再对全仓 Go 测试启用 vet 和 race 检测，包含真实 PostgreSQL 契约测试。任一命令失败，或标准输出、标准错误中出现独立的大写 `ERROR` 标记，`make test` 返回 `2`。全部通过且无此标记时返回 `0`。
+
 ```bash
 go test -race -count=1 ./...
 go vet ./...
+make verify-formal
 ```
+
+### 步骤结算的形式化验证
+
+`make verify-formal` 用 Gobra 直接验证 Scheduler 调用的 `settleAttempt`。需要能运行 `linux/amd64` 容器的 Docker。首次运行会拉取固定摘要的官方镜像，其中包含 Gobra `f9a0259` 和 Z3 `4.16.0`。验证器按 32 位 `int` 检查整数溢出。证明通过时输出 `Gobra found 0 errors`，失败时命令返回非零退出码。[生产函数及契约](workflow/scheduler/internal/store/settlement.go) · [验证命令](Makefile)
+
+尝试上限取 PostgreSQL `integer` 的正数范围（1 至 2147483647）。结算前，已用次数在零与上限之间，尚待首报的执行仍有余额，成功结果来自 worker 上报。
+
+- 结果作首报时次数加一。已有心跳确认的执行和超时回收都保留原次数。结算后的次数仍在零与上限之间。
+- 成功结果总是进入 `SUCCEEDED`，包括最后一次尝试。业务失败或超时回收时，有余额进入 `READY`，耗尽进入 `FAILED`。
+
+数据库中的首个心跳计次、结算写入、旧执行隔离和回执重放由真实 PostgreSQL 契约测试覆盖。[Pull 契约](tests/contract_postgres/pull_contract_test.go) · [跨实例回执](tests/contract_postgres/pull_receipt_test.go)
 
 ### 一条命令验证跨实例结果
 

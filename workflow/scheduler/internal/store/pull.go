@@ -297,25 +297,18 @@ func (s *Postgres) FinishExecution(ctx context.Context, req *workerpb.CompleteRe
 // Only a worker result preserves a receipt. A timed-out reservation consumes
 // no attempt, while a RUNNING execution already consumed its attempt on first report.
 func (x execution) finish(ctx context.Context, tx pgx.Tx, id string, result *workerpb.CompleteRequest, message string) error {
-	next := model.Ready
+	succeeded := result.GetStatus() == workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED
+	attempt, next := settleAttempt(x.attempt, x.maxAttempts, x.pending, result != nil, succeeded)
 	var outputType any
-	if result != nil && x.pending {
-		x.attempt++
-	}
 	if result.GetOutput() != nil {
 		outputType = result.Output.TypeUrl
-	}
-	if result.GetStatus() == workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		next = model.Succeeded
-	} else if x.attempt >= x.maxAttempts {
-		next = model.Failed
 	}
 	_, err := tx.Exec(ctx, `UPDATE task SET status=$2::varchar,attempt=$3,lease_expires_at=NULL,
 		lease_owner=CASE WHEN $4 THEN lease_owner END,execution_id=CASE WHEN $4 THEN execution_id END,
 		result_type_url=$5,result_data=$6,error_message=$7,
 		state_changed_at_us=CASE WHEN status<>$2::varchar THEN `+stateTimeSQL+` ELSE state_changed_at_us END,
 		completed_at=CASE WHEN $2::varchar IN ('SUCCEEDED','FAILED') THEN clock_timestamp() END
-		WHERE execution_id=$1`, id, next, x.attempt, result != nil, outputType, result.GetOutput().GetValue(), nullstr(message))
+		WHERE execution_id=$1`, id, next, attempt, result != nil, outputType, result.GetOutput().GetValue(), nullstr(message))
 	if err != nil {
 		return err
 	}

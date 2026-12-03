@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
+
 	"workflowmvp/workflow/internal/reporter"
 	"workflowmvp/workflow/scheduler/internal/store"
 )
@@ -34,26 +36,51 @@ func (e *Engine) Run(ctx context.Context) error {
 			return nil
 		case <-maint.C:
 			if _, x := e.Store.ExpireWorkflows(ctx); x != nil {
-				e.Log.Error("expire workflows", "err", x)
+				e.logMaintenanceError(ctx, "expire workflows", x)
 			}
 			if x := e.Store.ReclaimExpiredTasks(ctx); x != nil {
-				e.Log.Error("reclaim worker executions", "err", x)
+				e.logMaintenanceError(ctx, "reclaim worker executions", x)
 			}
 			if _, x := e.Store.PromoteDependencies(ctx); x != nil {
-				e.Log.Error("promote dependencies", "err", x)
+				e.logMaintenanceError(ctx, "promote dependencies", x)
 			}
 			if x := e.Store.ReconcileWorkflows(ctx); x != nil {
-				e.Log.Error("reconcile workflows", "err", x)
+				e.logMaintenanceError(ctx, "reconcile workflows", x)
 			}
 			e.report(ctx)
 		}
 	}
 }
 
+func (e *Engine) logMaintenanceError(ctx context.Context, operation string, err error) {
+	if ctx.Err() == context.Canceled && onlyCancellation(err) {
+		e.Log.Info(operation, "err", err)
+		return
+	}
+	e.Log.Error(operation, "err", err)
+}
+
+// pgx can join errors from several connection attempts. A cancellation in one
+// attempt must not hide a database failure in another.
+func onlyCancellation(err error) bool {
+	if !errors.Is(err, context.Canceled) {
+		return false
+	}
+	var group interface{ Unwrap() []error }
+	if errors.As(err, &group) {
+		for _, cause := range group.Unwrap() {
+			if !onlyCancellation(cause) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (e *Engine) report(ctx context.Context) {
 	ws, err := e.Store.ClaimReports(ctx, e.Config.Owner, e.Config.ClaimBatch, e.Config.LeaseDuration)
 	if err != nil {
-		e.Log.Error("claim reports", "err", err)
+		e.logMaintenanceError(ctx, "claim reports", err)
 		return
 	}
 	for _, w := range ws {
