@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -18,9 +16,6 @@ import (
 	workerpb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow/worker"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -40,29 +35,7 @@ func main() {
 }
 
 func serve(ctx context.Context, address string, slots int, tlsFiles workertls.Files) error {
-	cert, ca, err := tlsFiles.Load()
-	if err != nil {
-		return fmt.Errorf("worker TLS configuration: %w", err)
-	}
-	transport := insecure.NewCredentials()
-	if cert != nil {
-		transport = credentials.NewTLS(&tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{*cert},
-			RootCAs:      ca,
-		})
-	} else {
-		addr, err := net.ResolveTCPAddr("tcp", address)
-		if err != nil {
-			return fmt.Errorf("resolve Scheduler address: %w", err)
-		}
-		if !addr.IP.IsLoopback() {
-			return errors.New("non-loopback Scheduler requires mutual TLS (-tls-cert, -tls-key, -tls-ca)")
-		}
-		// Dial the same resolved address that passed the loopback check.
-		address = addr.String()
-	}
-	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(transport))
+	conn, err := tlsFiles.Dial(address)
 	if err != nil {
 		return err
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,11 +25,17 @@ import (
 	"workflowmvp/workflow"
 	pg "workflowmvp/workflow/integration/postgres"
 	"workflowmvp/workflow/scheduler"
+	"workflowmvp/workflow/worker"
 )
 
 func newClient(t *testing.T) *pg.Driver {
 	t.Helper()
-	d := pg.New(newPool(t))
+	return clientForPool(t, newPool(t))
+}
+
+func clientForPool(t *testing.T, pool *pgxpool.Pool) *pg.Driver {
+	t.Helper()
+	d := pg.New(pool)
 	t.Cleanup(func() {
 		if err := d.Close(); err != nil {
 			t.Error(err)
@@ -40,15 +47,47 @@ func newClient(t *testing.T) *pg.Driver {
 func newWorkers(t *testing.T) (api.Client, [2]api.WorkerEndpoint) {
 	t.Helper()
 	d := newClient(t)
+	return d, workerEndpoints(t, d)
+}
+
+func workerEndpoints(t *testing.T, d *pg.Driver) [2]api.WorkerEndpoint {
+	t.Helper()
 	var endpoints [2]api.WorkerEndpoint
 	for i, s := range d.Schedulers {
 		client, _ := connectWorker(t, s)
 		endpoints[i] = workerEndpoint{rpc: client, scheduler: s}
 	}
-	return d, endpoints
+	return endpoints
 }
 
-func workflowQueryFixtures(t *testing.T) (func(int) *httptest.Server, api.WorkerEndpoint, string) {
+func terminalFailureWorkflow(t *testing.T, ctx context.Context, preparationFailure bool) (api.Client, [2]api.WorkerEndpoint, string) {
+	t.Helper()
+	d := newClient(t)
+	const textType = "type.googleapis.com/google.protobuf.StringValue"
+	failing := workflow.TaskDefinition{
+		Key: "failing", Type: "failing", Version: 1, InputTypeURL: textType,
+		DependsOn: []string{"completed"}, MaxAttempts: 1,
+	}
+	if preparationFailure {
+		failing.Condition = "(" // Invalid expression evaluated after completed succeeds.
+	}
+	id, err := workflow.NewService(d.Schedulers[0]).Create(ctx, workflow.CreateRequest{
+		Type: "terminal-siblings", Version: 1, MaxConcurrency: 3, Timeout: time.Minute,
+		Input: workflow.ProtoEnvelope{TypeURL: textType}, ResultTaskKey: "failing",
+		Tasks: []workflow.TaskDefinition{
+			{Key: "completed", Type: "completed", Version: 1, InputTypeURL: textType},
+			{Key: "skipped", Type: "skipped", Version: 1, InputTypeURL: textType, Condition: "false"},
+			{Key: "peer", Type: "peer", Version: 1, InputTypeURL: textType},
+			failing,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, workerEndpoints(t, d), id
+}
+
+func workflowQueryFixtures(t *testing.T) (api.Client, func(int) *httptest.Server, api.WorkerEndpoint, string) {
 	t.Helper()
 	d := newClient(t)
 	wf := workflow.NewService(d.Schedulers[0])
@@ -75,7 +114,7 @@ func workflowQueryFixtures(t *testing.T) (func(int) *httptest.Server, api.Worker
 		t.Cleanup(server.Close)
 		return server
 	}
-	return startHTTP, workerEndpoint{rpc: client, scheduler: d.Schedulers[1]}, id
+	return d, startHTTP, workerEndpoint{rpc: client, scheduler: d.Schedulers[1]}, id
 }
 
 // workersWithPausableMaintenance keeps RPCs available while the maintenance drivers stop.
@@ -93,15 +132,10 @@ func workersWithPausableMaintenance(t *testing.T) (api.Client, [2]api.WorkerEndp
 		return d, stop
 	}
 	d, stop := start()
-	var endpoints [2]api.WorkerEndpoint
-	for i, s := range d.Schedulers {
-		client, _ := connectWorker(t, s)
-		endpoints[i] = workerEndpoint{rpc: client, scheduler: s}
-	}
-	return d, endpoints, stop, func() { start() }
+	return d, workerEndpoints(t, d), stop, func() { start() }
 }
 
-func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOption) (pb.WorkerSchedulerClient, func()) {
+func serveWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOption) (string, func()) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -117,9 +151,15 @@ func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOpti
 			t.Error(err)
 		}
 	})
+	return listener.Addr().String(), server.GracefulStop
+}
+
+func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOption) (pb.WorkerSchedulerClient, func()) {
+	t.Helper()
+	address, drain := serveWorker(t, s, opts...)
 	// Advertise a finite trailer budget so the transport suite can exercise
 	// a failed final status after a DATA frame has already been queued.
-	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithMaxHeaderListSize(16<<10))
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithMaxHeaderListSize(16<<10))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +168,30 @@ func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOpti
 			t.Error(err)
 		}
 	})
-	return pb.NewWorkerSchedulerClient(conn), server.GracefulStop
+	return pb.NewWorkerSchedulerClient(conn), drain
+}
+
+func receiptFixture(t *testing.T, intercept grpc.UnaryServerInterceptor) (api.Client, pb.WorkerSchedulerClient, string) {
+	t.Helper()
+	d := newClient(t)
+	address, _ := serveWorker(t, d.Schedulers[0], grpc.UnaryInterceptor(intercept))
+	second, _ := connectWorker(t, d.Schedulers[1])
+	return d, second, address
+}
+
+func runReceiptWorker(ctx context.Context, address string) error {
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var calls atomic.Int32
+	return worker.Run(ctx, pb.NewWorkerSchedulerClient(conn), 1, worker.Handler{
+		TaskType: "retry", TaskVersion: 1,
+		Execute: func(context.Context, *pb.AssignedTask) (*anypb.Any, error) {
+			return nil, fmt.Errorf("receipt test handler call %d", calls.Add(1))
+		},
+	})
 }
 
 type workerEndpoint struct {
@@ -241,4 +304,31 @@ func transportClients(t *testing.T, options ...grpc.ServerOption) transportFixtu
 	a, drain := connectWorker(t, d.Schedulers[0], options...)
 	b, _ := connectWorker(t, d.Schedulers[1])
 	return transportFixture{Client: d, a: a, b: b, drainA: drain, workerStatus: d.Schedulers[1].GetWorkerStatus}
+}
+
+func crashSurvivor(t *testing.T) (api.Client, api.WorkerEndpoint, string) {
+	t.Helper()
+	pool := newPool(t)
+	d := clientForPool(t, pool)
+	rpc, _ := connectWorker(t, d.Schedulers[0])
+	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, pool.Config().ConnConfig.RuntimeParams["search_path"]
+}
+
+// The parent owns the schema. This Scheduler must disappear without running cleanup.
+func serveCrashScheduler(t *testing.T, listener net.Listener, schema string, option grpc.ServerOption) {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	driver := clientForPool(t, pool)
+	if err := scheduler.NewWorkerServer(driver.Schedulers[0], option).Serve(listener); err != nil {
+		t.Fatal(err)
+	}
 }

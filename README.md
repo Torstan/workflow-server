@@ -106,6 +106,28 @@ go test -race -count=1 ./...
 go vet ./...
 ```
 
+### 一条命令验证跨实例结果
+
+在仓库根目录运行以下命令。需要 Go 和可运行 Linux 容器的 Docker，首次运行可能需要下载模块和 PostgreSQL 17 测试镜像。
+
+```bash
+bash tests/scripts/test-wfcheck.sh
+```
+
+脚本编译 `cmd/app` 和 `cmd/wfcheck`，在一个只有私有回环网络的临时容器中建库并启动两个后端进程。每次运行使用独立数据库，结束后清理容器和临时文件。成功时输出 `PASS cross-instance-result` 和工作流 ID。失败时返回非零退出码，输出失败的操作和已取得的工作流 ID。
+
+`wfcheck` 向 A 提交 `demo.async`，立即从 B 查询同一 ID，再通过 B 的 gRPC 依次领取和完成 `enrich`、`format`。输入、中间输出和最终输出各有不同的标记。它核对两次领取的输入，最后核对 B 返回的终态、结果类型和原始 protobuf 字节。测试环境应由本次运行独占，Pull 按步骤类型和版本领取，可能领走同库中的其他工作。
+
+对已经启动、共享独立测试库的两个后端，也可以直接运行客户端。比较不同后端版本时，使用同一份已编译的 `wfcheck`。
+
+```bash
+go run ./cmd/wfcheck cross-instance-result \
+  --submit-http http://127.0.0.1:8080 --query-http http://127.0.0.1:8081 \
+  --worker-grpc 127.0.0.1:9091 --timeout 30s
+```
+
+跨主机 worker gRPC 连接按示例 worker 的约定提供 `--tls-cert`、`--tls-key` 和 `--tls-ca`。[worker 连接配置](#跨主机运行-worker)
+
 ### 真实 PostgreSQL 调度器测试
 
 `tests/contract` 和 `tests/contract_postgres` 运行相同的公开行为断言。前者使用内存参考实现，后者运行两个真实 Scheduler，对每个测试创建独立 schema。测试账号需要在指定测试库内创建和删除 schema 的权限。

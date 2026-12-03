@@ -88,7 +88,7 @@ func (r *Runtime) Submit(_ context.Context, q api.SubmitRequest) (api.SubmitResp
 		w.resultStep = "slow"
 		w.deadline = now.Add(40 * time.Millisecond)
 		if q.RequestType == "contract.active-deadline" {
-			w.deadline = now.Add(time.Second)
+			w.deadline = now.Add(4 * time.Second)
 		}
 	case "contract.parallel", "contract.serial":
 		add("retry", "retry", api.StepReady, 2)

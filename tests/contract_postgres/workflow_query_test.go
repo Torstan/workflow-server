@@ -14,7 +14,7 @@ import (
 )
 
 func TestWorkflowQueryAfterHTTPReplacement(t *testing.T) {
-	startHTTP, endpoint, cancelledID := workflowQueryFixtures(t)
+	workflows, startHTTP, endpoint, cancelledID := workflowQueryFixtures(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
@@ -92,20 +92,35 @@ func TestWorkflowQueryAfterHTTPReplacement(t *testing.T) {
 	}
 
 	final := api.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.FormatOutput", Data: []byte("\x0a\x04done")}
-	for _, step := range []struct {
-		taskType string
-		output   api.ProtoEnvelope
-	}{
-		{"enrich", api.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.EnrichOutput", Data: []byte("\x0a\x05hello")}},
-		{"format", final},
-	} {
-		work := pull(t, ctx, endpoint, "query-test", step.taskType)
-		if work.WorkflowID != accepted.WorkflowID {
-			t.Fatalf("%s assignment = %+v", step.taskType, work)
-		}
-		if err := endpoint.Report(ctx, "query-test", work, api.StepSucceeded, &step.output, ""); err != nil {
-			t.Fatal(err)
-		}
+	upstream := pull(t, ctx, endpoint, "A", "enrich")
+	if upstream.WorkflowID != accepted.WorkflowID || upstream.StepName != "enrich" {
+		t.Fatalf("upstream assignment = %+v", upstream)
+	}
+	if lost, err := endpoint.Heartbeat(ctx, "A", upstream.ExecutionID); err != nil || len(lost) != 0 {
+		t.Fatalf("upstream heartbeat: cancelled %v, err %v", lost, err)
+	}
+	started := entered(t, ctx, workflows, accepted.WorkflowID, "enrich", api.StepRunning)
+	if got, err := endpoint.Pull(ctx, "B", "format", 1); err != nil || got != nil {
+		t.Fatalf("downstream Pull while upstream is RUNNING: got %+v, err %v", got, err)
+	}
+	if lost, err := endpoint.Heartbeat(ctx, "A", upstream.ExecutionID); err != nil || len(lost) != 0 {
+		t.Fatalf("repeated upstream heartbeat: cancelled %v, err %v", lost, err)
+	}
+	if got := entered(t, ctx, workflows, accepted.WorkflowID, "enrich", api.StepRunning); got != started {
+		t.Fatalf("repeated heartbeat changed RUNNING entry time from %d to %d", started, got)
+	}
+	// The submitted input was "hello". Only the upstream report contains "committed".
+	middle := api.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.EnrichOutput", Data: []byte("\x0a\x09committed")}
+	if err := endpoint.Report(ctx, "A", upstream, api.StepSucceeded, &middle, ""); err != nil {
+		t.Fatal(err)
+	}
+	downstream := pull(t, ctx, endpoint, "B", "format")
+	if downstream.WorkflowID != accepted.WorkflowID || downstream.StepName != "format" ||
+		downstream.Input.TypeURL != "type.googleapis.com/demo.FormatInput" || !bytes.Equal(downstream.Input.Data, middle.Data) {
+		t.Fatalf("downstream assignment after upstream completion = %+v; want bound text committed", downstream)
+	}
+	if err := endpoint.Report(ctx, "B", downstream, api.StepSucceeded, &final, ""); err != nil {
+		t.Fatal(err)
 	}
 	eventually(t, func() bool {
 		current = query(accepted.WorkflowID, http.StatusOK)

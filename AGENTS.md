@@ -50,6 +50,7 @@
 | 位置 | 职责与约束 |
 | --- | --- |
 | `cmd/app`、`cmd/demo/async-client`、`cmd/demo/pull-worker` | 后端组装入口、演示提交／接收最终通知的客户端与示例工作进程。 |
+| `cmd/wfcheck` | 进程外契约检查。从 A 提交，通过 B 的公开 worker gRPC 执行，从 B 的 HTTP 查询核对结果。[本地双实例验证](README.md#一条命令验证跨实例结果) |
 | `business/app`、`business/demo` | 业务提交、DAG 构建、状态查询与最终结果通知，通过公开 workflow API 使用引擎。 |
 | `business/contract` | 业务提交、回调配置和完成通知的数据契约。 |
 | `workflow` | 面向业务的 Workflow／Step API、公开类型和 protobuf 辅助入口。 |

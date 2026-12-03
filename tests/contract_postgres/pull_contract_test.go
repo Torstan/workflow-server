@@ -113,6 +113,97 @@ func TestPullExclusiveAndShortResult(t *testing.T) {
 	})
 }
 
+func TestIdleWorkerExpiresAfterEmptyPull(t *testing.T) {
+	t.Parallel()
+	c, ep := newWorkers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	id := submit(t, ctx, c, "contract.chain")
+	entered(t, ctx, c, id, "remote", api.StepReady)
+	sent := time.Now()
+	if w, err := ep[0].Pull(ctx, "idle", "wrong-type", 1); err != nil || w != nil {
+		t.Fatalf("wrong task type: got %+v, %v; want an empty Pull", w, err)
+	}
+	var lastSeen time.Time
+	eventually(t, func() bool {
+		seen, online, err := ep[1].WorkerStatus(ctx, "idle")
+		lastSeen = seen
+		return err == nil && online && !seen.IsZero()
+	})
+	// The server received the empty Pull between sent and our online observation.
+	offlineBy := time.Now().Add(20 * time.Second)
+	for time.Now().Before(offlineBy) {
+		_, online, err := ep[1].WorkerStatus(ctx, "idle")
+		if err != nil || (!online && time.Since(sent) < 20*time.Second) {
+			t.Fatalf("idle worker expired early: online %t, err %v, elapsed %s", online, err, time.Since(sent))
+		}
+		time.Sleep(min(time.Second, time.Until(offlineBy)))
+	}
+	for _, endpoint := range ep {
+		seen, online, err := endpoint.WorkerStatus(ctx, "idle")
+		if err != nil || online || !seen.Equal(lastSeen) {
+			t.Fatalf("idle worker after expiry: last seen %v, online %t, err %v; want offline since %v", seen, online, err, lastSeen)
+		}
+	}
+	work := pull(t, ctx, ep[1], "idle", "enrich")
+	if work.WorkflowID != id || work.StepName != "remote" {
+		t.Fatalf("matching Pull after the empty Pull: %+v", work)
+	}
+}
+
+func TestFailedFirstReportOnLastAttempt(t *testing.T) {
+	c, ep := newWorkers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id := submit(t, ctx, c, "contract.parallel")
+	work := pull(t, ctx, ep[0], "A", "peer") // peer has one attempt.
+	entered(t, ctx, c, id, "peer", api.StepWaiting)
+	if err := ep[1].Report(ctx, "A", work, api.StepFailed, nil, "first and final"); err != nil {
+		t.Fatal(err)
+	}
+	assertSteps(t, ctx, c, id, api.WorkflowFailed, map[string]api.StepStatus{
+		"peer": api.StepFailed, "retry": api.StepCancelled, "missing": api.StepCancelled,
+	})
+	if again, err := ep[0].Pull(ctx, "B", "peer", 1); err != nil || again != nil {
+		t.Fatalf("exhausted step granted again: %+v, %v", again, err)
+	}
+}
+
+func TestBusinessFailureRetriesOnNextPull(t *testing.T) {
+	c, ep := newWorkers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id := submit(t, ctx, c, "contract.parallel")
+	for _, step := range []string{"peer", "missing"} {
+		work := pull(t, ctx, ep[0], "other", step)
+		if err := ep[0].Report(ctx, "other", work, api.StepSucceeded, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := pull(t, ctx, ep[0], "A", "retry")
+	if lost, err := ep[0].Heartbeat(ctx, "A", first.ExecutionID); err != nil || len(lost) != 0 {
+		t.Fatalf("first heartbeat: cancelled %v, err %v", lost, err)
+	}
+	entered(t, ctx, c, id, "retry", api.StepRunning)
+	if err := ep[0].Report(ctx, "A", first, api.StepFailed, nil, "try again"); err != nil {
+		t.Fatal(err)
+	}
+	// This must be the very next RPC. Polling here would hide a retry delay.
+	second, err := ep[1].Pull(ctx, "B", "retry", 1)
+	if err != nil || second == nil || second.WorkflowID != id || second.StepName != "retry" ||
+		second.ExecutionID == "" || second.ExecutionID == first.ExecutionID {
+		t.Fatalf("next Pull after failure: got %+v, %v; want a new grant for %s/retry", second, err, id)
+	}
+	output := &api.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue", Data: []byte{10, 2, 'o', 'k'}}
+	if err := ep[1].Report(ctx, "B", *second, api.StepSucceeded, output, ""); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool {
+		result, err := c.GetResult(ctx, id)
+		return err == nil && result.Status == api.WorkflowSucceeded && result.Output.TypeURL == output.TypeURL && bytes.Equal(result.Output.Data, output.Data)
+	})
+}
+
 func TestPullRetryReplayAndFailFast(t *testing.T) {
 	c, ep := newWorkers(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -264,14 +355,27 @@ func TestPullRecoversMissingFirstReportAndOfflineOwner(t *testing.T) {
 func TestDeadlineFencesConfirmedExecution(t *testing.T) {
 	t.Parallel()
 	c, ep := newWorkers(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	id := submit(t, ctx, c, "contract.active-deadline")
 	work := pull(t, ctx, ep[0], "A", "enrich")
+	// Receipt is later than the grant, and the remaining time is rounded down
+	// to milliseconds. This report is late even if maintenance has not run yet.
+	lateResult := make(chan error, 1)
+	timer := time.AfterFunc(work.WorkflowRemaining+time.Millisecond, func() {
+		lateResult <- ep[1].Report(ctx, "A", work, api.StepSucceeded, nil, "")
+	})
+	defer timer.Stop()
 	if lost, err := ep[0].Heartbeat(ctx, "A", work.ExecutionID); err != nil || len(lost) != 0 {
 		t.Fatalf("confirm: %v %v", lost, err)
 	}
 	entered(t, ctx, c, id, work.StepName, api.StepRunning)
+	if renewals := heartbeatUntilCancelled(t, ctx, ep[0], "A", work.ExecutionID); renewals < 2 {
+		t.Fatalf("only %d periodic heartbeats were accepted before expiry", renewals)
+	}
+	if err := <-lateResult; !errors.Is(err, api.ErrExecutionLost) {
+		t.Fatalf("result after the advertised deadline: got %v, want lost execution", err)
+	}
 	eventually(t, func() bool {
 		result, err := c.GetResult(ctx, id)
 		return err == nil && result.Status == api.WorkflowFailed
@@ -285,6 +389,29 @@ func TestDeadlineFencesConfirmedExecution(t *testing.T) {
 		t.Fatalf("heartbeat after workflow deadline: %v %v", lost, err)
 	}
 	if err := ep[1].Report(ctx, "A", work, api.StepSucceeded, nil, ""); !errors.Is(err, api.ErrExecutionLost) {
-		t.Fatalf("late result: %v", err)
+		t.Fatalf("result after terminal state was observed: %v", err)
+	}
+}
+
+func heartbeatUntilCancelled(t *testing.T, ctx context.Context, ep api.WorkerEndpoint, owner, executionID string) int {
+	t.Helper()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for renewals := 0; ; renewals++ {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for cancellation of %s: %v", executionID, ctx.Err())
+		case <-ticker.C:
+		}
+		lost, err := ep.Heartbeat(ctx, owner, executionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Equal(lost, []string{executionID}) {
+			return renewals
+		}
+		if len(lost) != 0 {
+			t.Fatalf("heartbeat for %s cancelled unrelated executions: %v", executionID, lost)
+		}
 	}
 }

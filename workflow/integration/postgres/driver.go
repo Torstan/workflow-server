@@ -72,7 +72,7 @@ func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitRes
 	case "contract.timeout", "contract.active-deadline":
 		def.Timeout = 40 * time.Millisecond
 		if q.RequestType == "contract.active-deadline" {
-			def.Timeout = time.Second
+			def.Timeout = 4 * time.Second
 		}
 		def.ResultTaskKey = "slow"
 		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1, InputTypeURL: stringType}}

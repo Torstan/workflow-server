@@ -235,7 +235,7 @@
     <div class="legend" aria-label="连线图例">
       <span>提交工作流</span><span class="query">按 ID 查询</span><span class="worker">Worker 调度</span><span class="maintenance">后台维护</span>
     </div>
-    <figcaption><span class="fig">图 1</span>提交响应等待工作流入库。查询每次按 ID 读取 PostgreSQL 中的工作流状态与汇总结果。<a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a></figcaption>
+    <figcaption><span class="fig">图 1</span>提交响应等待工作流入库。查询每次按 ID 读取 PostgreSQL 中的工作流状态与汇总结果。<a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a> · <a href="#wfcheck">跨实例黑盒验证</a></figcaption>
   </figure>
   <div class="notes">
     <div><h3>PostgreSQL 不可用</h3><p>工作流提交、步骤推进和状态查询一并受阻。</p></div>
@@ -492,6 +492,7 @@
     <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。业务和工作流 proto 保留业务提交、结果接收、查询与取消的 gRPC 声明。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="cmd/app/main.go">后端组装</a> · <a href="proto/business/api/backend.proto">业务 proto</a> · <a href="proto/workflow/api/workflow.proto">Workflow proto</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="README.md">工作流运行与配置</a></li>
     <li>仓库用独立契约验证网络协议和调度行为。PostgreSQL 契约测试的两个 Scheduler 实例属于测试接线。 <a href="tests/worker/surface_test.go">公开协议断言</a> · <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
+    <li id="wfcheck">进程外验证时，<code>wfcheck</code> 通过 <code>POST /v1/submit</code> 向后端 A 提交，通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对本次发送的结果字节。本地脚本让两个后端进程共享专用 PostgreSQL。 <a href="cmd/wfcheck/cross_instance.go">检查步骤</a> · <a href="tests/scripts/test-wfcheck.sh">隔离环境</a></li>
   </ul>
   <p class="lead">图示依据仓库源码和默认配置。部署拓扑、现场配置与外部服务可用性需以部署环境为准。</p>
 </section>
