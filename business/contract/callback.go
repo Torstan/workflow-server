@@ -1,3 +1,4 @@
+// Package contract defines configuration for final workflow notifications.
 package contract
 
 type CallbackKind string
@@ -12,8 +13,4 @@ type CallbackSpec struct {
 	Target   string
 	Method   string
 	Insecure bool
-}
-type Submission struct {
-	RequestID, WorkflowID string
-	Callback              CallbackSpec
 }

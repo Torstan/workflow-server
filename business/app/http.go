@@ -46,7 +46,12 @@ func (s *HTTPServer) Handler() http.Handler {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		a, err := s.App.Submit(r.Context(), Request{RequestID: q.RequestID, Type: q.Type, Payload: contract.ProtoEnvelope{TypeURL: q.TypeURL, Data: q.Payload}, Callback: contract.CallbackSpec{Kind: contract.CallbackHTTP, Target: q.CallbackURL}})
+		a, err := s.App.Submit(r.Context(), Request{
+			RequestID: q.RequestID,
+			Type:      q.Type,
+			Payload:   workflow.ProtoEnvelope{TypeURL: q.TypeURL, Data: q.Payload},
+			Callback:  contract.CallbackSpec{Kind: contract.CallbackHTTP, Target: q.CallbackURL},
+		})
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return

@@ -14,7 +14,7 @@ type Builder struct{}
 
 func (Builder) Build(_ context.Context, r app.Request) (workflow.CreateRequest, error) {
 	// Demo expects google.protobuf.StringValue input.
-	m, err := workflow.NewMessage(workflow.ProtoEnvelope{TypeURL: r.Payload.TypeURL, Data: r.Payload.Data})
+	m, err := workflow.NewMessage(r.Payload)
 	if err != nil {
 		return workflow.CreateRequest{}, err
 	}

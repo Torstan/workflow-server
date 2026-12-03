@@ -14,7 +14,7 @@ import (
 type AsyncBuilder struct{}
 
 func (AsyncBuilder) Build(_ context.Context, r app.Request) (workflow.CreateRequest, error) {
-	m, err := workflow.NewMessage(workflow.ProtoEnvelope{TypeURL: r.Payload.TypeURL, Data: r.Payload.Data})
+	m, err := workflow.NewMessage(r.Payload)
 	if err != nil {
 		return workflow.CreateRequest{}, err
 	}
@@ -26,7 +26,7 @@ func (AsyncBuilder) Build(_ context.Context, r app.Request) (workflow.CreateRequ
 		return workflow.CreateRequest{}, err
 	}
 	return workflow.CreateRequest{Type: "demo.async", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
-		Input: workflow.ProtoEnvelope{TypeURL: r.Payload.TypeURL, Data: r.Payload.Data}, Fallback: fallback, ResultTaskKey: "format",
+		Input: r.Payload, Fallback: fallback, ResultTaskKey: "format",
 		Tasks: []workflow.TaskDefinition{
 			{Key: "enrich", Type: "enrich", Version: 1, MaxAttempts: 3,
 				InputTypeURL: "type.googleapis.com/demo.EnrichInput", Bindings: []workflow.Binding{{Target: "text", Source: "workflow.input.text"}, {Target: "suffix", Source: "workflow.input.suffix"}}},

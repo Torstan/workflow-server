@@ -177,7 +177,7 @@ TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?ss
 
 修改 `.proto` 后运行 `make proto`。仓库使用 `protoc-gen-go v1.36.11` 和 `protoc-gen-go-grpc v1.6.2` 生成 `gen/` 下的代码。步骤定义已保留删除字段的编号和名称。新字段使用新编号。
 
-[Workflow 协议](proto/workflow/api/workflow.proto) 和[业务协议](proto/business/api/backend.proto) 同时包含声明与消息。后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。字段绑定使用已注册的业务消息类型。`CompleteRequest` 使用字段 7 传递 worker 实例 ID，原有最终通知 RPC 保留。[通知与结果消息](proto/workflow/worker/worker.proto)
+[Workflow 协议](proto/workflow/api/workflow.proto) 包含工作流的服务与消息声明。后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。字段绑定使用已注册的业务消息类型。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。进程内配置的 gRPC 终态回调默认调用 `Callback.Report`。[通知与结果消息](proto/workflow/worker/worker.proto) · [业务 gRPC 声明移除决策 D011](DECISIONS.md#d011-移除未接入后端的业务-grpc-声明)
 
 ## 当前实现边界
 

@@ -40,11 +40,11 @@
 
 业务方经 `POST /v1/submit` 提交工作流并保存工作流 ID，经 `GET /v1/workflows/{id}` 查询状态和结果。业务服务、Scheduler 和结果通知在同一后端进程中运行。自有 worker 通过 gRPC 独占领取步骤，每秒上报心跳并提交结果。[当前架构图](architecture.html) · [Pull 决策 D006](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤) · [查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果)
 
-- `business/app` 按业务类型调用 `business/demo` 构建 DAG，经 `workflow.Service` 创建工作流。事务提交后 HTTP 返回 202 和工作流 ID。提供回调地址时，返回前登记地址和待通知 ID。查询调用 `workflow.Service.GetResult` 读取持久化状态和结果，可由连接同一 PostgreSQL 的任一后端处理。
+- `business/app` 用 `workflow.ProtoEnvelope` 接收提交载荷，按业务类型调用 `business/demo` 构建 DAG，经 `workflow.Service` 创建工作流。事务提交后 HTTP 返回 202 和工作流 ID。提供回调地址时，`Service` 在返回前按工作流 ID 登记一条内存记录。查询调用 `workflow.Service.GetResult` 读取持久化状态和结果，可由连接同一 PostgreSQL 的任一后端处理。
 - `cmd/app` 默认在 `127.0.0.1:9090` 提供 worker gRPC。跨主机连接要求双向 TLS，受专用 Worker CA 信任的客户端可领取任意类型的就绪步骤。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls)
 - Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency` 和 `worker_session`。维护循环检查依赖、条件和输入绑定，并全局回收到期执行。同一数据库至少需要一个运行中的维护循环。领取事务独占 READY 步骤及并发名额。发送成功记 WAITING，首个任务心跳记 RUNNING，首报即结果可直接结算。未首报和节点失联的回收门槛各为 20 秒。工作流取消、到期或步骤最终失败时，同一事务关闭未完成步骤。到期的工作流返回创建时配置的 fallback。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
 - 所有步骤成功或跳过后，Scheduler 在 PostgreSQL 提交汇总结果和 `REPORTING`，再将未到期的工作流结算为 `SUCCEEDED`。任一维护实例均可接续已提交的汇总。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
-- `CompletionWatcher` 经 `workflow.Service` 读取终态和结果，`Notifier` 向业务接收器投递。接收器故障会延迟通知。后端重启会丢失进程内待通知记录，已提交的工作流仍在 PostgreSQL 中。
+- `CompletionWatcher` 每轮用一次 `workflow.Service.GetResult` 读取每条待通知工作流的状态和结果，再把 `workflow.Result` 交给 `Notifier` 投递。成功后清除登记，失败后重试。后端重启会丢失进程内待通知记录，已提交的工作流仍在 PostgreSQL 中。[业务类型决策 D012](DECISIONS.md#d012-业务层复用工作流载荷与结果)
 
 使用、配置和验证见 [README.md](README.md)，架构硬约束见 [ARCHITECTURE.md](ARCHITECTURE.md)，状态归属和通知边界见 [DECISIONS.md](DECISIONS.md)。
 
@@ -53,7 +53,7 @@
 | `cmd/app`、`cmd/demo/async-client`、`cmd/demo/pull-worker` | 后端组装入口、演示提交／接收最终通知的客户端与示例工作进程。 |
 | `cmd/wfcheck` | 进程外契约检查。从 A 提交，通过 B 的公开 worker gRPC 执行，从 B 的 HTTP 查询核对结果。[本地双实例验证](README.md#一条命令验证跨实例结果) |
 | `business/app`、`business/demo` | 业务提交、DAG 构建、状态查询与最终结果通知，通过公开 workflow API 使用引擎。 |
-| `business/contract` | 业务提交、回调配置和完成通知的数据契约。 |
+| `business/contract` | 终态通知的回调配置。 |
 | `workflow` | 面向业务的 Workflow／Step API、公开类型和 protobuf 辅助入口。 |
 | `workflow/scheduler`、`workflow/scheduler/internal/store` | 工作流创建、查询、取消、期限和依赖推进、worker gRPC 协议与 PostgreSQL 所有权事务。 |
 | `workflow/worker` | worker SDK 的本地槽位、独立心跳、handler 取消与结果重报。 |

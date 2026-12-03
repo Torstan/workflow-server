@@ -5,7 +5,10 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"sync"
@@ -20,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 	"workflowmvp/business/app"
+	"workflowmvp/business/contract"
 	"workflowmvp/business/demo"
 	pb "workflowmvp/gen/workflow/worker"
 	api "workflowmvp/tests/contract"
@@ -195,6 +199,75 @@ func workflowQueryFixtures(t *testing.T) (api.Client, func(int) *httptest.Server
 		return server
 	}
 	return d, startHTTP, workerEndpoint{rpc: client, scheduler: d.Schedulers[1]}, id
+}
+
+type workflowNotificationFixture struct {
+	handler                 http.Handler
+	cancel                  func(context.Context, string) (bool, error)
+	hasSubmission           func(string) bool
+	trackWithAnotherWatcher func(string)
+	start                   func()
+	reads                   func() int32
+}
+
+func newWorkflowNotificationFixture(t *testing.T) workflowNotificationFixture {
+	t.Helper()
+	service := &countedWorkflowReads{Service: workflow.NewService(scheduler.NewPostgres(newPool(t)))}
+	business := app.New(service)
+	business.Register("demo.async", demo.AsyncBuilder{})
+	notifier := app.NewNotifier()
+	t.Cleanup(notifier.Close)
+	watcher := app.NewCompletionWatcher(business, notifier)
+	watcher.Interval = 20 * time.Millisecond
+	// The receiver intentionally fails an attempt to exercise retries.
+	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	return workflowNotificationFixture{
+		handler: (&app.HTTPServer{App: business, Watcher: watcher}).Handler(),
+		cancel:  service.Cancel,
+		hasSubmission: func(id string) bool {
+			_, found := business.Submission(id)
+			return found
+		},
+		trackWithAnotherWatcher: app.NewCompletionWatcher(business, notifier).Track,
+		start: func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				watcher.Run(ctx)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
+		},
+		reads: service.reads.Load,
+	}
+}
+
+type countedWorkflowReads struct {
+	workflow.Service
+	reads atomic.Int32
+}
+
+func (s *countedWorkflowReads) Get(ctx context.Context, id string) (workflow.Info, error) {
+	s.reads.Add(1)
+	return s.Service.Get(ctx, id)
+}
+
+func (s *countedWorkflowReads) GetResult(ctx context.Context, id string) (workflow.Result, error) {
+	s.reads.Add(1)
+	return s.Service.GetResult(ctx, id)
+}
+
+func sendGRPCWorkflowNotification(ctx context.Context, target, method string, output *anypb.Any) error {
+	notifier := app.NewNotifier()
+	defer notifier.Close()
+	callback := contract.CallbackSpec{Kind: contract.CallbackGRPC, Target: target, Method: method, Insecure: true}
+	return notifier.Send(ctx, callback, "workflow-result", workflow.Result{
+		Status: workflow.Succeeded,
+		Output: workflow.ProtoEnvelope{TypeURL: output.GetTypeUrl(), Data: output.GetValue()},
+	})
 }
 
 // Restore committed results from a database whose previous Scheduler deferred its report.

@@ -24,7 +24,7 @@
 
 ## D003 Protobuf 使用无版本后缀的命名空间
 
-2026-12-02 修订。命名空间继续适用。旧步骤方法和执行器配置的生命周期见 [D005](#d005-分两步替换步骤执行机制)。
+2026-12-02 修订。命名空间继续适用。旧步骤方法和执行器配置的生命周期见 [D005](#d005-分两步替换步骤执行机制)。业务 gRPC 声明的移除见 [D011](#d011-移除未接入后端的业务-grpc-声明)。
 
 **已采纳，当前生成代码及调用方已使用新命名。** `d5b29e6` 移除 proto 包、Go 生成目录和 RPC 方法路径中的 `v1`，采用 `demo`、`workflow.worker` 等包名。这样 proto 声明、Go 导入、完整 RPC 方法和业务消息名沿用同一套命名。这一选择替换 [D002](#d002-worker-派发与步骤回调用统一的-protobuf-契约) 中的原命名。保留旧命名可兼容既有类型 URL 和 RPC 路径。[Worker 协议](proto/workflow/worker/worker.proto) · [示例消息](proto/demo/demo.proto)
 
@@ -112,3 +112,19 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 收尾沿用每轮批量上限与跳过已锁行的行为，按 `updated_at` 索引待结算的 `REPORTING` 行。PostgreSQL 17.12 在一万条运行中工作流、零条待收尾工作流的实测中，删除旧索引后按全表筛选，使用新局部索引后只命中一个共享缓冲页。
 
 旧实现在恢复测试中一直等待原报告重试时刻。新实现在同一用例中返回已保存的成功结果、到期 fallback 和取消结果。两个真实后端共享 PostgreSQL 17.12，按旧库升级步骤删列前后，业务回调与跨实例查询均返回相同的结果字节。`make test` 通过。独立复核 `report_retirement_review` 通过，双连接实测覆盖取消和成功收尾分别先持锁的顺序，并核对了升级后的数据与索引。
+
+## D011 移除未接入后端的业务 gRPC 声明
+
+**已采纳并实施，2026-12-03。** 原 `business.api.BackendService` 和 `business.api.ResultReceiver` 只有 protobuf 声明和生成的消息类型。默认后端的业务提交和查询走 HTTP，仓内调用方使用这些 HTTP 路由。移除 `proto/business/api/backend.proto`、生成包 `workflowmvp/gen/business/api` 和对应生成入口。运行中的协议见 [D009 的业务查询](#d009-业务方按工作流-id-查询状态和结果) 和 [D004 的终态通知](#d004-业务层按终态投递最终结果)。
+
+仓外如果使用已删除的 proto 生成代码或导入生成包，需要固定旧版本或迁移到实际提供的接口。继续分发声明可以兼容这些调用方，代价是保留后端尚未提供的服务契约。若今后有明确的业务 gRPC 需求，再确定 RPC 语义和部署兼容要求。需要回退声明时，可以从 Git 恢复 proto、生成包与生成入口。
+
+在隔离目录运行 `make proto`，生成结果与当前 `gen/` 逐字节一致。`make test` 通过，公开协议用例覆盖 WorkerScheduler 和终态通知方法。独立复核 `compatibility_review` 核对了删除范围、生成入口、运行中的协议和待通知记录的登记行为，复核通过。仓外调用情况仍待核对。[公开协议用例](tests/worker/surface_test.go) · [业务回调回归](tests/contract_postgres/workflow_notification_test.go)
+
+## D012 业务层复用工作流载荷与结果
+
+**已采纳并实施，2026-12-03。** `workflow` 持有提交载荷和工作流结果的 Go 类型。业务提交直接使用 `workflow.ProtoEnvelope`，通知直接传递 `workflow.Result`，回调配置继续由 `business/contract.CallbackSpec` 表达。独立的业务结果结构会重复维护工作流状态和载荷类型，并要求提交、构建与通知逐层转换。HTTP 投递按 [D004](#d004-业务层按终态投递最终结果) 编码 `Any`，进程内配置的 gRPC 投递使用 gRPC 的消息编码。查询继续读取 [D009](#d009-业务方按工作流-id-查询状态和结果) 的持久化结果。
+
+这次移除重复的业务 Go 类型，调整 `app.Request.Payload` 的类型以及 `Service.Submission` 和 `Notifier.Send` 的签名。仓内调用方同步迁移。依赖原类型的仓外 Go 调用方可以固定旧版本，或改用 `workflow` 类型和 `CallbackSpec`。保留独立模型的理由应来自实际的业务结果语义，例如回调需要额外的业务数据。若需回退，可从 Git 恢复这些 Go 类型和调用点。
+
+`make test` 通过。回归覆盖 HTTP 通知重试与清理、跨实例查询以及 gRPC 默认和自定义方法收到的 `Any`。示例客户端用例核对提交载荷、类型 URL 和省略的 `request_id` 字段。独立复核 `compatibility_review` 核对 Go 类型迁移、HTTP 和 gRPC 消息及两个 demo 的输入边界，复核通过。仓外 Go 使用情况仍待核对。[通知回归](tests/contract_postgres/workflow_notification_test.go) · [示例客户端用例](cmd/demo/async-client/main_test.go)

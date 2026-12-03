@@ -12,6 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"workflowmvp/business/contract"
+	workerpb "workflowmvp/gen/workflow/worker"
+	"workflowmvp/workflow"
 )
 
 type Notifier struct {
@@ -23,21 +25,21 @@ type Notifier struct {
 func NewNotifier() *Notifier {
 	return &Notifier{HTTP: http.DefaultClient, conns: map[string]*grpc.ClientConn{}}
 }
-func (n *Notifier) Send(ctx context.Context, s contract.Submission, c contract.Completion) error {
-	a := &anypb.Any{TypeUrl: c.Result.TypeURL, Value: c.Result.Data}
-	b, err := proto.Marshal(a)
-	if err != nil {
-		return err
-	}
-	switch s.Callback.Kind {
+func (n *Notifier) Send(ctx context.Context, callback contract.CallbackSpec, workflowID string, result workflow.Result) error {
+	envelope := &anypb.Any{TypeUrl: result.Output.TypeURL, Value: result.Output.Data}
+	switch callback.Kind {
 	case contract.CallbackHTTP:
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Callback.Target, bytes.NewReader(b))
+		body, err := proto.Marshal(envelope)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, callback.Target, bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
 		req.Header.Set("Content-Type", "application/x-protobuf")
-		req.Header.Set("X-Workflow-ID", c.WorkflowID)
-		req.Header.Set("X-Workflow-Status", string(c.Status))
+		req.Header.Set("X-Workflow-ID", workflowID)
+		req.Header.Set("X-Workflow-Status", string(result.Status))
 		resp, err := n.HTTP.Do(req)
 		if err != nil {
 			return err
@@ -48,29 +50,30 @@ func (n *Notifier) Send(ctx context.Context, s contract.Submission, c contract.C
 		}
 		return nil
 	case contract.CallbackGRPC:
-		if !s.Callback.Insecure {
+		if !callback.Insecure {
 			return fmt.Errorf("MVP callback grpc requires insecure=true")
 		}
+		var err error
 		n.mu.Lock()
-		conn := n.conns[s.Callback.Target]
+		conn := n.conns[callback.Target]
 		if conn == nil {
-			conn, err = grpc.NewClient(s.Callback.Target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			conn, err = grpc.NewClient(callback.Target, grpc.WithTransportCredentials(insecure.NewCredentials()))
 			if err == nil {
-				n.conns[s.Callback.Target] = conn
+				n.conns[callback.Target] = conn
 			}
 		}
 		n.mu.Unlock()
 		if err != nil {
 			return err
 		}
-		method := s.Callback.Method
+		method := callback.Method
 		if method == "" {
-			method = "/workflow.worker.Callback/Report"
+			method = workerpb.Callback_Report_FullMethodName
 		}
 		out := new(anypb.Any)
-		return conn.Invoke(ctx, method, a, out)
+		return conn.Invoke(ctx, method, envelope, out)
 	default:
-		return fmt.Errorf("unsupported callback kind %q", s.Callback.Kind)
+		return fmt.Errorf("unsupported callback kind %q", callback.Kind)
 	}
 }
 func (n *Notifier) Close() {

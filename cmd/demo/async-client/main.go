@@ -89,17 +89,16 @@ func run(ctx context.Context, backend, listen, callbackURL string, input *demopb
 	if callbackURL == "" {
 		callbackURL = "http://" + lis.Addr().String() + "/result"
 	}
-	payload, err := proto.Marshal(input)
+	inputEnvelope, err := anypb.New(input)
 	if err != nil {
 		return err
 	}
 	q := struct {
-		RequestID   string `json:"request_id"`
 		Type        string `json:"type"`
 		TypeURL     string `json:"type_url"`
 		Payload     []byte `json:"payload"`
 		CallbackURL string `json:"callback_url"`
-	}{RequestID: fmt.Sprintf("async-demo-%d", time.Now().UnixNano()), Type: "demo.async", TypeURL: "type.googleapis.com/demo.EnrichInput", Payload: payload, CallbackURL: callbackURL}
+	}{Type: "demo.async", TypeURL: inputEnvelope.GetTypeUrl(), Payload: inputEnvelope.GetValue(), CallbackURL: callbackURL}
 	body, err := json.Marshal(q)
 	if err != nil {
 		return err

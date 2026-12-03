@@ -8,8 +8,7 @@ proto:
 	  -I proto \
 	  proto/demo/demo.proto \
 	  proto/workflow/api/workflow.proto \
-	  proto/workflow/worker/worker.proto \
-	  proto/business/api/backend.proto
+	  proto/workflow/worker/worker.proto
 	$(PROTOC) --go-grpc_out=. --go-grpc_opt=module=workflowmvp \
 	  -I proto proto/workflow/worker/worker.proto
 

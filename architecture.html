@@ -427,7 +427,7 @@
     <div class="stage" tabindex="0" aria-label="可选 HTTP 回调路径，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 246" role="img" aria-labelledby="notice-title" aria-describedby="notice-desc" xmlns="http://www.w3.org/2000/svg">
         <title id="notice-title">当前后端的 HTTP 终态通知路径</title>
-        <desc id="notice-desc">提交带回调地址时登记到进程内存。CompletionWatcher 通过 workflow.Service 查询状态和终态结果，由 Scheduler 的私有 Store 读取 PostgreSQL。Notifier 向回调地址发送 HTTP POST。重启会丢失登记，已提交状态与结果保留在 PostgreSQL。</desc>
+        <desc id="notice-desc">提交带回调地址时，业务 Service 按工作流 ID 保存一条内存记录。CompletionWatcher 每轮用一次 workflow.Service.GetResult 读取每条待通知工作流的状态和结果，由 Scheduler 的私有 Store 访问 PostgreSQL。Notifier 接收 workflow.Result，将输出封装为 Any 并向回调地址发送 HTTP POST。重启会丢失登记，已提交状态与结果保留在 PostgreSQL。</desc>
         <rect class="boundary" x="22" y="25" width="875" height="207" rx="4"/>
         <text class="layer edge-label" x="34" y="30">cmd/app 进程</text>
         <path class="edge notice" d="M150 108 V148"/>
@@ -438,7 +438,7 @@
         <path class="edge notice" d="M568 184 H928"/>
         <text class="edge-label" x="164" y="132">登记</text>
         <text class="edge-label" x="304" y="132" text-anchor="end">扫描登记</text>
-        <text class="edge-label mono" x="624" y="66" text-anchor="middle">Get / GetResult</text>
+        <text class="edge-label mono" x="624" y="66" text-anchor="middle">GetResult</text>
         <text class="edge-label" x="909" y="66" text-anchor="middle">读取</text>
         <text class="edge-label" x="473" y="132">终态才投递</text>
         <text class="edge-label mono" x="741" y="174" text-anchor="middle">POST callback_url</text>
@@ -449,8 +449,8 @@
         </g>
         <g class="node">
           <rect x="34" y="148" width="232" height="72" rx="4"/>
-          <text class="node-title" x="50" y="172">业务进程内存</text>
-          <text class="sub" x="50" y="192">回调地址和待通知 ID</text>
+          <text class="node-title" x="50" y="172">Service 进程内存</text>
+          <text class="sub" x="50" y="192">按工作流 ID 保存回调记录</text>
           <text class="sub" x="50" y="211">后端重启时丢失</text>
         </g>
         <g class="node">
@@ -461,7 +461,7 @@
         <g class="node">
           <rect x="350" y="148" width="218" height="72" rx="4"/>
           <text class="node-title mono" x="366" y="178">Notifier</text>
-          <text class="sub" x="366" y="201">发送结果 Any</text>
+          <text class="sub" x="366" y="201">用 workflow.Result 生成 Any</text>
         </g>
         <g class="node">
           <rect x="680" y="44" width="200" height="64" rx="4"/>
@@ -483,13 +483,13 @@
     <figcaption><span class="fig">图 5</span>读取 <code>SUCCEEDED</code>、<code>FAILED</code> 或 <code>CANCELLED</code> 后投递。HTTP 请求携带二进制 <code>Any</code>、<code>X-Workflow-ID</code> 和 <code>X-Workflow-Status</code>。收到 2xx 后清除内存记录，失败留待后续扫描。</figcaption>
   </figure>
   <p class="lead">嵌入 Go 业务服务时，可通过进程内 <code>CallbackSpec</code> 选择兼容用的 gRPC 回调，要求 <code>Insecure=true</code>。默认方法 <code>/workflow.worker.Callback/Report</code> 已在 proto 中标为弃用。<a href="proto/workflow/worker/worker.proto">业务结果通知 RPC</a></p>
-  <p class="refs"><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/contract/callback.go">Submission</a><a href="business/contract/contracts.go">Completion</a><a href="DECISIONS.md#d004-业务层按终态投递最终结果">终态通知决策</a></p>
+  <p class="refs"><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/contract/callback.go">CallbackSpec</a><a href="DECISIONS.md#d004-业务层按终态投递最终结果">终态通知决策</a><a href="DECISIONS.md#d012-业务层复用工作流载荷与结果">业务类型决策</a></p>
 </section>
 
 <section id="sources" tabindex="-1">
   <h2>源码、契约与运行边界</h2>
   <ul class="source-list">
-    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。业务和工作流 proto 保留业务提交、结果接收、查询与取消的 gRPC 声明。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="cmd/app/main.go">后端组装</a> · <a href="proto/business/api/backend.proto">业务 proto</a> · <a href="proto/workflow/api/workflow.proto">Workflow proto</a></li>
+    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。工作流 proto 含创建、查询和取消的服务声明。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="cmd/app/main.go">后端组装</a> · <a href="proto/workflow/api/workflow.proto">Workflow proto</a> · <a href="DECISIONS.md#d011-移除未接入后端的业务-grpc-声明">业务 gRPC 声明移除决策</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="README.md">工作流运行与配置</a></li>
     <li>仓库用独立契约验证网络协议和调度行为。PostgreSQL 契约测试的两个 Scheduler 实例属于测试接线。 <a href="tests/worker/surface_test.go">公开协议断言</a> · <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
     <li id="wfcheck">进程外验证时，<code>wfcheck</code> 通过 <code>POST /v1/submit</code> 向后端 A 提交，通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对本次发送的结果字节。本地脚本让两个后端进程共享专用 PostgreSQL。 <a href="cmd/wfcheck/cross_instance.go">检查步骤</a> · <a href="tests/scripts/test-wfcheck.sh">隔离环境</a></li>
