@@ -39,8 +39,7 @@ func main() {
 	wf := workflow.NewService(sched)
 
 	runCfg := scheduler.RunConfig{
-		Owner: hostname(), PollInterval: time.Second, ClaimBatch: 10,
-		LeaseDuration: 30 * time.Second, ReportRetry: 10 * time.Second,
+		PollInterval: time.Second, ClaimBatch: 10,
 	}
 
 	business := app.New(wf)
@@ -128,7 +127,6 @@ func listenWorker(address string, files workertls.Files) (net.Listener, []grpc.S
 	return listener, options, nil
 }
 
-func hostname() string { h, _ := os.Hostname(); return h }
 func getenv(k, d string) string {
 	if v := os.Getenv(k); v != "" {
 		return v

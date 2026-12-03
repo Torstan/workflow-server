@@ -32,8 +32,7 @@ func New(pool *pgxpool.Pool) *Driver {
 		d.Schedulers[i] = s
 		go func() {
 			d.stopped <- s.Run(ctx, scheduler.RunConfig{
-				Owner: fmt.Sprintf("contract-pg-%d", i), PollInterval: 5 * time.Millisecond,
-				LeaseDuration: time.Second, ClaimBatch: 10, ReportRetry: time.Second,
+				PollInterval: 5 * time.Millisecond, ClaimBatch: 10,
 			})
 		}()
 	}

@@ -32,9 +32,9 @@
 
 ## D004 业务层按终态投递最终结果
 
-**已采纳，当前作为可选通知路径。** 工作流终态由 Scheduler 持久化。提供 `callback_url` 时，业务层保存地址和待处理工作流 ID，`CompletionWatcher` 经公开 Go API 读取终态及结果后调用 `Notifier`。业务接收器失败时，调用方仍可通过 [D009](#d009-业务方按工作流-id-查询状态和结果) 查询。runtime 的可选 `Reporter` 在 `cmd/app` 中未接线，调度器可以自行结束 `REPORTING`。[后端组装](cmd/app/main.go) · [CompletionWatcher](business/app/completion.go) · [Notifier](business/app/notifier.go)
+**业务通知已采纳。2026-12-03 由 [D010](#d010-scheduler-在数据库内结束-reporting) 替代可选 Scheduler Reporter 的成功收尾职责。** 工作流终态由 Scheduler 持久化。提供 `callback_url` 时，业务层保存地址和待处理工作流 ID，`CompletionWatcher` 经公开 Go API 读取终态及结果后调用 `Notifier`。业务接收器失败时，调用方仍可通过 [D009](#d009-业务方按工作流-id-查询状态和结果) 查询。[后端组装](cmd/app/main.go) · [CompletionWatcher](business/app/completion.go) · [Notifier](business/app/notifier.go)
 
-另一条已有路径是配置 runtime `Reporter`，由调度器在汇报成功后标记 `SUCCEEDED`。当前示例将最终结果投递作为独立的业务流程，在 2xx 后清理内存记录，失败在后续扫描重试。后端重启会丢失这些记录。若要求跨重启或跨实例恢复投递，需决定投递状态的持久化归属、与终态提交的关系，以及重复通知的确认方式。[调度运行时](workflow/scheduler/runtime/engine.go) · [当前实现边界](README.md#当前实现边界)
+原方案还允许配置 runtime `Reporter`，由调度器在汇报成功后标记 `SUCCEEDED`，当时的默认后端未启用该选项。当前业务回调在 2xx 后清理内存记录，失败在后续扫描重试。后端重启会丢失这些记录。若要求跨重启或跨实例恢复投递，需决定投递状态的持久化归属、与终态提交的关系，以及重复通知的确认方式。[调度运行时](workflow/scheduler/runtime/engine.go) · [当前实现边界](README.md#当前实现边界)
 
 ## D005 分两步替换步骤执行机制
 
@@ -100,3 +100,15 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 `callback_url` 可省略，此时提交只需持久化工作流。提供回调的调用方继续使用 D004 的尽力投递，查询也适用于这些工作流。复用已有状态和结果，轮询成本由调用方频率决定。持久化回调队列需要额外的投递状态和重试协调；业务可接受轮询延迟时，直接查询已提交结果即可。此接口沿用可信业务 HTTP 边界。跨信任边界部署需要认证和工作流归属校验。存储结构和执行恢复规则保持现有契约。回退时查询方需要切到支持该接口的后端，已存工作流无需迁移。
 
 在 PostgreSQL 18.4 的 HTTP 和 gRPC 回归用例中，旧后端对已知 ID 返回 404。修复后，第二个实例可查询运行中状态和 Worker 已提交的原始结果。补充验证无结果步骤的已存工作流从 HTTP 500 修复为 HTTP 200。强制终止真实后端进程并重启后，同一 ID 返回相同终态和 protobuf 字节。原回调客户端成功收到通知。全仓 race 测试和 `go vet` 通过，独立复核 `/root/worker` 覆盖了查询、旧回调兼容、无结果步骤的记录和架构边界。[HTTP 实现](business/app/http.go) · [回归用例](tests/contract_postgres/workflow_query_test.go)
+
+## D010 Scheduler 在数据库内结束 REPORTING
+
+**已采纳并实施，2026-12-03。** [D004](#d004-业务层按终态投递最终结果) 的可选 Scheduler Reporter 曾允许外部接收器决定工作流何时成功。旧版默认后端未配置该接收器，仍需领取报告、写租约并确认成功。现在由 Scheduler 完成数据库内的状态转换，业务层继续在终态后按回调地址投递，[D009](#d009-业务方按工作流-id-查询状态和结果) 的查询读取同一份结果。
+
+所有步骤成功或跳过后，先将选定结果与 `REPORTING` 一起提交。维护循环再将仍处于 `REPORTING` 且尚未到期的工作流置为 `SUCCEEDED`，写入完成时间。另一实例可从已提交的 `REPORTING` 续办。取消或到期仍可在两次提交之间生效，到期使用创建时配置的 fallback。
+
+移除外部报告、领取次数、失败原因、重试时刻、报告租约及其专用索引。新代码可读取仍有旧报告列的数据库。启用过外部报告的部署应先完成仍需送达的报告，再切换维护实例。旧后端退出后可清理五列。清理后回退旧程序需要恢复旧列、默认值及索引，历史领取次数和报告错误无法从工作流结果还原。若将来要求工作流成功前必须取得外部确认，再决定其交付和恢复契约。[旧库升级](README.md#升级仍有报告列的数据库) · [存量工作流回归](tests/contract_postgres/workflow_query_test.go)
+
+收尾沿用每轮批量上限与跳过已锁行的行为，按 `updated_at` 索引待结算的 `REPORTING` 行。PostgreSQL 17.12 在一万条运行中工作流、零条待收尾工作流的实测中，删除旧索引后按全表筛选，使用新局部索引后只命中一个共享缓冲页。
+
+旧实现在恢复测试中一直等待原报告重试时刻。新实现在同一用例中返回已保存的成功结果、到期 fallback 和取消结果。两个真实后端共享 PostgreSQL 17.12，按旧库升级步骤删列前后，业务回调与跨实例查询均返回相同的结果字节。`make test` 通过。独立复核 `report_retirement_review` 通过，双连接实测覆盖取消和成功收尾分别先持锁的顺序，并核对了升级后的数据与索引。

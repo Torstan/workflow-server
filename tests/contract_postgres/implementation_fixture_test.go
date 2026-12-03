@@ -117,6 +117,25 @@ func workflowQueryFixtures(t *testing.T) (api.Client, func(int) *httptest.Server
 	return d, startHTTP, workerEndpoint{rpc: client, scheduler: d.Schedulers[1]}, id
 }
 
+// Restore committed results from a database whose previous Scheduler deferred its report.
+func restoredReportingWorkflows(t *testing.T, ctx context.Context) api.Client {
+	t.Helper()
+	pool := newPool(t)
+	_, err := pool.Exec(ctx, `ALTER TABLE workflow ADD COLUMN IF NOT EXISTS report_next_at timestamptz;
+		INSERT INTO workflow (id,workflow_type,workflow_version,status,input_type_url,input_data,
+			result_type_url,result_data,fallback_type_url,fallback_data,deadline_at,report_next_at)
+		SELECT id,'restore',1,'REPORTING','input','','result','saved','fallback','expired',
+			now()+remaining,now()+interval '1 hour'
+		FROM (VALUES ('ready',interval '1 day'),('expired',interval '-1 day'),('cancelled',interval '1 day')) AS w(id,remaining)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := scheduler.NewPostgres(pool).Cancel(ctx, "cancelled"); err != nil || !ok {
+		t.Fatalf("cancel restored workflow: cancelled=%t, err=%v", ok, err)
+	}
+	return clientForPool(t, pool)
+}
+
 // workersWithPausableMaintenance keeps RPCs available while the maintenance drivers stop.
 func workersWithPausableMaintenance(t *testing.T) (api.Client, [2]api.WorkerEndpoint, func(), func()) {
 	t.Helper()

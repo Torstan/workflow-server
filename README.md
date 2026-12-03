@@ -97,7 +97,27 @@ worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 
 
 - 新步骤以 `BLOCKED` 入库。Scheduler 检查依赖、求值条件并绑定 protobuf 输入。条件为真且绑定成功则进入 `READY`，条件为假则进入 `SKIPPED`。跳过的步骤可以满足下游依赖。条件或字段绑定出错可使步骤进入 `FAILED`。
 - 主动取消会将工作流及未完成步骤设为 `CANCELLED`。工作流到达总期限时，未完成步骤也会取消，工作流进入 `FAILED` 并返回创建时配置的 fallback。
-- 所有步骤成功或跳过后，工作流经 `REPORTING` 汇总成功。当前后端由业务层通知提交方，调度器的可选工作流 Reporter 未接线。[调度维护](workflow/scheduler/runtime/engine.go) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
+- 所有步骤成功或跳过后，Scheduler 先将结果和 `REPORTING` 一起提交，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾。配置了回调地址时，业务层在终态后投递通知。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
+
+### 升级仍有报告列的数据库
+
+如果曾启用 Scheduler 的外部 Reporter，先完成仍需送达的报告并停用旧 Reporter。在旧库为新版建立收尾索引，单独执行以下语句。它只索引 `REPORTING` 行，供维护循环按批结算。
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_completion
+  ON workflow(updated_at) WHERE status='REPORTING';
+```
+
+新版可以直接使用旧表，会接续其中已汇总的工作流。所有旧后端退出后，执行以下 SQL 清理五列。PostgreSQL 会同时移除依赖 `report_next_at` 的旧报告索引。清理后如需回退旧程序，应先恢复旧表定义。[D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
+
+```sql
+ALTER TABLE workflow
+  DROP COLUMN IF EXISTS report_attempt,
+  DROP COLUMN IF EXISTS report_next_at,
+  DROP COLUMN IF EXISTS report_error,
+  DROP COLUMN IF EXISTS report_lease_owner,
+  DROP COLUMN IF EXISTS report_lease_expires_at;
+```
 
 ## 验证
 

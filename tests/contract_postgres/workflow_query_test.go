@@ -13,6 +13,37 @@ import (
 	api "workflowmvp/tests/contract"
 )
 
+func TestResumeReportingWorkflows(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := restoredReportingWorkflows(t, ctx)
+	for _, tc := range []struct {
+		id      string
+		status  api.WorkflowStatus
+		kind    string
+		payload string
+	}{
+		{"ready", api.WorkflowSucceeded, "result", "saved"},
+		{"expired", api.WorkflowFailed, "fallback", "expired"},
+		{"cancelled", api.WorkflowCancelled, "result", "saved"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			var got api.WorkflowResult
+			eventually(t, func() bool {
+				var err error
+				got, err = client.GetResult(ctx, tc.id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got.Status == tc.status
+			})
+			if got.Output.TypeURL != tc.kind || string(got.Output.Data) != tc.payload {
+				t.Fatalf("restored result = %+v, want %s %q", got, tc.kind, tc.payload)
+			}
+		})
+	}
+}
+
 func TestWorkflowQueryAfterHTTPReplacement(t *testing.T) {
 	workflows, startHTTP, endpoint, cancelledID := workflowQueryFixtures(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)

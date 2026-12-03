@@ -6,25 +6,26 @@ import (
 	"log/slog"
 	"time"
 
-	"workflowmvp/workflow/internal/reporter"
 	"workflowmvp/workflow/scheduler/internal/store"
 )
 
-// Config controls DAG maintenance and delivery of completed workflow reports.
+// Config controls periodic DAG maintenance.
 type Config struct {
+	// Deprecated: external workflow reporting has been retired.
 	Owner        string
 	PollInterval time.Duration
-	// LeaseDuration and ClaimBatch apply to workflow reports.
+	// Deprecated: workflow completion uses a database transaction.
 	LeaseDuration time.Duration
-	ClaimBatch    int
-	ReportRetry   time.Duration
+	// ClaimBatch limits the number of REPORTING workflows completed per cycle.
+	ClaimBatch int
+	// Deprecated: external workflow reporting has been retired.
+	ReportRetry time.Duration
 }
 
 type Engine struct {
-	Store    *store.Postgres
-	Reporter reporter.Reporter
-	Config   Config
-	Log      *slog.Logger
+	Store  *store.Postgres
+	Config Config
+	Log    *slog.Logger
 }
 
 func (e *Engine) Run(ctx context.Context) error {
@@ -47,7 +48,9 @@ func (e *Engine) Run(ctx context.Context) error {
 			if x := e.Store.ReconcileWorkflows(ctx); x != nil {
 				e.logMaintenanceError(ctx, "reconcile workflows", x)
 			}
-			e.report(ctx)
+			if x := e.Store.CompleteReportingWorkflows(ctx, e.Config.ClaimBatch); x != nil {
+				e.logMaintenanceError(ctx, "complete reporting workflows", x)
+			}
 		}
 	}
 }
@@ -75,27 +78,4 @@ func onlyCancellation(err error) bool {
 		}
 	}
 	return true
-}
-
-func (e *Engine) report(ctx context.Context) {
-	ws, err := e.Store.ClaimReports(ctx, e.Config.Owner, e.Config.ClaimBatch, e.Config.LeaseDuration)
-	if err != nil {
-		e.logMaintenanceError(ctx, "claim reports", err)
-		return
-	}
-	for _, w := range ws {
-		// Client notification belongs to the business layer. Without an optional
-		// runtime reporter, a finished workflow can enter SUCCEEDED immediately.
-		err = nil
-		if e.Reporter != nil {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			err = e.Reporter.Report(rctx, w)
-			cancel()
-		}
-		if err != nil {
-			_ = e.Store.ReportFailed(context.Background(), w.ID, e.Config.Owner, err, e.Config.ReportRetry)
-		} else {
-			_ = e.Store.ReportSucceeded(context.Background(), w.ID, e.Config.Owner)
-		}
-	}
 }

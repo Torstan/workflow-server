@@ -17,11 +17,6 @@ CREATE TABLE IF NOT EXISTS workflow (
   fallback_data bytea,
   deadline_at timestamptz NOT NULL,
   error_message text,
-  report_attempt int NOT NULL DEFAULT 0,
-  report_next_at timestamptz NOT NULL DEFAULT now(),
-  report_error text,
-  report_lease_owner varchar(128),
-  report_lease_expires_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz
 );
 
@@ -54,7 +49,7 @@ CREATE TABLE IF NOT EXISTS task_dependency (
  PRIMARY KEY(task_id,depends_on_task_id), CHECK(task_id<>depends_on_task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE status IN ('RUNNING','REPORTING');
-CREATE INDEX IF NOT EXISTS idx_workflow_reporting ON workflow(report_next_at) WHERE status='REPORTING';
+CREATE INDEX IF NOT EXISTS idx_workflow_completion ON workflow(updated_at) WHERE status='REPORTING';
 
 CREATE INDEX IF NOT EXISTS idx_workflow_schedule ON workflow(priority DESC,last_scheduled_at,created_at) WHERE status='RUNNING';
 

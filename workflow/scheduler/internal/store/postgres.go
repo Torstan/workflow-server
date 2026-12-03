@@ -29,7 +29,6 @@ type NewTask struct {
 	DependsOn             []string
 }
 
-func interval(d time.Duration) string { return fmt.Sprintf("%f seconds", d.Seconds()) }
 func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks []NewTask) error {
 	tx, e := s.DB.Begin(ctx)
 	if e != nil {
@@ -302,46 +301,13 @@ func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
 		AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','SKIPPED'))`)
 	return e
 }
-func (s *Postgres) ClaimReports(ctx context.Context, owner string, limit int, lease time.Duration) ([]model.Workflow, error) {
-	tx, e := s.DB.Begin(ctx)
-	if e != nil {
-		return nil, e
-	}
-	defer tx.Rollback(ctx)
-	rows, e := tx.Query(ctx, `WITH picked AS (SELECT id FROM workflow WHERE status='REPORTING' AND report_next_at<=now() AND deadline_at>now() AND (report_lease_expires_at IS NULL OR report_lease_expires_at<now()) ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT $1) UPDATE workflow w SET report_lease_owner=$2,report_lease_expires_at=now()+$3::interval,report_attempt=report_attempt+1 FROM picked p WHERE w.id=p.id RETURNING w.id,w.workflow_type,w.workflow_version,w.status,COALESCE(w.result_type_url,''),COALESCE(w.result_data,''::bytea)`, limit, owner, interval(lease))
-	if e != nil {
-		return nil, e
-	}
-	defer rows.Close()
-	var out []model.Workflow
-	for rows.Next() {
-		var w model.Workflow
-		if e = rows.Scan(&w.ID, &w.Type, &w.Version, &w.Status, &w.Result.TypeURL, &w.Result.Data); e != nil {
-			return nil, e
-		}
-		out = append(out, w)
-	}
-	if e = rows.Err(); e != nil {
-		return nil, e
-	}
-	if e = tx.Commit(ctx); e != nil {
-		return nil, e
-	}
-	return out, nil
-}
-func (s *Postgres) ReportSucceeded(ctx context.Context, id, owner string) error {
-	tag, e := s.DB.Exec(ctx, `UPDATE workflow SET status='SUCCEEDED',completed_at=now(),report_lease_owner=NULL,report_lease_expires_at=NULL WHERE id=$1 AND status='REPORTING' AND report_lease_owner=$2`, id, owner)
-	if e == nil && tag.RowsAffected() != 1 {
-		return errors.New("report lease lost")
-	}
-	return e
-}
-func (s *Postgres) ReportFailed(ctx context.Context, id, owner string, cause error, base time.Duration) error {
-	tag, e := s.DB.Exec(ctx, `UPDATE workflow SET report_error=$3,report_next_at=now()+$4::interval,report_lease_owner=NULL,report_lease_expires_at=NULL WHERE id=$1 AND status='REPORTING' AND report_lease_owner=$2`, id, owner, cause.Error(), interval(base))
-	if e == nil && tag.RowsAffected() != 1 {
-		return errors.New("report lease lost")
-	}
-	return e
+func (s *Postgres) CompleteReportingWorkflows(ctx context.Context, limit int) error {
+	_, err := s.DB.Exec(ctx, `WITH ready AS (
+		SELECT id FROM workflow WHERE status='REPORTING' AND deadline_at>statement_timestamp()
+		ORDER BY updated_at LIMIT $1 FOR UPDATE SKIP LOCKED
+	) UPDATE workflow w SET status='SUCCEEDED',completed_at=clock_timestamp()
+		FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp()`, limit)
+	return err
 }
 func (s *Postgres) GC(ctx context.Context, succ, fail time.Time, batch int) (int64, error) {
 	tag, e := s.DB.Exec(ctx, `DELETE FROM workflow WHERE id IN(SELECT id FROM workflow WHERE (status='SUCCEEDED' AND completed_at<$1) OR (status IN ('FAILED','CANCELLED') AND completed_at<$2) ORDER BY completed_at LIMIT $3)`, succ, fail, batch)
@@ -350,7 +316,7 @@ func (s *Postgres) GC(ctx context.Context, succ, fail time.Time, batch int) (int
 
 const workflowQuery = `SELECT id,workflow_type,workflow_version,priority,max_concurrency,status,
 		input_type_url,input_data,COALESCE(result_task_key,''),result_type_url,result_data,fallback_type_url,fallback_data,
-		deadline_at,COALESCE(error_message,''),report_attempt
+		deadline_at,COALESCE(error_message,'')
 		FROM workflow WHERE id=$1`
 
 func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, error) {
@@ -364,7 +330,7 @@ func scanWorkflow(row pgx.Row) (model.Workflow, error) {
 	e := row.Scan(
 		&w.ID, &w.Type, &w.Version, &w.Priority, &w.MaxConcurrency, &w.Status,
 		&w.Input.TypeURL, &w.Input.Data, &w.ResultTaskKey, &resultType, &resultData, &fallbackType, &fallbackData,
-		&w.DeadlineAt, &w.ErrorMessage, &w.ReportAttempt)
+		&w.DeadlineAt, &w.ErrorMessage)
 	if e != nil {
 		return model.Workflow{}, e
 	}

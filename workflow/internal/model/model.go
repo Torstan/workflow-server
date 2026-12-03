@@ -36,5 +36,4 @@ type Workflow struct {
 	Input, Result, Fallback  ProtoEnvelope
 	DeadlineAt               time.Time
 	ErrorMessage             string
-	ReportAttempt            int
 }

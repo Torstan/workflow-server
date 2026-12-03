@@ -379,7 +379,7 @@
   <div class="notes">
     <div><h3>准备输入</h3><p>读取依赖、工作流输入及需要的上游输出，求值条件并绑定 protobuf 字段。准备好的输入保存在步骤行。</p></div>
     <div><h3>工作流期限与取消</h3><p>先锁工作流，再关闭未完成步骤。到期时写入创建工作流时配置的 fallback，提交方可查询该结果。</p></div>
-    <div><h3>汇总终态</h3><p>所有步骤成功或跳过后，工作流经 REPORTING 进入 SUCCEEDED。结果可查询，业务层按配置投递通知。步骤准备失败会使工作流失败。</p></div>
+    <div><h3>汇总终态</h3><p>所有步骤成功或跳过后，Scheduler 先提交结果和 <code>REPORTING</code>。任一实例可在 PostgreSQL 将仍未到期的工作流结算为 <code>SUCCEEDED</code>。业务层在终态后投递通知。步骤准备失败会使工作流失败。<a href="DECISIONS.md#d010-scheduler-在数据库内结束-reporting">收尾决策 D010</a></p></div>
   </div>
   <div class="table-wrap">
     <table>
