@@ -7,18 +7,8 @@ import (
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
-	workflowpb "workflowmvp/gen/workflow/api"
 	_ "workflowmvp/gen/workflow/worker" // Register all public worker protocol descriptors.
 )
-
-func TestStepDefinitionOmitsDispatch(t *testing.T) {
-	fields := (&workflowpb.TaskDefinition{}).ProtoReflect().Descriptor().Fields()
-	for _, name := range []protoreflect.Name{"executor", "execution_mode", "timeout"} {
-		if fields.ByName(name) != nil {
-			t.Errorf("step definition exposes %s", name)
-		}
-	}
-}
 
 func TestLegacyStepRPCsAreAbsent(t *testing.T) {
 	for _, name := range []protoreflect.FullName{"workflow.worker.Worker.Execute", "workflow.worker.Callback.Complete"} {

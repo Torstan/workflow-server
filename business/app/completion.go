@@ -8,6 +8,8 @@ import (
 	"workflowmvp/workflow"
 )
 
+// CompletionWatcher delivers terminal results for one Service.
+// Run one watcher per Service.
 type CompletionWatcher struct {
 	App      *Service
 	Notifier *Notifier
@@ -18,9 +20,6 @@ type CompletionWatcher struct {
 func NewCompletionWatcher(a *Service, n *Notifier) *CompletionWatcher {
 	return &CompletionWatcher{App: a, Notifier: n, Interval: time.Second, Log: slog.Default()}
 }
-
-// Track includes a submission registered by Service.Submit in this watcher's scans.
-func (w *CompletionWatcher) Track(id string) { w.App.trackSubmission(id, w) }
 
 func (w *CompletionWatcher) Run(ctx context.Context) {
 	t := time.NewTicker(w.Interval)
@@ -35,7 +34,7 @@ func (w *CompletionWatcher) Run(ctx context.Context) {
 	}
 }
 func (w *CompletionWatcher) scan(ctx context.Context) {
-	for _, id := range w.App.trackedSubmissionIDs(w) {
+	for _, id := range w.App.submissionIDs() {
 		res, err := w.App.Workflow.GetResult(ctx, id)
 		if err != nil {
 			continue

@@ -48,7 +48,7 @@ func main() {
 	notifier := app.NewNotifier()
 	defer notifier.Close()
 	watcher := app.NewCompletionWatcher(business, notifier)
-	httpAPI := &app.HTTPServer{App: business, Watcher: watcher}
+	httpAPI := &app.HTTPServer{App: business}
 	srv := &http.Server{Addr: getenv("HTTP_ADDR", ":8080"), Handler: httpAPI.Handler()}
 	listener, workerOptions, err := listenWorker(getenv("WORKER_GRPC_ADDR", "127.0.0.1:9090"), workertls.Files{
 		Cert: os.Getenv("WORKER_GRPC_TLS_CERT"),

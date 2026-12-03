@@ -69,6 +69,8 @@ curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"
 
 提交时可以附带 `callback_url`。后端返回 202 前登记待通知 ID，工作流达到终态后向该地址发送 POST。请求头包含 `X-Workflow-ID`、`X-Workflow-Status` 和 `Content-Type: application/x-protobuf`，正文是二进制 `google.protobuf.Any`。HTTP 2xx 表示接收成功。投递失败时业务层保留记录，在后续扫描重试。进程内配置也支持向外部 gRPC 接收器调用 `/workflow.worker.Callback/Report`。[通知实现](business/app/notifier.go)
 
+嵌入 Go 业务服务时，为每个 `app.Service` 启动一个 `CompletionWatcher`。`Service.Submit` 在回调地址非空时自动登记，升级现有接线时可移除 `Track` 调用和 `HTTPServer.Watcher` 初始化。[通知归属决策 D013](DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知)
+
 自带客户端可以用一次调用提交 `demo.async` 并监听最终通知。提交和等待结果共用 75 秒的默认期限，可通过 `-timeout` 调整。
 
 ```bash
@@ -154,27 +156,15 @@ make verify-formal
 
 数据库中的首个心跳计次、结算写入、旧执行隔离和回执重放由真实 PostgreSQL 契约测试覆盖。[Pull 契约](tests/contract_postgres/pull_contract_test.go) · [跨实例回执](tests/contract_postgres/pull_receipt_test.go)
 
-### 一条命令验证跨实例结果
+### 跨实例查询验证
 
-在仓库根目录运行以下命令。需要 Go 和可运行 Linux 容器的 Docker，首次运行可能需要下载模块和 PostgreSQL 17 测试镜像。
+现有契约测试从第一个 HTTP 入口提交 `demo.async`，关闭该入口后，从共享同一 PostgreSQL 的第二个实例领取步骤并查询原工作流 ID。测试核对下游绑定和查询返回的终态、结果类型及 protobuf 字节。[跨实例用例](tests/contract_postgres/workflow_query_test.go)
 
-```bash
-bash tests/scripts/test-wfcheck.sh
-```
-
-脚本编译 `cmd/app` 和 `cmd/wfcheck`，在一个只有私有回环网络的临时容器中建库并启动两个后端进程。每次运行使用独立数据库，结束后清理容器和临时文件。成功时输出 `PASS cross-instance-result` 和工作流 ID。失败时返回非零退出码，输出失败的操作和已取得的工作流 ID。
-
-`wfcheck` 向 A 提交 `demo.async`，立即从 B 查询同一 ID，再通过 B 的 gRPC 依次领取和完成 `enrich`、`format`。输入、中间输出和最终输出各有不同的标记。它核对两次领取的输入，最后核对 B 返回的终态、结果类型和原始 protobuf 字节。测试环境应由本次运行独占，Pull 按步骤类型和版本领取，可能领走同库中的其他工作。
-
-对已经启动、共享独立测试库的两个后端，也可以直接运行客户端。比较不同后端版本时，使用同一份已编译的 `wfcheck`。
+按下文配置 `TEST_DATABASE_URL` 后，可单独运行该用例。
 
 ```bash
-go run ./cmd/wfcheck cross-instance-result \
-  --submit-http http://127.0.0.1:8080 --query-http http://127.0.0.1:8081 \
-  --worker-grpc 127.0.0.1:9091 --timeout 30s
+go test -race -count=1 ./tests/contract_postgres -run '^TestWorkflowQueryAfterHTTPReplacement$'
 ```
-
-跨主机 worker gRPC 连接按示例 worker 的约定提供 `--tls-cert`、`--tls-key` 和 `--tls-ca`。[worker 连接配置](#跨主机运行-worker)
 
 ### 真实 PostgreSQL 调度器测试
 
@@ -189,10 +179,10 @@ TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?ss
 
 ## Protobuf 代码生成
 
-修改 `.proto` 后运行 `make proto`。仓库使用 `protoc-gen-go v1.36.11` 和 `protoc-gen-go-grpc v1.6.2` 生成 `gen/` 下的代码。步骤定义已保留删除字段的编号和名称。新字段使用新编号。
+修改 `.proto` 后运行 `make proto`。仓库使用 `protoc-gen-go v1.36.11` 和 `protoc-gen-go-grpc v1.6.2` 生成 `gen/` 下的代码。新字段使用新编号。
 
-[Workflow 协议](proto/workflow/api/workflow.proto) 包含工作流的服务与消息声明。后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。字段绑定使用已注册的业务消息类型。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。进程内配置的 gRPC 终态回调默认调用 `Callback.Report`。[通知与结果消息](proto/workflow/worker/worker.proto) · [业务 gRPC 声明移除决策 D011](DECISIONS.md#d011-移除未接入后端的业务-grpc-声明)
+后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。进程内调用使用 `workflow.Service`。字段绑定使用已注册的业务消息类型。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。进程内配置的 gRPC 终态回调默认调用 `Callback.Report`。[通知与结果消息](proto/workflow/worker/worker.proto) · [旧工作流声明退役决策 D014](DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置)
 
 ## 当前实现边界
 
-工作流、步骤、依赖和实例心跳持久化在 PostgreSQL。业务回调地址和待通知记录在进程内存中，后端重启会丢失待投递通知。终态工作流的自动清理尚未接线。一个任务只保留当前轮的结果回执。[状态归属与通知决策](DECISIONS.md)
+工作流、步骤、依赖和实例心跳持久化在 PostgreSQL。业务回调地址和待通知记录在进程内存中，后端重启会丢失待投递通知。终态工作流持续保存在 PostgreSQL 中。一个任务只保留当前轮的结果回执。[状态归属与通知决策](DECISIONS.md)

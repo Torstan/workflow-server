@@ -11,8 +11,7 @@ import (
 )
 
 type HTTPServer struct {
-	App     *Service
-	Watcher *CompletionWatcher
+	App *Service
 }
 type httpSubmit struct {
 	RequestID   string `json:"request_id"`
@@ -55,9 +54,6 @@ func (s *HTTPServer) Handler() http.Handler {
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
-		}
-		if _, ok := s.App.Submission(a.WorkflowID); ok {
-			s.Watcher.Track(a.WorkflowID)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)

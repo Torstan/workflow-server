@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 
 	"workflowmvp/business/contract"
@@ -15,12 +14,7 @@ type Service struct {
 	Workflow    workflow.Service
 	mu          sync.RWMutex
 	builders    map[string]Builder
-	submissions map[string]submission
-}
-
-type submission struct {
-	callback contract.CallbackSpec
-	watchers []*CompletionWatcher
+	submissions map[string]contract.CallbackSpec
 }
 
 type Request struct {
@@ -38,7 +32,7 @@ type Builder interface {
 }
 
 func New(w workflow.Service) *Service {
-	return &Service{Workflow: w, builders: map[string]Builder{}, submissions: map[string]submission{}}
+	return &Service{Workflow: w, builders: map[string]Builder{}, submissions: map[string]contract.CallbackSpec{}}
 }
 func (s *Service) Register(requestType string, b Builder) {
 	s.mu.Lock()
@@ -62,7 +56,7 @@ func (s *Service) Submit(ctx context.Context, r Request) (Accepted, error) {
 	}
 	if r.Callback.Target != "" {
 		s.mu.Lock()
-		s.submissions[id] = submission{callback: r.Callback}
+		s.submissions[id] = r.Callback
 		s.mu.Unlock()
 	}
 	return Accepted{WorkflowID: id, Status: "SUBMITTED"}, nil
@@ -72,27 +66,16 @@ func (s *Service) Submit(ctx context.Context, r Request) (Accepted, error) {
 func (s *Service) Submission(id string) (contract.CallbackSpec, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	v, ok := s.submissions[id]
-	return v.callback, ok
+	callback, ok := s.submissions[id]
+	return callback, ok
 }
 
-func (s *Service) trackSubmission(id string, watcher *CompletionWatcher) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if sub, ok := s.submissions[id]; ok && !slices.Contains(sub.watchers, watcher) {
-		sub.watchers = append(sub.watchers, watcher)
-		s.submissions[id] = sub
-	}
-}
-
-func (s *Service) trackedSubmissionIDs(watcher *CompletionWatcher) []string {
+func (s *Service) submissionIDs() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ids := make([]string, 0, len(s.submissions))
-	for id, sub := range s.submissions {
-		if slices.Contains(sub.watchers, watcher) {
-			ids = append(ids, id)
-		}
+	for id := range s.submissions {
+		ids = append(ids, id)
 	}
 	return ids
 }

@@ -10,7 +10,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"strings"
-	"time"
 	"workflowmvp/workflow/internal/condition"
 	"workflowmvp/workflow/internal/model"
 	"workflowmvp/workflow/internal/protodata"
@@ -38,10 +37,7 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks [
 	if w.DeadlineAt.IsZero() {
 		return errors.New("workflow deadline required")
 	}
-	if w.MaxConcurrency <= 0 {
-		w.MaxConcurrency = 1
-	}
-	_, e = tx.Exec(ctx, `INSERT INTO workflow(id,workflow_type,workflow_version,priority,max_concurrency,status,input_type_url,input_data,fallback_type_url,fallback_data,deadline_at,result_task_key) VALUES($1,$2,$3,$4,$5,'PENDING',$6,COALESCE($7,''::bytea),$8,$9,$10,$11)`, w.ID, w.Type, w.Version, w.Priority, w.MaxConcurrency, w.Input.TypeURL, w.Input.Data, nullstr(w.Fallback.TypeURL), nullbytes(w.Fallback.Data), w.DeadlineAt, nullstr(w.ResultTaskKey))
+	_, e = tx.Exec(ctx, `INSERT INTO workflow(id,workflow_type,workflow_version,priority,max_concurrency,status,input_type_url,input_data,fallback_type_url,fallback_data,deadline_at,result_task_key) VALUES($1,$2,$3,$4,$5,'RUNNING',$6,COALESCE($7,''::bytea),$8,$9,$10,$11)`, w.ID, w.Type, w.Version, w.Priority, w.MaxConcurrency, w.Input.TypeURL, w.Input.Data, nullstr(w.Fallback.TypeURL), nullbytes(w.Fallback.Data), w.DeadlineAt, nullstr(w.ResultTaskKey))
 	if e != nil {
 		return e
 	}
@@ -75,10 +71,6 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks [
 		}
 	}
 	if e = validateAcyclic(ctx, tx, w.ID); e != nil {
-		return e
-	}
-	_, e = tx.Exec(ctx, `UPDATE workflow SET status='RUNNING' WHERE id=$1`, w.ID)
-	if e != nil {
 		return e
 	}
 	return tx.Commit(ctx)
@@ -181,9 +173,8 @@ func resolveReadyStep(cond, inputType string, bindings []model.Binding, workflow
 	return model.Ready, data, nil
 }
 
-func (s *Postgres) PromoteDependencies(ctx context.Context) (int64, error) {
-	var total int64
-	for total < 100 {
+func (s *Postgres) PromoteDependencies(ctx context.Context) error {
+	for range 100 {
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 			var id, wid, cond, inputType string
 			var bindings []model.Binding
@@ -236,14 +227,13 @@ func (s *Postgres) PromoteDependencies(ctx context.Context) (int64, error) {
 			return err
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
-			break
+			return nil
 		}
 		if err != nil {
-			return total, err
+			return err
 		}
-		total++
 	}
-	return total, nil
+	return nil
 }
 
 // Callers hold the workflow row. An unreserved READY step with an execution ID
@@ -268,34 +258,31 @@ func failWorkflow(ctx context.Context, tx pgx.Tx, wid string) error {
 	return err
 }
 
-func (s *Postgres) ExpireWorkflows(ctx context.Context) (int64, error) {
+func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
 	tx, e := s.DB.Begin(ctx)
 	if e != nil {
-		return 0, e
+		return e
 	}
 	defer tx.Rollback(ctx)
 	rows, e := tx.Query(ctx, `SELECT id FROM workflow WHERE status IN ('RUNNING','REPORTING')
 		AND deadline_at<=clock_timestamp() ORDER BY id FOR UPDATE SKIP LOCKED`)
 	if e != nil {
-		return 0, e
+		return e
 	}
 	ids, e := pgx.CollectRows(rows, pgx.RowTo[string])
 	if e != nil {
-		return 0, e
+		return e
 	}
 	for _, id := range ids {
 		if e = cancelOpenSteps(ctx, tx, id, "workflow deadline exceeded"); e != nil {
-			return 0, e
+			return e
 		}
 		_, e = tx.Exec(ctx, `UPDATE workflow SET status='FAILED',running_tasks=0,result_type_url=fallback_type_url,result_data=fallback_data,error_message='workflow deadline exceeded',completed_at=now() WHERE id=$1`, id)
 		if e != nil {
-			return 0, e
+			return e
 		}
 	}
-	if e = tx.Commit(ctx); e != nil {
-		return 0, e
-	}
-	return int64(len(ids)), nil
+	return tx.Commit(ctx)
 }
 func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
 	_, e := s.DB.Exec(ctx, `UPDATE workflow w SET status='REPORTING',
@@ -312,10 +299,6 @@ func (s *Postgres) CompleteReportingWorkflows(ctx context.Context, limit int) er
 	) UPDATE workflow w SET status='SUCCEEDED',completed_at=clock_timestamp()
 		FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp()`, limit)
 	return err
-}
-func (s *Postgres) GC(ctx context.Context, succ, fail time.Time, batch int) (int64, error) {
-	tag, e := s.DB.Exec(ctx, `DELETE FROM workflow WHERE id IN(SELECT id FROM workflow WHERE (status='SUCCEEDED' AND completed_at<$1) OR (status IN ('FAILED','CANCELLED') AND completed_at<$2) ORDER BY completed_at LIMIT $3)`, succ, fail, batch)
-	return tag.RowsAffected(), e
 }
 
 const workflowQuery = `SELECT id,workflow_type,workflow_version,priority,max_concurrency,status,

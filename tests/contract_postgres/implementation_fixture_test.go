@@ -193,7 +193,7 @@ func workflowQueryFixtures(t *testing.T) (api.Client, func(int) *httptest.Server
 	startHTTP := func(index int) *httptest.Server {
 		business := app.New(workflow.NewService(d.Schedulers[index]))
 		business.Register("demo.async", demo.AsyncBuilder{})
-		handler := &app.HTTPServer{App: business, Watcher: app.NewCompletionWatcher(business, nil)}
+		handler := &app.HTTPServer{App: business}
 		server := httptest.NewServer(handler.Handler())
 		t.Cleanup(server.Close)
 		return server
@@ -202,12 +202,12 @@ func workflowQueryFixtures(t *testing.T) (api.Client, func(int) *httptest.Server
 }
 
 type workflowNotificationFixture struct {
-	handler                 http.Handler
-	cancel                  func(context.Context, string) (bool, error)
-	hasSubmission           func(string) bool
-	trackWithAnotherWatcher func(string)
-	start                   func()
-	reads                   func() int32
+	handler       http.Handler
+	submit        func(context.Context, string) (string, error)
+	cancel        func(context.Context, string) (bool, error)
+	hasSubmission func(string) bool
+	start         func()
+	reads         func() int32
 }
 
 func newWorkflowNotificationFixture(t *testing.T) workflowNotificationFixture {
@@ -222,13 +222,20 @@ func newWorkflowNotificationFixture(t *testing.T) workflowNotificationFixture {
 	// The receiver intentionally fails an attempt to exercise retries.
 	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	return workflowNotificationFixture{
-		handler: (&app.HTTPServer{App: business, Watcher: watcher}).Handler(),
-		cancel:  service.Cancel,
+		handler: (&app.HTTPServer{App: business}).Handler(),
+		submit: func(ctx context.Context, target string) (string, error) {
+			accepted, err := business.Submit(ctx, app.Request{
+				Type:     "demo.async",
+				Payload:  workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.EnrichInput"},
+				Callback: contract.CallbackSpec{Kind: contract.CallbackHTTP, Target: target},
+			})
+			return accepted.WorkflowID, err
+		},
+		cancel: service.Cancel,
 		hasSubmission: func(id string) bool {
 			_, found := business.Submission(id)
 			return found
 		},
-		trackWithAnotherWatcher: app.NewCompletionWatcher(business, notifier).Track,
 		start: func() {
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})

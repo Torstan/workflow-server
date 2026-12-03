@@ -64,8 +64,6 @@ func TestWorkflowNotificationRetriesUntilAccepted(t *testing.T) {
 	if ok, err := f.cancel(ctx, accepted.WorkflowID); err != nil || !ok {
 		t.Fatalf("cancel workflow: cancelled=%t, err=%v", ok, err)
 	}
-	// A second Go watcher can also track the workflow while the HTTP watcher delivers it.
-	f.trackWithAnotherWatcher(accepted.WorkflowID)
 	f.start()
 
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -87,6 +85,40 @@ func TestWorkflowNotificationRetriesUntilAccepted(t *testing.T) {
 	if got := f.reads(); got != 2 {
 		t.Fatalf("terminal workflow reads for two attempts = %d, want 2", got)
 	}
+}
+
+func TestDirectWorkflowSubmissionDeliversCallback(t *testing.T) {
+	f := newWorkflowNotificationFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	deliveries := make(chan string, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case deliveries <- r.Header.Get("X-Workflow-ID"):
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(receiver.Close)
+	id, err := f.submit(ctx, receiver.URL)
+	if err != nil || id == "" {
+		t.Fatalf("direct submit: workflow ID %q, error %v", id, err)
+	}
+	if ok, err := f.cancel(ctx, id); err != nil || !ok {
+		t.Fatalf("cancel workflow: cancelled=%t, err=%v", ok, err)
+	}
+	f.start()
+
+	select {
+	case got := <-deliveries:
+		if got != id {
+			t.Fatalf("callback workflow ID = %q, want %q", got, id)
+		}
+	case <-ctx.Done():
+		t.Fatalf("directly submitted workflow %q did not receive a callback: %v", id, ctx.Err())
+	}
+	eventually(t, func() bool { return !f.hasSubmission(id) })
 }
 
 func TestWorkflowGRPCNotificationPreservesEnvelope(t *testing.T) {

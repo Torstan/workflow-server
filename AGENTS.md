@@ -42,16 +42,15 @@
 
 - `business/app` 用 `workflow.ProtoEnvelope` 接收提交载荷，按业务类型调用 `business/demo` 构建 DAG，经 `workflow.Service` 创建工作流。事务提交后 HTTP 返回 202 和工作流 ID。提供回调地址时，`Service` 在返回前按工作流 ID 登记一条内存记录。查询调用 `workflow.Service.GetResult` 读取持久化状态和结果，可由连接同一 PostgreSQL 的任一后端处理。
 - `cmd/app` 默认在 `127.0.0.1:9090` 提供 worker gRPC。跨主机连接要求双向 TLS，受专用 Worker CA 信任的客户端可领取任意类型的就绪步骤。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls)
-- Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency` 和 `worker_session`。创建前校验每个步骤的版本属于正 `int32` 范围。维护循环检查依赖、条件和输入绑定，并全局回收到期执行。同一数据库至少需要一个运行中的维护循环。领取事务独占 READY 步骤及并发名额。发送成功记 WAITING，首个任务心跳记 RUNNING，首报即结果可直接结算。未首报和节点失联的回收门槛各为 20 秒。工作流取消、到期或步骤最终失败时，同一事务关闭未完成步骤，保留已接受且尚未被新领取取代的失败回执。到期的工作流返回创建时配置的 fallback。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
+- Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency` 和 `worker_session`。创建前校验每个步骤的版本属于正 `int32` 范围。创建事务一起提交 `RUNNING` 工作流、初始步骤和依赖边。维护循环检查依赖、条件和输入绑定，并全局回收到期执行。同一数据库至少需要一个运行中的维护循环。领取事务独占 READY 步骤及并发名额。发送成功记 WAITING，首个任务心跳记 RUNNING，首报即结果可直接结算。未首报和节点失联的回收门槛各为 20 秒。工作流取消、到期或步骤最终失败时，同一事务关闭未完成步骤，保留已接受且尚未被新领取取代的失败回执。到期的工作流返回创建时配置的 fallback。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
 - 所有步骤成功或跳过后，Scheduler 在 PostgreSQL 提交汇总结果和 `REPORTING`，再将未到期的工作流结算为 `SUCCEEDED`。任一维护实例均可接续已提交的汇总。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
-- `CompletionWatcher` 每轮用一次 `workflow.Service.GetResult` 读取每条待通知工作流的状态和结果，再把 `workflow.Result` 交给 `Notifier` 投递。成功后清除登记，失败后重试。后端重启会丢失进程内待通知记录，已提交的工作流仍在 PostgreSQL 中。[业务类型决策 D012](DECISIONS.md#d012-业务层复用工作流载荷与结果)
+- 每个 `app.Service` 运行一个 `CompletionWatcher`。它每轮用一次 `workflow.Service.GetResult` 读取每条待通知工作流的状态和结果，再把 `workflow.Result` 交给 `Notifier` 投递。成功后清除登记，失败后重试。后端重启会丢失进程内待通知记录，已提交的工作流仍在 PostgreSQL 中。[通知归属决策 D013](DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知)
 
 使用、配置和验证见 [README.md](README.md)，架构硬约束见 [ARCHITECTURE.md](ARCHITECTURE.md)，状态归属和通知边界见 [DECISIONS.md](DECISIONS.md)。
 
 | 位置 | 职责与约束 |
 | --- | --- |
 | `cmd/app`、`cmd/demo/async-client`、`cmd/demo/pull-worker` | 后端组装入口、演示提交／接收最终通知的客户端与示例工作进程。 |
-| `cmd/wfcheck` | 进程外契约检查。从 A 提交，通过 B 的公开 worker gRPC 执行，从 B 的 HTTP 查询核对结果。[本地双实例验证](README.md#一条命令验证跨实例结果) |
 | `business/app`、`business/demo` | 业务提交、DAG 构建、状态查询与最终结果通知，通过公开 workflow API 使用引擎。 |
 | `business/contract` | 终态通知的回调配置。 |
 | `workflow` | 面向业务的 Workflow／Step API、公开类型和 protobuf 辅助入口。 |
@@ -59,7 +58,7 @@
 | `workflow/worker` | worker SDK 的本地槽位、独立心跳、handler 取消与结果重报。 |
 | `workflow/internal` | 引擎私有模型、条件求值和 protobuf 字段绑定。 |
 | `proto`、`gen` | 协议声明及生成代码。修改 `.proto` 后运行 `make proto`。 |
-| `tests/contract`、`tests/contract_postgres`、`tests/worker` | 工作流行为契约、真实 PostgreSQL 的相同断言，以及公开 protobuf 契约。 |
+| `tests/contract`、`tests/contract_postgres`、`tests/worker` | 工作流行为契约、真实 PostgreSQL 的相同断言，以及公开 protobuf 契约。[跨实例查询验证](README.md#跨实例查询验证) |
 | `tests/internal`、`workflow/integration/postgres`、`tests/scripts` | 契约验证用的内存参考实现、PG 驱动和测试运行设施。 |
 | `schema.sql` | 首次建库的运行时数据库结构。 |
 

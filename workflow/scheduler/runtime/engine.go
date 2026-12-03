@@ -11,15 +11,9 @@ import (
 
 // Config controls periodic DAG maintenance.
 type Config struct {
-	// Deprecated: external workflow reporting has been retired.
-	Owner        string
 	PollInterval time.Duration
-	// Deprecated: workflow completion uses a database transaction.
-	LeaseDuration time.Duration
 	// ClaimBatch limits the number of REPORTING workflows completed per cycle.
 	ClaimBatch int
-	// Deprecated: external workflow reporting has been retired.
-	ReportRetry time.Duration
 }
 
 type Engine struct {
@@ -36,13 +30,13 @@ func (e *Engine) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-maint.C:
-			if _, x := e.Store.ExpireWorkflows(ctx); x != nil {
+			if x := e.Store.ExpireWorkflows(ctx); x != nil {
 				e.logMaintenanceError(ctx, "expire workflows", x)
 			}
 			if x := e.Store.ReclaimExpiredTasks(ctx); x != nil {
 				e.logMaintenanceError(ctx, "reclaim worker executions", x)
 			}
-			if _, x := e.Store.PromoteDependencies(ctx); x != nil {
+			if x := e.Store.PromoteDependencies(ctx); x != nil {
 				e.logMaintenanceError(ctx, "promote dependencies", x)
 			}
 			if x := e.Store.ReconcileWorkflows(ctx); x != nil {

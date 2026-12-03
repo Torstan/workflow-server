@@ -36,6 +36,8 @@
 
 原方案还允许配置 runtime `Reporter`，由调度器在汇报成功后标记 `SUCCEEDED`，当时的默认后端未启用该选项。当前业务回调在 2xx 后清理内存记录，失败在后续扫描重试。后端重启会丢失这些记录。若要求跨重启或跨实例恢复投递，需决定投递状态的持久化归属、与终态提交的关系，以及重复通知的确认方式。[调度运行时](workflow/scheduler/runtime/engine.go) · [当前实现边界](README.md#当前实现边界)
 
+2026-12-04 更新回调登记入口和 watcher 归属，见 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知)。
+
 ## D005 分两步替换步骤执行机制
 
 **已采纳，2026-12-02。两个阶段均已实施。** 系统尚未上线。第一步删除 LOCAL 插件、SYNC／ASYNC 选择、按地址主动派发、步骤完成回调及其重试和步骤超时。步骤定义只描述业务工作和 DAG。旧执行机制横跨定义、运行时、网络协议和表结构。拆成两个可验证的改动，能先证明 Scheduler 停止执行，再单独验证 worker 接手与故障恢复。首次建库直接使用本阶段的 schema。
@@ -115,7 +117,7 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 移除外部报告、领取次数、失败原因、重试时刻、报告租约及其专用索引。新代码可读取仍有旧报告列的数据库。启用过外部报告的部署应先完成仍需送达的报告，再切换维护实例。旧后端退出后可清理五列。清理后回退旧程序需要恢复旧列、默认值及索引，历史领取次数和报告错误无法从工作流结果还原。若将来要求工作流成功前必须取得外部确认，再决定其交付和恢复契约。[旧库升级](README.md#升级仍有报告列的数据库) · [存量工作流回归](tests/contract_postgres/workflow_query_test.go)
 
-收尾沿用每轮批量上限与跳过已锁行的行为，按 `updated_at` 索引待结算的 `REPORTING` 行。PostgreSQL 17.12 在一万条运行中工作流、零条待收尾工作流的实测中，删除旧索引后按全表筛选，使用新局部索引后只命中一个共享缓冲页。
+收尾沿用每轮批量上限与跳过已锁行的行为，按 `updated_at` 索引待结算的 `REPORTING` 行。PostgreSQL 17.12 在一万条运行中工作流、零条待收尾工作流的实测中，删除旧索引后按全表筛选，使用新局部索引后只命中一个共享缓冲页。Reporter 的 Go 兼容配置随后在 [D014](#d014-退役未接线的-workflowapi-协议与-reporter-配置) 退役。
 
 旧实现在恢复测试中一直等待原报告重试时刻。新实现在同一用例中返回已保存的成功结果、到期 fallback 和取消结果。两个真实后端共享 PostgreSQL 17.12，按旧库升级步骤删列前后，业务回调与跨实例查询均返回相同的结果字节。`make test` 通过。独立复核 `report_retirement_review` 通过，双连接实测覆盖取消和成功收尾分别先持锁的顺序，并核对了升级后的数据与索引。
 
@@ -134,3 +136,21 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 这次移除重复的业务 Go 类型，调整 `app.Request.Payload` 的类型以及 `Service.Submission` 和 `Notifier.Send` 的签名。仓内调用方同步迁移。依赖原类型的仓外 Go 调用方可以固定旧版本，或改用 `workflow` 类型和 `CallbackSpec`。保留独立模型的理由应来自实际的业务结果语义，例如回调需要额外的业务数据。若需回退，可从 Git 恢复这些 Go 类型和调用点。
 
 `make test` 通过。回归覆盖 HTTP 通知重试与清理、跨实例查询以及 gRPC 默认和自定义方法收到的 `Any`。示例客户端用例核对提交载荷、类型 URL 和省略的 `request_id` 字段。独立复核 `compatibility_review` 核对 Go 类型迁移、HTTP 和 gRPC 消息及两个 demo 的输入边界，复核通过。仓外 Go 使用情况仍待核对。[通知回归](tests/contract_postgres/workflow_notification_test.go) · [示例客户端用例](cmd/demo/async-client/main_test.go)
+
+## D013 每个业务服务由一个 CompletionWatcher 投递通知
+
+**已采纳并实施，2026-12-04。** 业务进程为每个 `app.Service` 运行一个 `CompletionWatcher`。提交成功且有回调地址时，`Service.Submit` 按工作流 ID 保存回调配置。该 watcher 扫描服务内的待通知记录。沿用 [D004](#d004-业务层按终态投递最终结果) 的终态投递、失败重试和成功清理，以及 [D012](#d012-业务层复用工作流载荷与结果) 的载荷与结果类型。[提交服务](business/app/service.go) · [通知扫描](business/app/completion.go)
+
+此前 HTTP 入口在登记后还要调用 `Track` 选择 watcher，Go 调用方漏调时会留下待通知记录。仓内后端只运行一个 watcher，因此去掉二次登记与每条记录上的 watcher 列表。Go 调用方升级时移除 `Track` 调用和 `HTTPServer.Watcher` 初始化，为服务启动一个 watcher。需要按接收方隔离投递时，再决定分配和去重规则。回退涉及恢复 HTTP 接线和 Go 调用点。
+
+在真实 PostgreSQL 的 race 回归中，直接 Go 提交用例由等待回调超时转为收到对应工作流的回调并清除登记。HTTP 用例验证了 202 前登记、失败后重试以及每次投递只读取一次结果。默认和自定义 gRPC 回调仍收到原始 `Any`。[通知回归](tests/contract_postgres/workflow_notification_test.go)
+
+## D014 退役未接线的 workflow.api 协议与 Reporter 配置
+
+**已采纳并实施，2026-12-04。** `workflow.api.WorkflowService` 在当前后端没有注册，仓内生成包只用于旧步骤声明的描述符断言。移除该 proto、生成包和生成入口。按 [D010](#d010-scheduler-在数据库内结束-reporting) 已退役的 Reporter 同时移除 `RunConfig.Owner`、`LeaseDuration` 和 `ReportRetry`。现有调用通过公开 Go 工作流 API、业务 HTTP 和 worker gRPC 完成。[后端组装](cmd/app/main.go) · [维护配置](workflow/scheduler/runtime/engine.go)
+
+继续分发这些声明会保留一套后端未提供的服务和失效配置。已确认可以调整 Go 与 Proto 源码兼容性。原生成包的消费者可固定旧版本，或改用实际提供的接口。配置调用方可去掉废弃字段。若后续需要工作流 gRPC 服务，先确定其兼容契约。回退可从 Git 恢复声明与生成入口。
+
+隔离运行 `make proto` 后，保留的生成文件逐字节一致。公开契约用例验证了 WorkerScheduler 的三个 RPC 和 `Callback.Report`。[公开协议断言](tests/worker/surface_test.go)
+
+独立复核 `compatibility_review` 核对了 D013 的回调接线与通知契约、D014 的接口退役与重新生成，以及 Scheduler 的创建和回滚行为。代码复核通过。受控 PostgreSQL 用例在基线 `844bc5c` 和当前版本都复现了回收事务取消时的 TCP 写超时日志。最后一次 `make test` 通过，覆盖全仓 Go race 与 vet、真实 PostgreSQL 契约和 Gobra 证明。

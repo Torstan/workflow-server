@@ -240,7 +240,7 @@
     <div class="legend" aria-label="连线图例">
       <span>提交工作流</span><span class="query">按 ID 查询</span><span class="worker">Worker 调度</span><span class="maintenance">后台维护</span>
     </div>
-    <figcaption><span class="fig">图 1</span>提交响应等待工作流入库。查询每次按 ID 读取 PostgreSQL 中的工作流状态与汇总结果。<a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a> · <a href="#wfcheck">跨实例黑盒验证</a></figcaption>
+    <figcaption><span class="fig">图 1</span>提交响应等待工作流入库。查询每次按 ID 读取 PostgreSQL 中的工作流状态与汇总结果。<a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a> · <a href="#cross-instance-query">跨实例查询验证</a></figcaption>
   </figure>
   <div class="notes">
     <div><h3>PostgreSQL 不可用</h3><p>工作流提交、步骤推进和状态查询一并受阻。</p></div>
@@ -284,7 +284,7 @@
         </g>
       </svg>
     </div>
-    <figcaption><span class="fig">图 2</span>Scheduler 先验证所有步骤的版本在 1 至 2147483647 之间。创建事务写入 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>。无环校验通过后，事务提交 <code>RUNNING</code> 的工作流。</figcaption>
+    <figcaption><span class="fig">图 2</span>Scheduler 先验证所有步骤的版本在 1 至 2147483647 之间。创建事务直接写入 <code>RUNNING</code> 的 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>。无环校验通过后一起提交。</figcaption>
   </figure>
   <figure id="query-after-restart" tabindex="-1">
     <div class="stage" tabindex="0" aria-label="后端重启后的查询时序，可横向滚动">
@@ -432,7 +432,7 @@
     <div class="stage" tabindex="0" aria-label="HTTP 终态通知时序，可横向滚动">
       <svg class="diagram" viewBox="0 0 1020 646" role="img" aria-labelledby="notice-title" aria-describedby="notice-desc" xmlns="http://www.w3.org/2000/svg">
         <title id="notice-title">带回调地址的提交与 HTTP 终态通知时序</title>
-        <desc id="notice-desc">工作流事务提交后，业务服务按 WorkflowID 在内存登记回调，并将 ID 纳入 CompletionWatcher 的扫描。HTTP 返回 202，扫描独立运行。CompletionWatcher 每轮通过 workflow.Service.GetResult 读取状态与结果，由 Scheduler 的私有 Store 访问 PostgreSQL。扫描读到终态后，Notifier 封装 Any 并向回调地址发送 POST。收到 2xx 后，CompletionWatcher 清除登记。失败时保留登记，后续扫描重试。</desc>
+        <desc id="notice-desc">工作流事务提交后，业务服务按 WorkflowID 在内存登记回调。HTTP 返回 202。每个业务服务的 CompletionWatcher 独立扫描其登记记录，每轮通过 workflow.Service.GetResult 读取状态与结果，由 Scheduler 的私有 Store 访问 PostgreSQL。扫描读到终态后，Notifier 封装 Any 并向回调地址发送 POST。收到 2xx 后，CompletionWatcher 清除登记。失败时保留登记，后续扫描重试。</desc>
         <path class="lifeline" d="M72 74 V634 M237 74 V634 M422 74 V634 M616 74 V634 M780 74 V634 M954 74 V634"/>
         <rect class="boundary" x="12" y="249" width="996" height="383" rx="4"/>
         <path class="boundary" d="M12 296 H1008"/>
@@ -446,9 +446,6 @@
         <text class="edge-label" x="426" y="146" text-anchor="middle">事务提交后返回 WorkflowID</text>
         <path class="edge" d="M237 177 H258 V195 H237"/>
         <text class="edge-label" x="269" y="191">按 ID 在内存登记回调</text>
-        <path class="edge" d="M237 227 H422"/>
-        <text class="edge-label mono" x="329" y="217" text-anchor="middle">Track(WorkflowID)</text>
-
         <text class="edge-label" x="27" y="254">并行</text>
         <path class="edge main reply" d="M237 281 H72"/>
         <text class="edge-label mono" x="154" y="271" text-anchor="middle">202 + WorkflowID</text>
@@ -485,7 +482,8 @@
         </g>
         <g class="node">
           <rect x="334" y="14" width="176" height="60" rx="4"/>
-          <text class="node-title" x="422" y="50" text-anchor="middle">CompletionWatcher</text>
+          <text class="node-title" x="422" y="39" text-anchor="middle">CompletionWatcher</text>
+          <text class="sub" x="422" y="64" text-anchor="middle">每个业务服务一个</text>
         </g>
         <g class="node">
           <rect x="516" y="14" width="200" height="60" rx="4"/>
@@ -505,16 +503,16 @@
     <figcaption><span class="fig">图 5</span>扫描读到 <code>SUCCEEDED</code>、<code>FAILED</code> 或 <code>CANCELLED</code> 后才投递。HTTP 请求携带二进制 <code>Any</code>、<code>X-Workflow-ID</code> 和 <code>X-Workflow-Status</code>。投递失败时保留登记，留待后续扫描重试。后端重启会丢失内存中的待通知登记。</figcaption>
   </figure>
   <p class="lead">嵌入 Go 业务服务时，可通过进程内 <code>CallbackSpec</code> 选择兼容用的 gRPC 回调，要求 <code>Insecure=true</code>。默认方法 <code>/workflow.worker.Callback/Report</code> 已在 proto 中标为弃用。<a href="proto/workflow/worker/worker.proto">业务结果通知 RPC</a></p>
-  <p class="refs"><a href="business/app/http.go">提交路由</a><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/contract/callback.go">CallbackSpec</a><a href="DECISIONS.md#d004-业务层按终态投递最终结果">终态通知决策</a><a href="DECISIONS.md#d012-业务层复用工作流载荷与结果">业务类型决策</a></p>
+  <p class="refs"><a href="business/app/http.go">提交路由</a><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/contract/callback.go">CallbackSpec</a><a href="DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知">通知归属决策 D013</a></p>
 </section>
 
 <section id="sources" tabindex="-1">
   <h2>源码、契约与运行边界</h2>
   <ul class="source-list">
-    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。工作流 proto 含创建、查询和取消的服务声明。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="cmd/app/main.go">后端组装</a> · <a href="proto/workflow/api/workflow.proto">Workflow proto</a> · <a href="DECISIONS.md#d011-移除未接入后端的业务-grpc-声明">业务 gRPC 声明移除决策</a></li>
+    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">旧工作流声明退役决策 D014</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="README.md">工作流运行与配置</a></li>
     <li>仓库用独立契约验证网络协议和调度行为。PostgreSQL 契约测试的两个 Scheduler 实例属于测试接线。 <a href="tests/worker/surface_test.go">公开协议断言</a> · <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
-    <li id="wfcheck">进程外验证时，<code>wfcheck</code> 通过 <code>POST /v1/submit</code> 向后端 A 提交，通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对本次发送的结果字节。本地脚本让两个后端进程共享专用 PostgreSQL。 <a href="cmd/wfcheck/cross_instance.go">检查步骤</a> · <a href="tests/scripts/test-wfcheck.sh">隔离环境</a></li>
+    <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/submit</code> 向 A 提交，随后关闭 A 的 HTTP 入口。用例通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对结果字节。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/contract_postgres/workflow_query_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>
   </ul>
   <p class="lead">图示依据仓库源码和默认配置。部署拓扑、现场配置与外部服务可用性需以部署环境为准。</p>
 </section>
