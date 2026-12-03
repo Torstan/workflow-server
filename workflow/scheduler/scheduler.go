@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"log/slog"
+
 	"workflowmvp/workflow/internal/model"
 	"workflowmvp/workflow/scheduler/internal/store"
 	"workflowmvp/workflow/scheduler/runtime"
@@ -35,6 +37,8 @@ type Step struct {
 	Name    string
 	Status  model.Status
 	Message string
+	// StateChangedAtUnixMicro is when the step last entered its current status.
+	StateChangedAtUnixMicro int64
 }
 type Detail struct {
 	Workflow model.Workflow
@@ -46,6 +50,8 @@ type API interface {
 	Detail(context.Context, string) (Detail, error)
 	Cancel(context.Context, string) (bool, error)
 }
+
+var ErrWorkflowNotFound = errors.New("workflow not found")
 
 type Scheduler struct{ repo *store.Postgres }
 
@@ -73,20 +79,20 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 	return id, err
 }
 func (s *Scheduler) Get(ctx context.Context, id string) (model.Workflow, error) {
-	return s.repo.GetWorkflow(ctx, id)
+	w, err := s.repo.GetWorkflow(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errors.Join(ErrWorkflowNotFound, err)
+	}
+	return w, err
 }
 func (s *Scheduler) Detail(ctx context.Context, id string) (Detail, error) {
-	w, e := s.repo.GetWorkflow(ctx, id)
-	if e != nil {
-		return Detail{}, e
-	}
-	vs, e := s.repo.WorkflowSteps(ctx, id)
+	w, vs, e := s.repo.WorkflowDetail(ctx, id)
 	if e != nil {
 		return Detail{}, e
 	}
 	d := Detail{Workflow: w}
 	for _, v := range vs {
-		d.Steps = append(d.Steps, Step{Name: v.Name, Status: v.Status, Message: v.Message})
+		d.Steps = append(d.Steps, Step{Name: v.Name, Status: v.Status, Message: v.Message, StateChangedAtUnixMicro: v.StateChangedAtUnixMicro})
 	}
 	return d, nil
 }

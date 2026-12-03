@@ -20,8 +20,8 @@ demo-help:
 	@echo "1. make proto"
 	@echo '2. psql "$$DATABASE_URL" -f schema.sql'
 	@echo "3. go run ./cmd/app"
-	@echo "4. POST /v1/submit with type=demo.process, a google.protobuf.StringValue payload, and callback_url"
-	@echo "Ready business steps wait until cancellation or the workflow deadline."
+	@echo "4. go run ./cmd/demo/pull-worker -scheduler 127.0.0.1:9090 -slots 2"
+	@echo "5. go run ./cmd/demo/async-client"
 
 .PHONY: contract-test
 contract-test:

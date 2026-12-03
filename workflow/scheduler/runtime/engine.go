@@ -36,6 +36,9 @@ func (e *Engine) Run(ctx context.Context) error {
 			if _, x := e.Store.ExpireWorkflows(ctx); x != nil {
 				e.Log.Error("expire workflows", "err", x)
 			}
+			if x := e.Store.ReclaimExpiredTasks(ctx); x != nil {
+				e.Log.Error("reclaim worker executions", "err", x)
+			}
 			if _, x := e.Store.PromoteDependencies(ctx); x != nil {
 				e.Log.Error("promote dependencies", "err", x)
 			}

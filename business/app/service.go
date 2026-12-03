@@ -54,9 +54,11 @@ func (s *Service) Submit(ctx context.Context, r Request) (Accepted, error) {
 	if err != nil {
 		return Accepted{}, err
 	}
-	s.mu.Lock()
-	s.submissions[id] = contract.Submission{RequestID: r.RequestID, WorkflowID: id, Callback: r.Callback}
-	s.mu.Unlock()
+	if r.Callback.Target != "" {
+		s.mu.Lock()
+		s.submissions[id] = contract.Submission{RequestID: r.RequestID, WorkflowID: id, Callback: r.Callback}
+		s.mu.Unlock()
+	}
 	return Accepted{WorkflowID: id, Status: "SUBMITTED"}, nil
 }
 func (s *Service) Submission(id string) (contract.Submission, bool) {

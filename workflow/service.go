@@ -3,8 +3,12 @@ package workflow
 import (
 	"context"
 	"time"
+
 	"workflowmvp/workflow/scheduler"
 )
+
+// ErrWorkflowNotFound is returned by Get and GetResult for an unknown workflow ID.
+var ErrWorkflowNotFound = scheduler.ErrWorkflowNotFound
 
 type CreateRequest struct {
 	RequestID, Type                   string
@@ -39,6 +43,8 @@ type Step struct {
 	Name    string
 	Status  Status
 	Message string
+	// StateChangedAtUnixMicro is when the step last entered its current status.
+	StateChangedAtUnixMicro int64
 }
 type Detail struct {
 	Info  Info
@@ -77,7 +83,7 @@ func (x *service) Detail(ctx context.Context, id string) (Detail, error) {
 	}
 	o := Detail{Info: Info{ID: d.Workflow.ID, Type: d.Workflow.Type, Version: d.Workflow.Version, Status: d.Workflow.Status, DeadlineAt: d.Workflow.DeadlineAt, ErrorMessage: d.Workflow.ErrorMessage}}
 	for _, s := range d.Steps {
-		o.Steps = append(o.Steps, Step{Name: s.Name, Status: s.Status, Message: s.Message})
+		o.Steps = append(o.Steps, Step{Name: s.Name, Status: s.Status, Message: s.Message, StateChangedAtUnixMicro: s.StateChangedAtUnixMicro})
 	}
 	return o, nil
 }

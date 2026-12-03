@@ -25,6 +25,15 @@ func TestReadyStepRemainsAvailableUntilCancelled(t *testing.T) {
 			return s.Name == "remote" && s.Status != api.StepBlocked
 		})
 	})
+	detail, err := c.GetWorkflow(ctx, chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range detail.Steps {
+		if step.StateChangedAtUnixMicro <= 0 {
+			t.Fatalf("step %q in %s has no state entry timestamp", step.Name, step.Status)
+		}
+	}
 
 	// A second workflow reaching its deadline witnesses scheduler maintenance
 	// while the first workflow is waiting for somebody to execute its root.

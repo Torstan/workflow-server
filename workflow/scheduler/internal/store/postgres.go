@@ -130,149 +130,158 @@ func sourceValue(src string, w proto.Message, outs map[string]proto.Message) (an
 	}
 	return nil, fmt.Errorf("unsupported source %q", src)
 }
-func (s *Postgres) PromoteDependencies(ctx context.Context) (int64, error) {
-	var total int64
-	for {
-		tag, e := s.DB.Exec(ctx, `UPDATE task t SET status='CANCELLED',completed_at=now(),error_message='dependency failed or cancelled' WHERE t.status='BLOCKED' AND EXISTS(SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id WHERE d.task_id=t.id AND p.status IN ('FAILED','CANCELLED'))`)
-		if e != nil {
-			return total, e
+
+// resolveReadyStep evaluates the condition and bindings with only their referenced outputs.
+// Invalid conditions and bindings fail this step and its workflow together.
+func resolveReadyStep(cond, inputType string, bindings []model.Binding, workflow model.ProtoEnvelope, outputs map[string]model.ProtoEnvelope) (model.Status, []byte, error) {
+	wm, err := protodata.New(workflow)
+	if err != nil {
+		return model.Failed, nil, err
+	}
+	wv, err := toAny(wm)
+	if err != nil {
+		return model.Failed, nil, err
+	}
+	messages := make(map[string]proto.Message)
+	values := make(map[string]any)
+	for name, out := range outputs {
+		m, err := protodata.New(out)
+		if err != nil {
+			return model.Failed, nil, err
 		}
-		n := tag.RowsAffected()
-		total += n
-		if n == 0 {
-			break
+		messages[name] = m
+		values[name], err = toAny(m)
+		if err != nil {
+			return model.Failed, nil, err
 		}
 	}
-	for i := 0; i < 100; i++ {
-		tx, e := s.DB.Begin(ctx)
-		if e != nil {
-			return total, e
+	match, err := condition.Evaluate(cond, resolver.Context{WorkflowInput: wv, TaskOutputs: values})
+	if err != nil {
+		return model.Failed, nil, fmt.Errorf("condition: %w", err)
+	}
+	if !match {
+		return model.Skipped, nil, nil
+	}
+	target, err := protodata.Empty(inputType)
+	if err != nil {
+		return model.Failed, nil, err
+	}
+	for _, b := range bindings {
+		v, err := sourceValue(b.Source, wm, messages)
+		if err != nil {
+			return model.Failed, nil, fmt.Errorf("resolve protobuf input: %w", err)
 		}
-		var id, wid, cond, inputType, wType string
-		var bindingsRaw, wData []byte
-		e = tx.QueryRow(ctx, `SELECT t.id,t.workflow_id,t.condition,t.input_type_url,t.input_bindings,w.input_type_url,w.input_data FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE t.status='BLOCKED' AND w.status='RUNNING' AND NOT EXISTS(SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id WHERE d.task_id=t.id AND p.status NOT IN ('SUCCEEDED','SKIPPED')) ORDER BY t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1`).Scan(&id, &wid, &cond, &inputType, &bindingsRaw, &wType, &wData)
-		if errors.Is(e, pgx.ErrNoRows) {
-			tx.Rollback(ctx)
+		if err := protodata.Set(target, b.Target, v); err != nil {
+			return model.Failed, nil, fmt.Errorf("resolve protobuf input: %w", err)
+		}
+	}
+	data, err := proto.Marshal(target)
+	if err != nil {
+		return model.Failed, nil, err
+	}
+	return model.Ready, data, nil
+}
+
+func (s *Postgres) PromoteDependencies(ctx context.Context) (int64, error) {
+	var total int64
+	for total < 100 {
+		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+			var id, wid, cond, inputType string
+			var bindings []model.Binding
+			var input model.ProtoEnvelope
+			err := tx.QueryRow(ctx, `SELECT t.id,t.workflow_id,t.condition,t.input_type_url,t.input_bindings,w.input_type_url,w.input_data
+				FROM workflow w JOIN task t ON t.workflow_id=w.id WHERE t.status='BLOCKED' AND w.status='RUNNING'
+				AND w.deadline_at>clock_timestamp() AND NOT EXISTS (SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id
+					WHERE d.task_id=t.id AND p.status NOT IN ('SUCCEEDED','SKIPPED'))
+				ORDER BY t.created_at,t.id LIMIT 1 FOR UPDATE OF w,t SKIP LOCKED`).
+				Scan(&id, &wid, &cond, &inputType, &bindings, &input.TypeURL, &input.Data)
+			if err != nil {
+				return err
+			}
+			rows, err := tx.Query(ctx, `SELECT task_key,coalesce(result_type_url,''),result_data
+				FROM task WHERE workflow_id=$1 AND status='SUCCEEDED'`, wid)
+			if err != nil {
+				return err
+			}
+			outputs := make(map[string]model.ProtoEnvelope)
+			for rows.Next() {
+				var taskKey string
+				var out model.ProtoEnvelope
+				if err := rows.Scan(&taskKey, &out.TypeURL, &out.Data); err != nil {
+					rows.Close()
+					return err
+				}
+				path := "tasks." + taskKey + ".output."
+				referenced := strings.Contains(cond, "${"+path)
+				for _, binding := range bindings {
+					referenced = referenced || strings.HasPrefix(binding.Source, path)
+				}
+				if referenced {
+					outputs[taskKey] = out
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			state, data, cause := resolveReadyStep(cond, inputType, bindings, input, outputs)
+			var message any
+			if cause != nil {
+				message = cause.Error()
+			}
+			_, err = tx.Exec(ctx, `UPDATE task SET status=$2::varchar,resolved_input_data=$3,error_message=$4,
+				state_changed_at_us=`+stateTimeSQL+`,completed_at=CASE WHEN $2::varchar IN ('FAILED','SKIPPED') THEN clock_timestamp() END
+				WHERE id=$1`, id, state, data, message)
+			if err == nil && state == model.Failed {
+				return failWorkflow(ctx, tx, wid)
+			}
+			return err
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
 			break
 		}
-		if e != nil {
-			tx.Rollback(ctx)
-			return total, e
-		}
-		wm, e := protodata.New(model.ProtoEnvelope{TypeURL: wType, Data: wData})
-		if e != nil {
-			tx.Rollback(ctx)
-			return total, e
-		}
-		var bs []model.Binding
-		if e = json.Unmarshal(bindingsRaw, &bs); e != nil {
-			tx.Rollback(ctx)
-			return total, e
-		}
-		outs := map[string]proto.Message{}
-		rows, e := tx.Query(ctx, `SELECT task_key,COALESCE(result_type_url,''),result_data FROM task WHERE workflow_id=$1 AND status='SUCCEEDED'`, wid)
-		if e != nil {
-			tx.Rollback(ctx)
-			return total, e
-		}
-		for rows.Next() {
-			var k, tu string
-			var d []byte
-			if e = rows.Scan(&k, &tu, &d); e != nil {
-				rows.Close()
-				tx.Rollback(ctx)
-				return total, e
-			}
-			needed := strings.Contains(cond, "${tasks."+k+".output.")
-			for _, b := range bs {
-				needed = needed || strings.HasPrefix(b.Source, "tasks."+k+".output.")
-			}
-			if !needed {
-				continue
-			}
-			m, x := protodata.New(model.ProtoEnvelope{TypeURL: tu, Data: d})
-			if x != nil {
-				rows.Close()
-				tx.Rollback(ctx)
-				return total, x
-			}
-			outs[k] = m
-		}
-		rows.Close()
-		wv, e := toAny(wm)
-		if e != nil {
-			tx.Rollback(ctx)
-			return total, e
-		}
-		ov := map[string]any{}
-		for k, m := range outs {
-			ov[k], e = toAny(m)
-			if e != nil {
-				tx.Rollback(ctx)
-				return total, e
-			}
-		}
-		matched, ce := condition.Evaluate(cond, resolver.Context{WorkflowInput: wv, TaskOutputs: ov})
-		if ce != nil {
-			_, e = tx.Exec(ctx, `UPDATE task SET status='FAILED',error_message=$2,completed_at=now() WHERE id=$1`, id, "condition: "+ce.Error())
-		} else if !matched {
-			_, e = tx.Exec(ctx, `UPDATE task SET status='SKIPPED',completed_at=now() WHERE id=$1`, id)
-		} else {
-			target, x := protodata.Empty(inputType)
-			if x != nil {
-				e = x
-			} else {
-				for _, b := range bs {
-					v, y := sourceValue(b.Source, wm, outs)
-					if y != nil {
-						e = y
-						break
-					}
-					if y = protodata.Set(target, b.Target, v); y != nil {
-						e = y
-						break
-					}
-				}
-				if e == nil {
-					data, y := proto.Marshal(target)
-					if y != nil {
-						e = y
-					} else {
-						_, e = tx.Exec(ctx, `UPDATE task SET resolved_input_data=$2,status='READY' WHERE id=$1`, id, data)
-					}
-				}
-			}
-		}
-		if e != nil {
-			_, _ = tx.Exec(ctx, `UPDATE task SET status='FAILED',error_message=$2,completed_at=now() WHERE id=$1 AND status='BLOCKED'`, id, "resolve protobuf input: "+e.Error())
-		}
-		if e = tx.Commit(ctx); e != nil {
-			return total, e
+		if err != nil {
+			return total, err
 		}
 		total++
 	}
 	return total, nil
 }
+
+// All callers hold the workflow row. Closed tasks relinquish their executions,
+// including their pending first report, in the same transaction as the workflow.
+func cancelOpenSteps(ctx context.Context, tx pgx.Tx, wid, reason string) error {
+	_, err := tx.Exec(ctx, `UPDATE task SET status='CANCELLED',completed_at=clock_timestamp(),error_message=$2,
+		state_changed_at_us=`+stateTimeSQL+`,lease_owner=NULL,lease_expires_at=NULL,execution_id=NULL
+		WHERE workflow_id=$1 AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED','SKIPPED')`, wid, reason)
+	return err
+}
+
+func failWorkflow(ctx context.Context, tx pgx.Tx, wid string) error {
+	if err := cancelOpenSteps(ctx, tx, wid, "workflow failed"); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE workflow SET status='FAILED',running_tasks=0,error_message='task failed',
+		completed_at=clock_timestamp() WHERE id=$1`, wid)
+	return err
+}
+
 func (s *Postgres) ExpireWorkflows(ctx context.Context) (int64, error) {
 	tx, e := s.DB.Begin(ctx)
 	if e != nil {
 		return 0, e
 	}
 	defer tx.Rollback(ctx)
-	rows, e := tx.Query(ctx, `SELECT id FROM workflow WHERE status IN ('RUNNING','REPORTING') AND deadline_at<=now() FOR UPDATE SKIP LOCKED`)
+	rows, e := tx.Query(ctx, `SELECT id FROM workflow WHERE status IN ('RUNNING','REPORTING')
+		AND deadline_at<=clock_timestamp() ORDER BY id FOR UPDATE SKIP LOCKED`)
 	if e != nil {
 		return 0, e
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		rows.Scan(&id)
-		ids = append(ids, id)
+	ids, e := pgx.CollectRows(rows, pgx.RowTo[string])
+	if e != nil {
+		return 0, e
 	}
-	rows.Close()
 	for _, id := range ids {
-		_, e = tx.Exec(ctx, `UPDATE task SET status='CANCELLED',completed_at=now(),error_message='workflow deadline exceeded',lease_owner=NULL,lease_expires_at=NULL WHERE workflow_id=$1 AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED','SKIPPED')`, id)
-		if e != nil {
+		if e = cancelOpenSteps(ctx, tx, id, "workflow deadline exceeded"); e != nil {
 			return 0, e
 		}
 		_, e = tx.Exec(ctx, `UPDATE workflow SET status='FAILED',running_tasks=0,result_type_url=fallback_type_url,result_data=fallback_data,error_message='workflow deadline exceeded',completed_at=now() WHERE id=$1`, id)
@@ -286,14 +295,11 @@ func (s *Postgres) ExpireWorkflows(ctx context.Context) (int64, error) {
 	return int64(len(ids)), nil
 }
 func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
-	_, e := s.DB.Exec(ctx, `UPDATE workflow w SET
- status=CASE WHEN x.has_failed THEN 'FAILED' WHEN x.all_done THEN 'REPORTING' ELSE 'RUNNING' END,
- error_message=CASE WHEN x.has_failed THEN 'task failed' ELSE w.error_message END,
- completed_at=CASE WHEN x.has_failed THEN now() ELSE w.completed_at END,
- result_type_url=CASE WHEN x.all_done THEN (SELECT result_type_url FROM task WHERE workflow_id=w.id AND task_key=w.result_task_key) ELSE w.result_type_url END,
- result_data=CASE WHEN x.all_done THEN (SELECT result_data FROM task WHERE workflow_id=w.id AND task_key=w.result_task_key) ELSE w.result_data END
- FROM (SELECT workflow_id,bool_or(status='FAILED') has_failed,bool_and(status IN ('SUCCEEDED','SKIPPED')) all_done FROM task GROUP BY workflow_id)x
- WHERE w.id=x.workflow_id AND w.status='RUNNING' AND (x.has_failed OR x.all_done)`)
+	_, e := s.DB.Exec(ctx, `UPDATE workflow w SET status='REPORTING',
+		(result_type_url,result_data)=(SELECT result_type_url,result_data FROM task WHERE workflow_id=w.id AND task_key=w.result_task_key)
+		WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
+		AND EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id)
+		AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','SKIPPED'))`)
 	return e
 }
 func (s *Postgres) ClaimReports(ctx context.Context, owner string, limit int, lease time.Duration) ([]model.Workflow, error) {
@@ -342,14 +348,20 @@ func (s *Postgres) GC(ctx context.Context, succ, fail time.Time, batch int) (int
 	return tag.RowsAffected(), e
 }
 
+const workflowQuery = `SELECT id,workflow_type,workflow_version,priority,max_concurrency,status,
+		input_type_url,input_data,COALESCE(result_task_key,''),result_type_url,result_data,fallback_type_url,fallback_data,
+		deadline_at,COALESCE(error_message,''),report_attempt
+		FROM workflow WHERE id=$1`
+
 func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, error) {
+	return scanWorkflow(s.DB.QueryRow(ctx, workflowQuery, id))
+}
+
+func scanWorkflow(row pgx.Row) (model.Workflow, error) {
 	var w model.Workflow
 	var resultType, fallbackType *string
 	var resultData, fallbackData []byte
-	e := s.DB.QueryRow(ctx, `SELECT id,workflow_type,workflow_version,priority,max_concurrency,status,
-		input_type_url,input_data,result_task_key,result_type_url,result_data,fallback_type_url,fallback_data,
-		deadline_at,COALESCE(error_message,''),report_attempt
-		FROM workflow WHERE id=$1`, id).Scan(
+	e := row.Scan(
 		&w.ID, &w.Type, &w.Version, &w.Priority, &w.MaxConcurrency, &w.Status,
 		&w.Input.TypeURL, &w.Input.Data, &w.ResultTaskKey, &resultType, &resultData, &fallbackType, &fallbackData,
 		&w.DeadlineAt, &w.ErrorMessage, &w.ReportAttempt)
@@ -384,8 +396,7 @@ func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) 
 	if status == model.Succeeded || status == model.Failed || status == model.Cancelled {
 		return false, nil
 	}
-	_, e = tx.Exec(ctx, `UPDATE task SET status='CANCELLED',completed_at=now(),error_message='workflow cancelled',
-		lease_owner=NULL,lease_expires_at=NULL WHERE workflow_id=$1 AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED','SKIPPED')`, id)
+	e = cancelOpenSteps(ctx, tx, id, "workflow cancelled")
 	if e != nil {
 		return false, e
 	}
@@ -398,24 +409,34 @@ func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) 
 }
 
 type StepView struct {
-	Name    string
-	Status  model.Status
-	Message string
+	Name                    string
+	Status                  model.Status
+	Message                 string
+	StateChangedAtUnixMicro int64
 }
 
-func (s *Postgres) WorkflowSteps(ctx context.Context, wid string) ([]StepView, error) {
-	rows, e := s.DB.Query(ctx, `SELECT task_key,status,COALESCE(error_message,'') FROM task WHERE workflow_id=$1 ORDER BY created_at`, wid)
-	if e != nil {
-		return nil, e
-	}
-	defer rows.Close()
-	var out []StepView
-	for rows.Next() {
-		var v StepView
-		if e = rows.Scan(&v.Name, &v.Status, &v.Message); e != nil {
-			return nil, e
+// WorkflowDetail reads both portions of the public detail from one snapshot:
+// concurrent terminal transitions may change the workflow and several steps.
+func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflow, []StepView, error) {
+	var w model.Workflow
+	var steps []StepView
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, s.DB, opts, func(tx pgx.Tx) error {
+		var err error
+		w, err = scanWorkflow(tx.QueryRow(ctx, workflowQuery, id))
+		if err != nil {
+			return err
 		}
-		out = append(out, v)
+		rows, err := tx.Query(ctx, `SELECT task_key,status,COALESCE(error_message,''),state_changed_at_us
+			FROM task WHERE workflow_id=$1 ORDER BY created_at`, id)
+		if err != nil {
+			return err
+		}
+		steps, err = pgx.CollectRows(rows, pgx.RowToStructByPos[StepView])
+		return err
+	})
+	if err != nil {
+		return model.Workflow{}, nil, err
 	}
-	return out, rows.Err()
+	return w, steps, nil
 }

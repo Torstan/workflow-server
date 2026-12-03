@@ -3,10 +3,48 @@ package workflow.worker;
 option go_package = "workflowmvp/gen/workflow/worker;worker";
 
 import "google/protobuf/any.proto";
+import "google/protobuf/empty.proto";
 
+// Existing final-workflow notification to the business receiver.
 service Callback {
-  // Final-workflow notification sent to the business receiver.
   rpc Report(google.protobuf.Any) returns (google.protobuf.Any) { option deprecated = true; }
+}
+
+service WorkerScheduler {
+  rpc PullTask(PullTaskRequest) returns (PullTaskResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc ReportResult(CompleteRequest) returns (google.protobuf.Empty);
+}
+
+message PullTaskRequest {
+  string instance_id = 1;
+  string task_type = 2;
+  int32 task_version = 3;
+}
+
+message AssignedTask {
+  string workflow_id = 1;
+  string step_name = 2;
+  string execution_id = 3;
+  google.protobuf.Any input = 4;
+  // Remaining workflow lifetime at grant (rounded down). This is sent once.
+  int64 workflow_remaining_ms = 5;
+}
+
+message PullTaskResponse {
+  // Absent when there is no eligible work.
+  AssignedTask task = 1;
+}
+
+message HeartbeatRequest {
+  string instance_id = 1;
+  // Execution IDs in this heartbeat snapshot. An idle worker can send an empty list.
+  repeated string active_execution_ids = 2;
+}
+
+message HeartbeatResponse {
+  // Subset of the reported IDs. Cancel only these executions.
+  repeated string cancel_execution_ids = 1;
 }
 
 enum CompletionStatus {
@@ -14,14 +52,14 @@ enum CompletionStatus {
   COMPLETION_STATUS_SUCCEEDED = 1;
   COMPLETION_STATUS_FAILED = 2;
 }
+
 message CompleteRequest {
-  // All three identifiers are required to identify one execution of a workflow step.
   string workflow_id = 1;
   string step_name = 2;
   string execution_id = 3;
-  // Must be SUCCEEDED or FAILED.
   CompletionStatus status = 4;
-  // Optional result; when present, type_url must be nonempty.
   google.protobuf.Any output = 5;
   string error_message = 6;
+  // Required by WorkerScheduler.ReportResult.
+  string instance_id = 7;
 }

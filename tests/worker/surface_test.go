@@ -28,6 +28,29 @@ func TestLegacyStepRPCsAreAbsent(t *testing.T) {
 	}
 }
 
+func TestPullWorkerProtocol(t *testing.T) {
+	for _, rpc := range []struct{ name, input, output protoreflect.FullName }{
+		{"workflow.worker.WorkerScheduler.PullTask", "workflow.worker.PullTaskRequest", "workflow.worker.PullTaskResponse"},
+		{"workflow.worker.WorkerScheduler.Heartbeat", "workflow.worker.HeartbeatRequest", "workflow.worker.HeartbeatResponse"},
+		{"workflow.worker.WorkerScheduler.ReportResult", "workflow.worker.CompleteRequest", "google.protobuf.Empty"},
+	} {
+		d, err := protoregistry.GlobalFiles.FindDescriptorByName(rpc.name)
+		if err != nil {
+			t.Errorf("%s: %v", rpc.name, err)
+			continue
+		}
+		m, ok := d.(protoreflect.MethodDescriptor)
+		if !ok || m.IsStreamingClient() || m.IsStreamingServer() || m.Input().FullName() != rpc.input || m.Output().FullName() != rpc.output {
+			t.Errorf("%s must be unary %s → %s", rpc.name, rpc.input, rpc.output)
+		}
+	}
+	d, err := protoregistry.GlobalFiles.FindDescriptorByName("workflow.worker.CompleteRequest.instance_id")
+	field, ok := d.(protoreflect.FieldDescriptor)
+	if err != nil || !ok || field.Number() != 7 || field.Kind() != protoreflect.StringKind {
+		t.Error("ReportResult needs instance_id in CompleteRequest field 7")
+	}
+}
+
 func TestWorkflowNotificationRPC(t *testing.T) {
 	const name = "workflow.worker.Callback.Report"
 	desc, err := protoregistry.GlobalFiles.FindDescriptorByName(name)

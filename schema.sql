@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS task (
   task_version int NOT NULL,
   execution_id text,
   status varchar(16) NOT NULL CHECK(status IN ('BLOCKED','READY','RUNNING','WAITING','SUCCEEDED','FAILED','CANCELLED','SKIPPED')),
+  state_changed_at_us bigint NOT NULL DEFAULT ((extract(epoch FROM clock_timestamp()) * 1000000)::bigint),
   input_type_url text NOT NULL,
   input_bindings jsonb NOT NULL DEFAULT '[]'::jsonb,
   condition text NOT NULL DEFAULT '',
@@ -42,7 +43,7 @@ CREATE TABLE IF NOT EXISTS task (
   result_data bytea,
   priority int NOT NULL DEFAULT 0, attempt int NOT NULL DEFAULT 0,
   max_attempts int NOT NULL DEFAULT 3 CHECK(max_attempts > 0),
-  lease_owner varchar(128), lease_expires_at timestamptz,
+  lease_owner text, lease_expires_at timestamptz,
   error_message text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, completed_at timestamptz,
   UNIQUE(workflow_id, task_key)
@@ -56,3 +57,12 @@ CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE 
 CREATE INDEX IF NOT EXISTS idx_workflow_reporting ON workflow(report_next_at) WHERE status='REPORTING';
 
 CREATE INDEX IF NOT EXISTS idx_workflow_schedule ON workflow(priority DESC,last_scheduled_at,created_at) WHERE status='RUNNING';
+
+CREATE TABLE IF NOT EXISTS worker_session (
+  instance_id text PRIMARY KEY,
+  last_heartbeat_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_pull ON task(task_type,task_version,workflow_id,priority DESC) WHERE status='READY' AND lease_expires_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_execution ON task(execution_id) WHERE execution_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_first_report ON task(lease_expires_at) WHERE lease_expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_running_owner ON task(lease_owner) WHERE status='RUNNING';

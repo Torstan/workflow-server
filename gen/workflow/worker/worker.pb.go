@@ -10,6 +10,7 @@ import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	anypb "google.golang.org/protobuf/types/known/anypb"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -71,24 +72,303 @@ func (CompletionStatus) EnumDescriptor() ([]byte, []int) {
 	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{0}
 }
 
-type CompleteRequest struct {
+type PullTaskRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	InstanceId    string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	TaskType      string                 `protobuf:"bytes,2,opt,name=task_type,json=taskType,proto3" json:"task_type,omitempty"`
+	TaskVersion   int32                  `protobuf:"varint,3,opt,name=task_version,json=taskVersion,proto3" json:"task_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PullTaskRequest) Reset() {
+	*x = PullTaskRequest{}
+	mi := &file_workflow_worker_worker_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PullTaskRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PullTaskRequest) ProtoMessage() {}
+
+func (x *PullTaskRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_workflow_worker_worker_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PullTaskRequest.ProtoReflect.Descriptor instead.
+func (*PullTaskRequest) Descriptor() ([]byte, []int) {
+	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *PullTaskRequest) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
+}
+
+func (x *PullTaskRequest) GetTaskType() string {
+	if x != nil {
+		return x.TaskType
+	}
+	return ""
+}
+
+func (x *PullTaskRequest) GetTaskVersion() int32 {
+	if x != nil {
+		return x.TaskVersion
+	}
+	return 0
+}
+
+type AssignedTask struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	WorkflowId  string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
+	StepName    string                 `protobuf:"bytes,2,opt,name=step_name,json=stepName,proto3" json:"step_name,omitempty"`
+	ExecutionId string                 `protobuf:"bytes,3,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	Input       *anypb.Any             `protobuf:"bytes,4,opt,name=input,proto3" json:"input,omitempty"`
+	// Remaining workflow lifetime at grant (rounded down). This is sent once.
+	WorkflowRemainingMs int64 `protobuf:"varint,5,opt,name=workflow_remaining_ms,json=workflowRemainingMs,proto3" json:"workflow_remaining_ms,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *AssignedTask) Reset() {
+	*x = AssignedTask{}
+	mi := &file_workflow_worker_worker_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AssignedTask) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AssignedTask) ProtoMessage() {}
+
+func (x *AssignedTask) ProtoReflect() protoreflect.Message {
+	mi := &file_workflow_worker_worker_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AssignedTask.ProtoReflect.Descriptor instead.
+func (*AssignedTask) Descriptor() ([]byte, []int) {
+	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *AssignedTask) GetWorkflowId() string {
+	if x != nil {
+		return x.WorkflowId
+	}
+	return ""
+}
+
+func (x *AssignedTask) GetStepName() string {
+	if x != nil {
+		return x.StepName
+	}
+	return ""
+}
+
+func (x *AssignedTask) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
+	}
+	return ""
+}
+
+func (x *AssignedTask) GetInput() *anypb.Any {
+	if x != nil {
+		return x.Input
+	}
+	return nil
+}
+
+func (x *AssignedTask) GetWorkflowRemainingMs() int64 {
+	if x != nil {
+		return x.WorkflowRemainingMs
+	}
+	return 0
+}
+
+type PullTaskResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// All three identifiers are required to identify one execution of a workflow step.
-	WorkflowId  string `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
-	StepName    string `protobuf:"bytes,2,opt,name=step_name,json=stepName,proto3" json:"step_name,omitempty"`
-	ExecutionId string `protobuf:"bytes,3,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
-	// Must be SUCCEEDED or FAILED.
-	Status CompletionStatus `protobuf:"varint,4,opt,name=status,proto3,enum=workflow.worker.CompletionStatus" json:"status,omitempty"`
-	// Optional result; when present, type_url must be nonempty.
-	Output        *anypb.Any `protobuf:"bytes,5,opt,name=output,proto3" json:"output,omitempty"`
-	ErrorMessage  string     `protobuf:"bytes,6,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	// Absent when there is no eligible work.
+	Task          *AssignedTask `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PullTaskResponse) Reset() {
+	*x = PullTaskResponse{}
+	mi := &file_workflow_worker_worker_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PullTaskResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PullTaskResponse) ProtoMessage() {}
+
+func (x *PullTaskResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_workflow_worker_worker_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PullTaskResponse.ProtoReflect.Descriptor instead.
+func (*PullTaskResponse) Descriptor() ([]byte, []int) {
+	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *PullTaskResponse) GetTask() *AssignedTask {
+	if x != nil {
+		return x.Task
+	}
+	return nil
+}
+
+type HeartbeatRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	InstanceId string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	// Execution IDs in this heartbeat snapshot. An idle worker can send an empty list.
+	ActiveExecutionIds []string `protobuf:"bytes,2,rep,name=active_execution_ids,json=activeExecutionIds,proto3" json:"active_execution_ids,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *HeartbeatRequest) Reset() {
+	*x = HeartbeatRequest{}
+	mi := &file_workflow_worker_worker_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeartbeatRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeartbeatRequest) ProtoMessage() {}
+
+func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_workflow_worker_worker_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
+func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
+	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *HeartbeatRequest) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
+}
+
+func (x *HeartbeatRequest) GetActiveExecutionIds() []string {
+	if x != nil {
+		return x.ActiveExecutionIds
+	}
+	return nil
+}
+
+type HeartbeatResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Subset of the reported IDs. Cancel only these executions.
+	CancelExecutionIds []string `protobuf:"bytes,1,rep,name=cancel_execution_ids,json=cancelExecutionIds,proto3" json:"cancel_execution_ids,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *HeartbeatResponse) Reset() {
+	*x = HeartbeatResponse{}
+	mi := &file_workflow_worker_worker_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeartbeatResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeartbeatResponse) ProtoMessage() {}
+
+func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_workflow_worker_worker_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
+func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
+	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *HeartbeatResponse) GetCancelExecutionIds() []string {
+	if x != nil {
+		return x.CancelExecutionIds
+	}
+	return nil
+}
+
+type CompleteRequest struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	WorkflowId   string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
+	StepName     string                 `protobuf:"bytes,2,opt,name=step_name,json=stepName,proto3" json:"step_name,omitempty"`
+	ExecutionId  string                 `protobuf:"bytes,3,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	Status       CompletionStatus       `protobuf:"varint,4,opt,name=status,proto3,enum=workflow.worker.CompletionStatus" json:"status,omitempty"`
+	Output       *anypb.Any             `protobuf:"bytes,5,opt,name=output,proto3" json:"output,omitempty"`
+	ErrorMessage string                 `protobuf:"bytes,6,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	// Required by WorkerScheduler.ReportResult.
+	InstanceId    string `protobuf:"bytes,7,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CompleteRequest) Reset() {
 	*x = CompleteRequest{}
-	mi := &file_workflow_worker_worker_proto_msgTypes[0]
+	mi := &file_workflow_worker_worker_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -100,7 +380,7 @@ func (x *CompleteRequest) String() string {
 func (*CompleteRequest) ProtoMessage() {}
 
 func (x *CompleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_workflow_worker_worker_proto_msgTypes[0]
+	mi := &file_workflow_worker_worker_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -113,7 +393,7 @@ func (x *CompleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteRequest.ProtoReflect.Descriptor instead.
 func (*CompleteRequest) Descriptor() ([]byte, []int) {
-	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{0}
+	return file_workflow_worker_worker_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *CompleteRequest) GetWorkflowId() string {
@@ -158,11 +438,38 @@ func (x *CompleteRequest) GetErrorMessage() string {
 	return ""
 }
 
+func (x *CompleteRequest) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
+}
+
 var File_workflow_worker_worker_proto protoreflect.FileDescriptor
 
 const file_workflow_worker_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x1cworkflow/worker/worker.proto\x12\x0fworkflow.worker\x1a\x19google/protobuf/any.proto\"\x80\x02\n" +
+	"\x1cworkflow/worker/worker.proto\x12\x0fworkflow.worker\x1a\x19google/protobuf/any.proto\x1a\x1bgoogle/protobuf/empty.proto\"r\n" +
+	"\x0fPullTaskRequest\x12\x1f\n" +
+	"\vinstance_id\x18\x01 \x01(\tR\n" +
+	"instanceId\x12\x1b\n" +
+	"\ttask_type\x18\x02 \x01(\tR\btaskType\x12!\n" +
+	"\ftask_version\x18\x03 \x01(\x05R\vtaskVersion\"\xcf\x01\n" +
+	"\fAssignedTask\x12\x1f\n" +
+	"\vworkflow_id\x18\x01 \x01(\tR\n" +
+	"workflowId\x12\x1b\n" +
+	"\tstep_name\x18\x02 \x01(\tR\bstepName\x12!\n" +
+	"\fexecution_id\x18\x03 \x01(\tR\vexecutionId\x12*\n" +
+	"\x05input\x18\x04 \x01(\v2\x14.google.protobuf.AnyR\x05input\x122\n" +
+	"\x15workflow_remaining_ms\x18\x05 \x01(\x03R\x13workflowRemainingMs\"E\n" +
+	"\x10PullTaskResponse\x121\n" +
+	"\x04task\x18\x01 \x01(\v2\x1d.workflow.worker.AssignedTaskR\x04task\"e\n" +
+	"\x10HeartbeatRequest\x12\x1f\n" +
+	"\vinstance_id\x18\x01 \x01(\tR\n" +
+	"instanceId\x120\n" +
+	"\x14active_execution_ids\x18\x02 \x03(\tR\x12activeExecutionIds\"E\n" +
+	"\x11HeartbeatResponse\x120\n" +
+	"\x14cancel_execution_ids\x18\x01 \x03(\tR\x12cancelExecutionIds\"\xa1\x02\n" +
 	"\x0fCompleteRequest\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
 	"workflowId\x12\x1b\n" +
@@ -170,13 +477,19 @@ const file_workflow_worker_worker_proto_rawDesc = "" +
 	"\fexecution_id\x18\x03 \x01(\tR\vexecutionId\x129\n" +
 	"\x06status\x18\x04 \x01(\x0e2!.workflow.worker.CompletionStatusR\x06status\x12,\n" +
 	"\x06output\x18\x05 \x01(\v2\x14.google.protobuf.AnyR\x06output\x12#\n" +
-	"\rerror_message\x18\x06 \x01(\tR\ferrorMessage*t\n" +
+	"\rerror_message\x18\x06 \x01(\tR\ferrorMessage\x12\x1f\n" +
+	"\vinstance_id\x18\a \x01(\tR\n" +
+	"instanceId*t\n" +
 	"\x10CompletionStatus\x12!\n" +
 	"\x1dCOMPLETION_STATUS_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bCOMPLETION_STATUS_SUCCEEDED\x10\x01\x12\x1c\n" +
 	"\x18COMPLETION_STATUS_FAILED\x10\x022E\n" +
 	"\bCallback\x129\n" +
-	"\x06Report\x12\x14.google.protobuf.Any\x1a\x14.google.protobuf.Any\"\x03\x88\x02\x01B(Z&workflowmvp/gen/workflow/worker;workerb\x06proto3"
+	"\x06Report\x12\x14.google.protobuf.Any\x1a\x14.google.protobuf.Any\"\x03\x88\x02\x012\x80\x02\n" +
+	"\x0fWorkerScheduler\x12O\n" +
+	"\bPullTask\x12 .workflow.worker.PullTaskRequest\x1a!.workflow.worker.PullTaskResponse\x12R\n" +
+	"\tHeartbeat\x12!.workflow.worker.HeartbeatRequest\x1a\".workflow.worker.HeartbeatResponse\x12H\n" +
+	"\fReportResult\x12 .workflow.worker.CompleteRequest\x1a\x16.google.protobuf.EmptyB(Z&workflowmvp/gen/workflow/worker;workerb\x06proto3"
 
 var (
 	file_workflow_worker_worker_proto_rawDescOnce sync.Once
@@ -191,22 +504,36 @@ func file_workflow_worker_worker_proto_rawDescGZIP() []byte {
 }
 
 var file_workflow_worker_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_workflow_worker_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
+var file_workflow_worker_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_workflow_worker_worker_proto_goTypes = []any{
-	(CompletionStatus)(0),   // 0: workflow.worker.CompletionStatus
-	(*CompleteRequest)(nil), // 1: workflow.worker.CompleteRequest
-	(*anypb.Any)(nil),       // 2: google.protobuf.Any
+	(CompletionStatus)(0),     // 0: workflow.worker.CompletionStatus
+	(*PullTaskRequest)(nil),   // 1: workflow.worker.PullTaskRequest
+	(*AssignedTask)(nil),      // 2: workflow.worker.AssignedTask
+	(*PullTaskResponse)(nil),  // 3: workflow.worker.PullTaskResponse
+	(*HeartbeatRequest)(nil),  // 4: workflow.worker.HeartbeatRequest
+	(*HeartbeatResponse)(nil), // 5: workflow.worker.HeartbeatResponse
+	(*CompleteRequest)(nil),   // 6: workflow.worker.CompleteRequest
+	(*anypb.Any)(nil),         // 7: google.protobuf.Any
+	(*emptypb.Empty)(nil),     // 8: google.protobuf.Empty
 }
 var file_workflow_worker_worker_proto_depIdxs = []int32{
-	0, // 0: workflow.worker.CompleteRequest.status:type_name -> workflow.worker.CompletionStatus
-	2, // 1: workflow.worker.CompleteRequest.output:type_name -> google.protobuf.Any
-	2, // 2: workflow.worker.Callback.Report:input_type -> google.protobuf.Any
-	2, // 3: workflow.worker.Callback.Report:output_type -> google.protobuf.Any
-	3, // [3:4] is the sub-list for method output_type
-	2, // [2:3] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	7, // 0: workflow.worker.AssignedTask.input:type_name -> google.protobuf.Any
+	2, // 1: workflow.worker.PullTaskResponse.task:type_name -> workflow.worker.AssignedTask
+	0, // 2: workflow.worker.CompleteRequest.status:type_name -> workflow.worker.CompletionStatus
+	7, // 3: workflow.worker.CompleteRequest.output:type_name -> google.protobuf.Any
+	7, // 4: workflow.worker.Callback.Report:input_type -> google.protobuf.Any
+	1, // 5: workflow.worker.WorkerScheduler.PullTask:input_type -> workflow.worker.PullTaskRequest
+	4, // 6: workflow.worker.WorkerScheduler.Heartbeat:input_type -> workflow.worker.HeartbeatRequest
+	6, // 7: workflow.worker.WorkerScheduler.ReportResult:input_type -> workflow.worker.CompleteRequest
+	7, // 8: workflow.worker.Callback.Report:output_type -> google.protobuf.Any
+	3, // 9: workflow.worker.WorkerScheduler.PullTask:output_type -> workflow.worker.PullTaskResponse
+	5, // 10: workflow.worker.WorkerScheduler.Heartbeat:output_type -> workflow.worker.HeartbeatResponse
+	8, // 11: workflow.worker.WorkerScheduler.ReportResult:output_type -> google.protobuf.Empty
+	8, // [8:12] is the sub-list for method output_type
+	4, // [4:8] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_workflow_worker_worker_proto_init() }
@@ -220,9 +547,9 @@ func file_workflow_worker_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_workflow_worker_worker_proto_rawDesc), len(file_workflow_worker_worker_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   1,
+			NumMessages:   6,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_workflow_worker_worker_proto_goTypes,
 		DependencyIndexes: file_workflow_worker_worker_proto_depIdxs,

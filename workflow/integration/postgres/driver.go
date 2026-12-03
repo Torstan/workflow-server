@@ -17,24 +17,27 @@ import (
 const schedulerCount = 2
 
 type Driver struct {
-	wf      workflow.Service
-	cancel  context.CancelFunc
-	stopped chan error
+	Schedulers [schedulerCount]*scheduler.Scheduler
+	wf         workflow.Service
+	cancel     context.CancelFunc
+	stopped    chan error
 }
 
 // New starts two schedulers sharing the fixture-owned database.
 func New(pool *pgxpool.Pool) *Driver {
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &Driver{wf: workflow.NewService(scheduler.NewPostgres(pool)), cancel: cancel, stopped: make(chan error, schedulerCount)}
+	d := &Driver{cancel: cancel, stopped: make(chan error, schedulerCount)}
 	for i := range schedulerCount {
+		s := scheduler.NewPostgres(pool)
+		d.Schedulers[i] = s
 		go func() {
-			s := scheduler.NewPostgres(pool)
 			d.stopped <- s.Run(ctx, scheduler.RunConfig{
 				Owner: fmt.Sprintf("contract-pg-%d", i), PollInterval: 5 * time.Millisecond,
 				LeaseDuration: time.Second, ClaimBatch: 10, ReportRetry: time.Second,
 			})
 		}()
 	}
+	d.wf = workflow.NewService(d.Schedulers[0])
 	return d
 }
 
@@ -66,10 +69,24 @@ func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitRes
 				def.Tasks[i].Condition = "false"
 			}
 		}
-	case "contract.timeout":
+	case "contract.timeout", "contract.active-deadline":
 		def.Timeout = 40 * time.Millisecond
+		if q.RequestType == "contract.active-deadline" {
+			def.Timeout = time.Second
+		}
 		def.ResultTaskKey = "slow"
 		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1, InputTypeURL: stringType}}
+	case "contract.parallel", "contract.serial":
+		def.MaxConcurrency = 3
+		if q.RequestType == "contract.serial" {
+			def.MaxConcurrency = 1
+		}
+		def.ResultTaskKey = "retry"
+		def.Tasks = []workflow.TaskDefinition{
+			{Key: "retry", Type: "retry", Version: 1, InputTypeURL: stringType, MaxAttempts: 2},
+			{Key: "peer", Type: "peer", Version: 1, InputTypeURL: stringType, MaxAttempts: 1},
+			{Key: "missing", Type: "missing", Version: 1, InputTypeURL: stringType, MaxAttempts: 1},
+		}
 	default:
 		return api.SubmitResponse{}, fmt.Errorf("unsupported fixture request type %q", q.RequestType)
 	}
@@ -87,7 +104,9 @@ func (d *Driver) GetWorkflow(ctx context.Context, id string) (api.WorkflowDetail
 	}
 	out := api.WorkflowDetail{ID: detail.Info.ID, Status: status(detail.Info.Status), ErrorMessage: detail.Info.ErrorMessage}
 	for _, step := range detail.Steps {
-		out.Steps = append(out.Steps, api.StepInfo{Name: step.Name, Status: api.StepStatus(step.Status), Message: step.Message})
+		out.Steps = append(out.Steps, api.StepInfo{
+			Name: step.Name, Status: api.StepStatus(step.Status), Message: step.Message, StateChangedAtUnixMicro: step.StateChangedAtUnixMicro,
+		})
 	}
 	return out, nil
 }

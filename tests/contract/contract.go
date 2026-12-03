@@ -32,9 +32,10 @@ type ProtoEnvelope struct {
 	Data    []byte
 }
 type StepInfo struct {
-	Name    string
-	Status  StepStatus
-	Message string
+	Name                    string
+	Status                  StepStatus
+	Message                 string
+	StateChangedAtUnixMicro int64
 }
 type WorkflowDetail struct {
 	ID           string

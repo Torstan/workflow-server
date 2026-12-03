@@ -12,6 +12,7 @@ import (
 	codes "google.golang.org/grpc/codes"
 	status "google.golang.org/grpc/status"
 	anypb "google.golang.org/protobuf/types/known/anypb"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 )
 
 // This is a compile-time assertion to ensure that this generated file
@@ -26,9 +27,10 @@ const (
 // CallbackClient is the client API for Callback service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Existing final-workflow notification to the business receiver.
 type CallbackClient interface {
 	// Deprecated: Do not use.
-	// Final-workflow notification sent to the business receiver.
 	Report(ctx context.Context, in *anypb.Any, opts ...grpc.CallOption) (*anypb.Any, error)
 }
 
@@ -54,9 +56,10 @@ func (c *callbackClient) Report(ctx context.Context, in *anypb.Any, opts ...grpc
 // CallbackServer is the server API for Callback service.
 // All implementations must embed UnimplementedCallbackServer
 // for forward compatibility.
+//
+// Existing final-workflow notification to the business receiver.
 type CallbackServer interface {
 	// Deprecated: Do not use.
-	// Final-workflow notification sent to the business receiver.
 	Report(context.Context, *anypb.Any) (*anypb.Any, error)
 	mustEmbedUnimplementedCallbackServer()
 }
@@ -120,6 +123,184 @@ var Callback_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Report",
 			Handler:    _Callback_Report_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "workflow/worker/worker.proto",
+}
+
+const (
+	WorkerScheduler_PullTask_FullMethodName     = "/workflow.worker.WorkerScheduler/PullTask"
+	WorkerScheduler_Heartbeat_FullMethodName    = "/workflow.worker.WorkerScheduler/Heartbeat"
+	WorkerScheduler_ReportResult_FullMethodName = "/workflow.worker.WorkerScheduler/ReportResult"
+)
+
+// WorkerSchedulerClient is the client API for WorkerScheduler service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+type WorkerSchedulerClient interface {
+	PullTask(ctx context.Context, in *PullTaskRequest, opts ...grpc.CallOption) (*PullTaskResponse, error)
+	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
+	ReportResult(ctx context.Context, in *CompleteRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+}
+
+type workerSchedulerClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewWorkerSchedulerClient(cc grpc.ClientConnInterface) WorkerSchedulerClient {
+	return &workerSchedulerClient{cc}
+}
+
+func (c *workerSchedulerClient) PullTask(ctx context.Context, in *PullTaskRequest, opts ...grpc.CallOption) (*PullTaskResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PullTaskResponse)
+	err := c.cc.Invoke(ctx, WorkerScheduler_PullTask_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerSchedulerClient) Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(HeartbeatResponse)
+	err := c.cc.Invoke(ctx, WorkerScheduler_Heartbeat_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *workerSchedulerClient) ReportResult(ctx context.Context, in *CompleteRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, WorkerScheduler_ReportResult_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// WorkerSchedulerServer is the server API for WorkerScheduler service.
+// All implementations must embed UnimplementedWorkerSchedulerServer
+// for forward compatibility.
+type WorkerSchedulerServer interface {
+	PullTask(context.Context, *PullTaskRequest) (*PullTaskResponse, error)
+	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
+	ReportResult(context.Context, *CompleteRequest) (*emptypb.Empty, error)
+	mustEmbedUnimplementedWorkerSchedulerServer()
+}
+
+// UnimplementedWorkerSchedulerServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedWorkerSchedulerServer struct{}
+
+func (UnimplementedWorkerSchedulerServer) PullTask(context.Context, *PullTaskRequest) (*PullTaskResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PullTask not implemented")
+}
+func (UnimplementedWorkerSchedulerServer) Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Heartbeat not implemented")
+}
+func (UnimplementedWorkerSchedulerServer) ReportResult(context.Context, *CompleteRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReportResult not implemented")
+}
+func (UnimplementedWorkerSchedulerServer) mustEmbedUnimplementedWorkerSchedulerServer() {}
+func (UnimplementedWorkerSchedulerServer) testEmbeddedByValue()                         {}
+
+// UnsafeWorkerSchedulerServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to WorkerSchedulerServer will
+// result in compilation errors.
+type UnsafeWorkerSchedulerServer interface {
+	mustEmbedUnimplementedWorkerSchedulerServer()
+}
+
+func RegisterWorkerSchedulerServer(s grpc.ServiceRegistrar, srv WorkerSchedulerServer) {
+	// If the following call panics, it indicates UnimplementedWorkerSchedulerServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&WorkerScheduler_ServiceDesc, srv)
+}
+
+func _WorkerScheduler_PullTask_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PullTaskRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerSchedulerServer).PullTask(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerScheduler_PullTask_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerSchedulerServer).PullTask(ctx, req.(*PullTaskRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerScheduler_Heartbeat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(HeartbeatRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerSchedulerServer).Heartbeat(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerScheduler_Heartbeat_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerSchedulerServer).Heartbeat(ctx, req.(*HeartbeatRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorkerScheduler_ReportResult_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompleteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerSchedulerServer).ReportResult(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerScheduler_ReportResult_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerSchedulerServer).ReportResult(ctx, req.(*CompleteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// WorkerScheduler_ServiceDesc is the grpc.ServiceDesc for WorkerScheduler service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var WorkerScheduler_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "workflow.worker.WorkerScheduler",
+	HandlerType: (*WorkerSchedulerServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "PullTask",
+			Handler:    _WorkerScheduler_PullTask_Handler,
+		},
+		{
+			MethodName: "Heartbeat",
+			Handler:    _WorkerScheduler_Heartbeat_Handler,
+		},
+		{
+			MethodName: "ReportResult",
+			Handler:    _WorkerScheduler_ReportResult_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -32,16 +32,71 @@
 
 ## D004 业务层按终态投递最终结果
 
-**已采纳，当前 HTTP 提交与结果通知已接线。** 工作流终态由 Scheduler 持久化。业务层保存提交方的 `callback_url` 和待处理工作流 ID，`CompletionWatcher` 经公开 Go API 读取终态及结果后调用 `Notifier`。这让业务接收器的失败只影响通知。runtime 的可选 `Reporter` 在 `cmd/app` 中未接线，调度器可以自行结束 `REPORTING`。[后端组装](cmd/app/main.go) · [CompletionWatcher](business/app/completion.go) · [Notifier](business/app/notifier.go)
+**已采纳，当前作为可选通知路径。** 工作流终态由 Scheduler 持久化。提供 `callback_url` 时，业务层保存地址和待处理工作流 ID，`CompletionWatcher` 经公开 Go API 读取终态及结果后调用 `Notifier`。业务接收器失败时，调用方仍可通过 [D009](#d009-业务方按工作流-id-查询状态和结果) 查询。runtime 的可选 `Reporter` 在 `cmd/app` 中未接线，调度器可以自行结束 `REPORTING`。[后端组装](cmd/app/main.go) · [CompletionWatcher](business/app/completion.go) · [Notifier](business/app/notifier.go)
 
 另一条已有路径是配置 runtime `Reporter`，由调度器在汇报成功后标记 `SUCCEEDED`。当前示例将最终结果投递作为独立的业务流程，在 2xx 后清理内存记录，失败在后续扫描重试。后端重启会丢失这些记录。若要求跨重启或跨实例恢复投递，需决定投递状态的持久化归属、与终态提交的关系，以及重复通知的确认方式。[调度运行时](workflow/scheduler/runtime/engine.go) · [当前实现边界](README.md#当前实现边界)
 
 ## D005 分两步替换步骤执行机制
 
-**已采纳，2026-12-02。第一步已实施。** 系统尚未上线。第一步删除 LOCAL 插件、SYNC／ASYNC 选择、按地址主动派发、步骤完成回调及其重试和步骤超时。步骤定义只描述业务工作和 DAG。旧执行机制横跨定义、运行时、网络协议和表结构。拆成两个可验证的改动，能先证明 Scheduler 停止执行，再单独验证 worker 接手与故障恢复。首次建库直接使用本阶段的 schema。
+**已采纳，2026-12-02。两个阶段均已实施。** 系统尚未上线。第一步删除 LOCAL 插件、SYNC／ASYNC 选择、按地址主动派发、步骤完成回调及其重试和步骤超时。步骤定义只描述业务工作和 DAG。旧执行机制横跨定义、运行时、网络协议和表结构。拆成两个可验证的改动，能先证明 Scheduler 停止执行，再单独验证 worker 接手与故障恢复。首次建库直接使用本阶段的 schema。
 
 第一步的运行边界是工作流可提交、查询、取消。Scheduler 继续检查依赖、条件、输入，处理工作流总期限、fallback 及结果汇总。已准备好的业务步骤保持 READY，依赖它的步骤保持 BLOCKED。业务层的提交类型、最终结果通知及其重试独立于步骤执行，沿用 [D004](#d004-业务层按终态投递最终结果)。包括名为 `demo.async` 的业务提交类型，其名称用于选择输入消息和 DAG。步骤执行标识、尝试上限、工作流并发等共用数据与最终业务通知协议保留。
 
-第二步单独实施 worker 领取、任务心跳、结果上报及失联接管。届时以真实 worker、两个 Scheduler 和 PostgreSQL 验证并发、重试和租约。第一步期间需要运行业务 handler 的部署须等第二步完成。恢复旧方式需要同时恢复原协议、运行时、表字段及 worker，旧实现可在本决策前的仓库版本查到。[D001](#d001-调度状态由-scheduler-持有) · [D002](#d002-worker-派发与步骤回调用统一的-protobuf-契约)
+第二步引入 worker 领取、任务心跳、结果上报及失联接管。阶段一的中间版本不能运行业务 handler。恢复旧方式需要同时恢复原协议、运行时、表字段及 worker，旧实现可在本决策前的仓库版本查到。[D001](#d001-调度状态由-scheduler-持有) · [D002](#d002-worker-派发与步骤回调用统一的-protobuf-契约)
 
 第一步的同一组断言已在内存和 PostgreSQL 17 双 Scheduler 上验证就绪等待、取消、总期限 fallback 和整条 DAG 条件跳过。实际后端也验证了两个示例返回 202，随后向业务接收器投递各自的期限失败结果。[工作流契约](tests/contract/workflow_contract_test.go) · [公开协议契约](tests/worker/surface_test.go)
+
+第二步的运行契约见 [D006](#d006-worker-通过-grpc-独占领取步骤)。
+
+## D006 Worker 通过 gRPC 独占领取步骤
+
+**已采纳并实施，2026-12-02。** 沿用 D001 的 Scheduler 状态所有权、D003 的协议命名和 D004 的最终业务通知。Worker 每次为一个空槽按类型和版本拉取一项工作。Scheduler 在 PostgreSQL 事务内独占 task，写进程实例 ID、新执行 ID，同时占用工作流名额。PostgreSQL 在预留提交后紧接着采集数据库时间，设定首报截止，随后服务端才可发包。发送期间其他 Scheduler 也不能把该步骤授予另一个 worker。
+
+非空 Pull 响应进入 grpc-go 本机发送队列且服务端该 RPC 成功结束，才记录 WAITING，进入时间取此次发送事件的 Unix 微秒。数据库中的预留能识别比发送记录先到的有效首报。迟到的记录不得覆盖 RUNNING、终态或新轮次。Worker 收到任务立即执行，由独立协程每秒用 Heartbeat 上报完整的在途执行 ID。第一条有效任务心跳转 RUNNING 并计一次，首报即结果也只计一次。每次真正进入状态只保留当前进入时间。
+
+领取提交后满 20 秒没有该任务的首报，即使实例在线也可回收该任务，消耗零次尝试。确认后的执行按实例的最后有效心跳接收时刻判活，满 20 秒失联。全局扫描由 [D008](#d008-全局执行回收由-scheduler-维护循环触发) 的维护循环触发。成功 Pull（含空结果）也以请求接收时刻登记实例。实例心跳保存在共享 worker_session，空闲实例可从任一 Scheduler 查询。重新领取使用新执行 ID，旧执行收到取消指令，外部操作按稳定的工作流、步骤和业务操作键去重。
+
+可重试的业务失败立即重新就绪。已确认的失联执行在回收时根据剩余次数决定是否重新就绪。次数耗尽时工作流立即失败并同事务取消其他未完成步骤。沿用工作流总期限和到期 fallback。ReportResult 复用 CompleteRequest，增加 instance_id。当前 task 行保留最近已接受的结果，支持相同回执重放，后继领取覆盖该回执。跨轮历史、额外确认 RPC 和独立队列表均不在本阶段范围。如需跨轮回执或改变故障判定，需重新评估持久化和两端协议。
+
+| 持久化事实 | 当前表示 |
+| --- | --- |
+| 实例在线时间 | `worker_session(instance_id, last_heartbeat_at)`。只推进时间，空闲实例也有记录。 |
+| 所有权与首报 | 复用 `task.lease_owner`、`execution_id` 和 `lease_expires_at`。提交与设截止之间以 PostgreSQL 的 `infinity` 表示尚不可发送。首报心跳清空该截止。 |
+| 当前步骤状态 | `status` 与 `state_changed_at_us` 一起更新。重复心跳或结果重放保留原时间。 |
+| 名额、次数与回执 | 复用 `workflow.running_tasks`、`task.attempt/max_attempts` 及当前任务行的类型、结果字节和错误消息。 |
+
+worker 的业务执行和结果回执各有明确的结束条件。失去心跳回执满 20 秒后停止 handler。即便空槽成功 Pull 使该实例仍在线，worker 也保留待结算的执行，报告本轮中断或重发已发送的原始结果，直到收到确定答复、撤销或达到工作流期限。
+
+工作流详情在同一 PostgreSQL 快照中读工作流和步骤，从而可以观察到最终失败与兄弟步骤取消的一致结果。业务 handler 在整个进程中共用一份在途执行列表。[协议](proto/workflow/worker/worker.proto) · [数据库结构](schema.sql) · [独占与回收事务](workflow/scheduler/internal/store/pull.go) · [公开契约](tests/contract/pull_contract_test.go) · [gRPC 发送边界](tests/contract_postgres/pull_send_contract_test.go)
+
+实际验证使用 PostgreSQL 18.4、两个 Scheduler 和独立 worker 进程。暂停 A 后，B 在最后一次有效心跳后约 20.1 秒开始执行。A 恢复后停止旧 handler，旧结果得到 `FailedPrecondition`，工作流保留 B 的输出。另在空槽持续 Pull、心跳回执丢失时验证了本地 handler 按时停止、网络恢复后按剩余次数结算。两个业务示例均收到成功终态通知。[SDK 契约](workflow/worker/worker_test.go) · [发送、失败和不确定投递](tests/contract_postgres/pull_send_contract_test.go)
+
+独立复核由未参与实现的审查者 `pull_independent_review` 完成，结论为通过。复核覆盖发送内容与 WAITING 匹配、提交前后暂停、双实例锁竞争、失败详情的一致快照，以及 worker 完全或部分断联后的结算和旧轮隔离。
+
+Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连接使用双向-tls)。
+
+## D007 Worker gRPC 跨主机连接使用双向 TLS
+
+**已采纳，2026-12-02。** [D006](#d006-worker-通过-grpc-独占领取步骤) 的三个 RPC 能读取业务输入和写入步骤结果。默认全网卡明文监听时，能连接的对端可自行声明 worker 身份。`cmd/app` 默认在 `127.0.0.1:9090` 监听，本机示例可使用明文。监听非回环地址前必须配置服务端证书、私钥和专用 Worker CA。Scheduler 在 TLS 握手中验证 worker 证书，worker 验证 Scheduler 证书和目标名称。
+
+专用 Worker CA 的签发范围就是 Worker RPC 的授权范围。获准连接的 worker 共用这三个 RPC，`instance_id` 继续标识进程实例。握手统一保护三个 RPC，部署方负责分发和管理证书。仅依赖监听地址会限制跨主机使用，单靠网络隔离也无法由后端验证客户端身份。恢复跨主机明文会重新暴露业务输入和执行结果的写入入口。若需按业务类型或租户授权，须重新确定证书身份与步骤权限如何关联。[运行配置](README.md#运行后端)
+
+已实施。真实进程验证了默认回环监听和非回环明文拒绝启动。合成证书的真实 gRPC 握手验证了受信 worker 可调用，缺少证书、异 CA 证书、明文和服务端 SAN 不匹配均被拒绝。独立复核 `/root/contracts` 通过，覆盖服务端监听、双端证书校验和嵌入 API 兼容性。[启动回归用例](cmd/app/main_test.go)
+
+## D008 全局执行回收由 Scheduler 维护循环触发
+
+**已采纳并实施，2026-12-02。** [D006](#d006-worker-通过-grpc-独占领取步骤) 的全局回收曾在维护循环和每次 `PullTask` 中运行。空 Pull 同步检查两类到期执行后才查找匹配任务。含 10,000 个活跃执行的本地 PostgreSQL 对照中，移出全局回收使每次空 Pull 的数据库语句从 12 条降至 8 条，中位延迟从 1.86 ms 降至 0.15 ms。
+
+由现有 Scheduler 维护循环独立触发全局扫描。`PullTask` 查找匹配的就绪步骤，成功空 Pull 仍登记实例活动。保留实例恢复时在续期前处理该实例的旧执行，以及确认未发出时立即释放授予。20 秒仍是允许全局回收的最早时刻。实际接管取决于维护周期、积压、锁竞争和下一次匹配的 Pull。共享数据库至少要有一个健康的维护循环。
+
+保留 Pull 同步回收可以由请求推动接管，但空轮询会放大全局数据库工作。若积压下的接管延迟超出部署要求，先测量维护吞吐和锁等待，再评估回收批次或周期。回退只需恢复同步触发点。[维护循环](workflow/scheduler/runtime/engine.go) · [领取与回收](workflow/scheduler/internal/store/pull.go)
+
+在 PostgreSQL 18.4 和真实 gRPC 上，旧实现的空 Pull 把无关的过期预留从 WAITING 改为 READY。修复后，恢复维护循环前步骤保持 WAITING。恢复后无需再次 Pull 即可观察到 READY。另用 121 个到期执行验证了默认一秒周期下前 100 项和剩余 21 项分别在两轮维护中恢复。现有双 Scheduler 契约和全量 race 测试通过。独立复核 `/root/contracts` 通过，覆盖回收触发点和测试资源清理。[回归用例](tests/contract_postgres/pull_send_contract_test.go)
+
+## D009 业务方按工作流 ID 查询状态和结果
+
+**已采纳并实施，2026-12-03。** 数小时的 CPU 或 GPU 工作流即使已经提交结果，后端重启也会丢掉 [D004](#d004-业务层按终态投递最终结果) 的待通知记录。业务方持久保存 `POST /v1/submit` 返回的 `WorkflowID`，用 `GET /v1/workflows/{id}` 轮询。任一连接同一 PostgreSQL 的后端均通过 `workflow.Service.GetResult` 读取一次工作流状态和汇总结果。查询使用 `200` 返回 `workflow_id` 和 `status`，工作流达到终态时可返回 `result`（`type_url` 和 Base64 `payload`）或 `error_message`。失败时可同时返回原因与 fallback，取消时返回状态与已有原因。工作流不存在返回 `404`，存储异常返回通用 `500`。
+
+`callback_url` 可省略，此时提交只需持久化工作流。提供回调的调用方继续使用 D004 的尽力投递，查询也适用于这些工作流。复用已有状态和结果，轮询成本由调用方频率决定。持久化回调队列需要额外的投递状态和重试协调；业务可接受轮询延迟时，直接查询已提交结果即可。此接口沿用可信业务 HTTP 边界。跨信任边界部署需要认证和工作流归属校验。存储结构和执行恢复规则保持现有契约。回退时查询方需要切到支持该接口的后端，已存工作流无需迁移。
+
+在 PostgreSQL 18.4 的 HTTP 和 gRPC 回归用例中，旧后端对已知 ID 返回 404。修复后，第二个实例可查询运行中状态和 Worker 已提交的原始结果。补充验证无结果步骤的已存工作流从 HTTP 500 修复为 HTTP 200。强制终止真实后端进程并重启后，同一 ID 返回相同终态和 protobuf 字节。原回调客户端成功收到通知。全仓 race 测试和 `go vet` 通过，独立复核 `/root/worker` 覆盖了查询、旧回调兼容、无结果步骤的记录和架构边界。[HTTP 实现](business/app/http.go) · [回归用例](tests/contract_postgres/workflow_query_test.go)
