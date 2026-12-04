@@ -28,9 +28,7 @@ func (AsyncBuilder) Build(_ context.Context, r app.Request) (workflow.CreateRequ
 	return workflow.CreateRequest{Type: "demo.async", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
 		Input: r.Payload, Fallback: fallback, ResultTaskKey: "format",
 		Tasks: []workflow.TaskDefinition{
-			{Key: "enrich", Type: "enrich", Version: 1, MaxAttempts: 3,
-				InputTypeURL: "type.googleapis.com/demo.EnrichInput", Bindings: []workflow.Binding{{Target: "text", Source: "workflow.input.text"}, {Target: "suffix", Source: "workflow.input.suffix"}}},
-			{Key: "format", Type: "format", Version: 1, MaxAttempts: 3, DependsOn: []string{"enrich"},
-				InputTypeURL: "type.googleapis.com/demo.FormatInput", Bindings: []workflow.Binding{{Target: "text", Source: "tasks.enrich.output.text"}}},
+			{Key: "enrich", Type: "enrich", Version: 1, MaxAttempts: 3},
+			{Key: "format", Type: "format", Version: 1, MaxAttempts: 3, DependsOn: []string{"enrich"}},
 		}}, nil
 }

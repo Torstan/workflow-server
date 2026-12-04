@@ -21,10 +21,8 @@ import (
 type TaskDefinition struct {
 	Key, Type             string
 	Version               int
-	InputTypeURL          string
-	Bindings              []model.Binding
 	DependsOn             []string
-	Condition             string
+	JoinPolicy            model.JoinPolicy
 	Priority, MaxAttempts int
 }
 type CreateCommand struct {
@@ -75,9 +73,15 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 		if t.MaxAttempts <= 0 {
 			t.MaxAttempts = 3
 		}
+		joinPolicy := t.JoinPolicy
+		if joinPolicy == "" {
+			joinPolicy = model.JoinPolicyAllSucceeded
+		}
+		if joinPolicy != model.JoinPolicyAllSucceeded && joinPolicy != model.JoinPolicyAllSettled {
+			return "", fmt.Errorf("step %q has unsupported join policy %q", t.Key, t.JoinPolicy)
+		}
 		ts = append(ts, store.NewTask{ID: newID(), Key: t.Key, Type: t.Type, Version: t.Version,
-			InputTypeURL: t.InputTypeURL, Bindings: t.Bindings, DependsOn: t.DependsOn, Condition: t.Condition,
-			Priority: t.Priority, MaxAttempts: t.MaxAttempts})
+			DependsOn: t.DependsOn, JoinPolicy: joinPolicy, Priority: t.Priority, MaxAttempts: t.MaxAttempts})
 	}
 	err := s.repo.CreateWorkflow(ctx, model.Workflow{ID: id, Type: c.Type, Version: c.Version, Priority: c.Priority, MaxConcurrency: c.MaxConcurrency,
 		Input: c.Input, Fallback: c.Fallback, DeadlineAt: time.Now().Add(c.Timeout), ResultTaskKey: c.ResultTaskKey}, ts)

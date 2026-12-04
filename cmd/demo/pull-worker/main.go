@@ -17,6 +17,7 @@ import (
 	"workflowmvp/workflow/worker"
 
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func main() {
@@ -41,25 +42,39 @@ func serve(ctx context.Context, address string, slots int, tlsFiles workertls.Fi
 	}
 	defer conn.Close()
 	return worker.Run(ctx, workerpb.NewWorkerSchedulerClient(conn), slots,
-		worker.Handler{TaskType: "demo_http", TaskVersion: 1, Execute: enrich},
-		worker.Handler{TaskType: "demo_grpc", TaskVersion: 1, Execute: format},
+		worker.Handler{TaskType: "demo_http", TaskVersion: 1, Execute: enrichString},
+		worker.Handler{TaskType: "demo_grpc", TaskVersion: 1, Execute: formatFrom("http")},
 		worker.Handler{TaskType: "enrich", TaskVersion: 1, Execute: enrich},
-		worker.Handler{TaskType: "format", TaskVersion: 1, Execute: format},
+		worker.Handler{TaskType: "format", TaskVersion: 1, Execute: formatFrom("enrich")},
 	)
+}
+
+func enrichString(_ context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
+	var in wrapperspb.StringValue
+	if err := task.GetWorkflowInput().UnmarshalTo(&in); err != nil {
+		return nil, fmt.Errorf("decode demo_http input: %w", err)
+	}
+	return anypb.New(&demopb.EnrichOutput{Text: strings.TrimSpace(in.GetValue())})
 }
 
 func enrich(_ context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
 	var in demopb.EnrichInput
-	if err := task.GetInput().UnmarshalTo(&in); err != nil {
+	if err := task.GetWorkflowInput().UnmarshalTo(&in); err != nil {
 		return nil, fmt.Errorf("decode enrich input: %w", err)
 	}
 	return anypb.New(&demopb.EnrichOutput{Text: strings.TrimSpace(in.GetText()) + in.GetSuffix()})
 }
 
-func format(_ context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
-	var in demopb.FormatInput
-	if err := task.GetInput().UnmarshalTo(&in); err != nil {
-		return nil, fmt.Errorf("decode format input: %w", err)
+func formatFrom(depKey string) func(context.Context, *workerpb.AssignedTask) (*anypb.Any, error) {
+	return func(_ context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
+		dep := task.GetDependencies()[depKey]
+		if dep == nil || dep.GetOutput() == nil {
+			return nil, fmt.Errorf("missing dependency output %q", depKey)
+		}
+		var in demopb.EnrichOutput
+		if err := dep.GetOutput().UnmarshalTo(&in); err != nil {
+			return nil, fmt.Errorf("decode %s output: %w", depKey, err)
+		}
+		return anypb.New(&demopb.FormatOutput{Text: "[grpc:" + strings.TrimSpace(in.GetText()) + "]"})
 	}
-	return anypb.New(&demopb.FormatOutput{Text: "[grpc:" + strings.TrimSpace(in.GetText()) + "]"})
 }

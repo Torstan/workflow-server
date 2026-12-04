@@ -165,6 +165,8 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 2026-12-04 修订，已采纳并实施。直接按 32 位解析十进制文本会改变有效 `double` 来源在舍入中点的绑定结果，与保留既有转换的要求冲突。`float` 目标恢复按 64 位解析再窄化。有限值窄化为无穷时返回范围错误，合法值仍用 `ValueOfFloat32` 写入，保留动态消息所需的精确类型。舍入中点回归由写入 `1.0000001192092896` 修复为写入 `1`，动态消息写入和越界用例通过。`protodata` 与 Scheduler 相关包通过 race 和 vet。[转换实现](workflow/internal/protodata/protodata.go) · [舍入回归](workflow/internal/protodata/protodata_test.go)
 
+2026-12-05 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧字段反射绑定，部分替代本决策中 `protodata.Get`/`Set` 转换契约；服务入口校验与 `Marshal`/`New` 契约继续适用。
+
 ## D016 由条件分词结果确定输出引用
 
 **已采纳并实施，2026-12-04。** Scheduler 复用同一次条件分词来收集输出引用和求值。引号内的 `${...}` 是字符串字面量。原先按子串识别引用，会尝试解码未被引用的空输出，并将可就绪的步骤记为失败。Scheduler 在现有维护事务内批量读取真实引用或输入绑定所需的上游输出。条件引用直接查找 ProtoJSON 视图中的值，沿用比较规则和 [D001](#d001-调度状态由-scheduler-持有) 的失败事务。绑定沿用 [D015](#d015-在字段绑定和服务入口报告可恢复错误) 的 protobuf 字段路径。回退会重新暴露字面量引发的失败，无需迁移持久化的条件或表结构。[条件解析](workflow/internal/condition/condition.go) · [维护事务](workflow/scheduler/internal/store/postgres.go)
@@ -177,6 +179,8 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 PostgreSQL 17.12 和真实 gRPC 的同一用例中，上游成功且没有输出，条件为假的下游由 `FAILED` 改为 `SKIPPED`，工作流最终成功。条件为真时，缺少绑定输出仍使步骤失败，合法输出绑定后由 worker 收到对应字节。[条件回归](tests/contract_postgres/step_condition_test.go)
 
+2026-12-05 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧条件求值与 `SKIPPED` 状态，替代本决策。
+
 ## D017 创建事务中按提交图校验依赖环
 
 **已采纳并实施，2026-12-04。** 旧版 Scheduler 用递归 SQL 枚举依赖路径查找环。无环的汇合图也可能产生大量路径，使创建事务用尽 PostgreSQL 临时文件预算。Scheduler 继续在同一事务内写入工作流、步骤和依赖边，先由现有步骤校验和数据库约束处理无效键及依赖，再根据本次提交的边按顺序移除入度为零的步骤。未处理完的步骤表示有环，沿用 `dependency cycle` 错误并回滚。校验时间和内存随步骤数与边数线性增长。
@@ -184,3 +188,14 @@ PostgreSQL 17.12 和真实 gRPC 的同一用例中，上游成功且没有输出
 将验环放在依赖写入之后，保留未知依赖、重复依赖、自依赖与环同时出现时的错误顺序。依赖边继续用于维护循环推进流程。回退可恢复原 SQL，无需迁移表结构。若允许在创建事务内从提交以外的来源补充依赖边，须重新确定验环使用的图。[调度状态归属 D001](#d001-调度状态由-scheduler-持有) · [建图事务](workflow/scheduler/internal/store/postgres.go) · [建图回归](tests/contract_postgres/create_workflow_test.go)
 
 PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇合图时触及上限。新实现在相同限制下创建成功，查询可见全部步骤。环与未知依赖在改动前后均返回原错误，按返回的工作流 ID 查询均得到工作流不存在。包含本次两项改动的 `make test` 通过。[建图回归](tests/contract_postgres/create_workflow_test.go)
+
+## D018 调度器透传原始依赖结果并用单开关 JoinPolicy 管理汇聚
+
+**已采纳并实施，2026-12-05。** 系统尚未上线，无需保持旧版字段绑定与条件求值兼容。为同时支持完整结构化合并（`ALL_OF`）和降级/尽最大努力合并（`ALL_SETTLED`），并降低引擎长期复杂度：
+
+- **数据流去反射透传**：移除步骤级的 `InputTypeURL`、`Bindings`、`Condition`、`SKIPPED` 状态，删除 `workflow/internal/condition`、`workflow/internal/resolver` 和 `protodata.Get`/`Set` 字段反射层（部分替代 [D015](#d015-在字段绑定和服务入口报告可恢复错误)，替代 [D016](#d016-由条件分词结果确定输出引用)）。演进 [D006](#d006-worker-通过-grpc-独占领取步骤) 的 `AssignedTask` 协议：将单 `input` 替换为 `workflow_input`（工作流原始 `Any`）和 `map<string, StepOutcome> dependencies`（按 `DependsOn` 的上游 `step_key` 索引，携带 `CompletionStatus`、`output` 和 `error_message`）。Scheduler 不再依赖业务 Protobuf 注册表，由 Worker 用 Go 强类型代码完成结构解包、分支判断与合并。
+- **单开关汇聚控制流**：在 `TaskDefinition` 与 `task` 表引入唯一的 `JoinPolicy`（默认 `ALL_SUCCEEDED`，可选 `ALL_SETTLED`），不引入额外的 `OnFailure` 开关。当步骤最终失败（上报或租约回收耗尽重试）时，**当且仅当该步骤存在下游且所有直接依赖它的下游均为 `ALL_SETTLED`**，才不终止工作流，仅标记本步骤 `FAILED` 并归还 `running_tasks` 名额；否则立即 `failWorkflow`。`PromoteDependencies` 简化为单条纯 SQL 批量推进；`ReconcileWorkflows` 在所有步骤进入终态（`SUCCEEDED`/`FAILED`）时收尾，并仅取 `status='SUCCEEDED'` 的结果步骤输出。
+- **替代方案与取舍**：曾评估保留 `Bindings` 并叠加 `OnFailure`、`Binding.Optional`、`tasks.<key>.status`、条件短路求值及 `protodata.Set` 复杂类型反射，但会显著抬高调度状态机与反射维护成本；也评估过为依赖增加别名映射 `Inputs`，当前优先保持零额外字段，直接以 `step_key` 索引。
+- **回退成本与重审条件**：改动覆盖 `worker.proto`、`schema.sql`、公开 Go API、Scheduler 存储与测试夹具；上线前可通过版本控制回退，上线后需协调两端协议与表结构迁移。若未来出现以下需求，重新评估扩展：(1) 多步子链（如 `A1 -> A2 -> C(ALL_SETTLED)`）需要整条分支容错；(2) 同一 Worker handler 需跨不同 DAG 复用且无法统一上游 `step_key`（可增加纯字符串别名映射）；(3) 单步需要跨超大载荷传输（应改为外部存储传引用）；(4) 确实需要在调度侧零派发跳过步骤。[Worker 协议](proto/workflow/worker/worker.proto) · [数据库结构](schema.sql) · [依赖推进](workflow/scheduler/internal/store/postgres.go) · [领取与结算](workflow/scheduler/internal/store/pull.go)
+
+协议契约用例 `TestAssignedTaskAndStepOutcomeFields` 在修改 `.proto` 前按预期失败，重新生成协议并完成实现后通过。真实 PostgreSQL 契约测试验证了未注册业务 Protobuf 类型的完整合并（`ALL_SUCCEEDED`）、失败快速终止、`ALL_SETTLED` 降级合并（失败不取消兄弟步骤、并发名额归还、失败回执幂等与冲突重报、双分支全失败终止工作流、混合下游 fail-fast）及非法 `JoinPolicy` 拒绝。全仓 `make test`（Gobra 0 errors、Go race/vet、真实 PostgreSQL 契约测试及 0 ERROR 日志门禁）通过；独立只读复核针对 `ClaimTask` 依赖读取合并进同批 `pgx.Batch` 与失败释放预留提出修复建议并已完成复核。[协议断言](tests/worker/surface_test.go) · [汇聚与降级契约](tests/contract_postgres/merge_and_settled_test.go)

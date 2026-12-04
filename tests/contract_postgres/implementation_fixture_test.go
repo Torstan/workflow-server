@@ -85,15 +85,12 @@ func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepF
 		Fallback:      workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.BoolValue", Data: []byte{8, 1}},
 		ResultTaskKey: "second",
 		Tasks: []workflow.TaskDefinition{
-			{Key: "first", Type: "prepare", Version: 1, InputTypeURL: textType, Priority: 3, MaxAttempts: 1,
-				Bindings: []workflow.Binding{{Target: "value", Source: "workflow.input.value"}}},
-			{Key: "second", Type: "publish", Version: 1, InputTypeURL: textType, Priority: 5, MaxAttempts: 1,
-				Condition: "true", Bindings: []workflow.Binding{{Target: "value", Source: "workflow.input.value"}}},
+			{Key: "first", Type: "prepare", Version: 1, Priority: 3, MaxAttempts: 1},
+			{Key: "second", Type: "publish", Version: 1, Priority: 5, MaxAttempts: 1},
 		},
 	}
 	if serial {
 		request.Tasks[1].DependsOn = []string{"first"}
-		request.Tasks[1].Bindings[0].Source = "tasks.first.output.value"
 	}
 	id, err := service.Create(ctx, request)
 	if err != nil || id == "" {
@@ -133,29 +130,58 @@ func workerEndpoints(t *testing.T, d *pg.Driver) [2]api.WorkerEndpoint {
 	return endpoints
 }
 
-func conditionWorkflow(t *testing.T, ctx context.Context, condition, bindingSource string) (api.Client, api.WorkerEndpoint, string) {
+type mergeSpec struct {
+	allSettled     bool
+	maxConcurrency int
+	strictChildOnA bool
+}
+
+func mergeWorkflowInput() api.ProtoEnvelope {
+	return api.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.WorkflowInput", Data: []byte("wf-seed")}
+}
+
+func mergeWorkflow(t *testing.T, ctx context.Context, spec mergeSpec) (api.Client, api.WorkerEndpoint, string) {
 	t.Helper()
 	d := newClient(t)
-	const textType = "type.googleapis.com/google.protobuf.StringValue"
-	second := workflow.TaskDefinition{
-		Key: "second", Type: "publish", Version: 1, InputTypeURL: textType, DependsOn: []string{"first"}, Condition: condition,
+	joinPolicy := workflow.JoinPolicyAllSucceeded
+	if spec.allSettled {
+		joinPolicy = workflow.JoinPolicyAllSettled
 	}
-	if bindingSource != "" {
-		second.Bindings = []workflow.Binding{{Target: "value", Source: bindingSource}}
+	input := mergeWorkflowInput()
+	tasks := []workflow.TaskDefinition{
+		{Key: "A", Type: "fetch_a", Version: 1, MaxAttempts: 1},
+		{Key: "B", Type: "fetch_b", Version: 1, MaxAttempts: 1},
+		{Key: "C", Type: "merge", Version: 1, DependsOn: []string{"A", "B"}, JoinPolicy: joinPolicy, MaxAttempts: 1},
+	}
+	if spec.strictChildOnA {
+		tasks = append(tasks, workflow.TaskDefinition{
+			Key: "D", Type: "strict_d", Version: 1, DependsOn: []string{"A"}, JoinPolicy: workflow.JoinPolicyAllSucceeded, MaxAttempts: 1,
+		})
 	}
 	id, err := workflow.NewService(d.Schedulers[0]).Create(ctx, workflow.CreateRequest{
-		Type: "condition", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
-		Input: workflow.ProtoEnvelope{TypeURL: textType}, ResultTaskKey: "second",
-		Tasks: []workflow.TaskDefinition{
-			{Key: "first", Type: "prepare", Version: 1, InputTypeURL: textType},
-			second,
-		},
+		Type: "merge", Version: 1, MaxConcurrency: spec.maxConcurrency, Timeout: time.Minute,
+		Input:         workflow.ProtoEnvelope{TypeURL: input.TypeURL, Data: input.Data},
+		ResultTaskKey: "C",
+		Tasks:         tasks,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rpc, _ := connectWorker(t, d.Schedulers[0])
 	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, id
+}
+
+func createInvalidJoinPolicyWorkflow(t *testing.T, ctx context.Context, policy string) error {
+	t.Helper()
+	d := newClient(t)
+	_, err := workflow.NewService(d.Schedulers[0]).Create(ctx, workflow.CreateRequest{
+		Type: "invalid-join", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
+		Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.Input"},
+		Tasks: []workflow.TaskDefinition{
+			{Key: "A", Type: "fetch_a", Version: 1, JoinPolicy: workflow.JoinPolicy(policy)},
+		},
+	})
+	return err
 }
 
 func createDependencyGraph(t *testing.T, ctx context.Context, dependencies [][]int) (api.Client, string, error) {
@@ -167,7 +193,7 @@ func createDependencyGraph(t *testing.T, ctx context.Context, dependencies [][]i
 		Input: workflow.ProtoEnvelope{TypeURL: textType},
 	}
 	for i, prerequisites := range dependencies {
-		step := workflow.TaskDefinition{Key: fmt.Sprintf("step-%d", i), Type: "prepare", Version: 1, InputTypeURL: textType}
+		step := workflow.TaskDefinition{Key: fmt.Sprintf("step-%d", i), Type: "prepare", Version: 1}
 		for _, prerequisite := range prerequisites {
 			step.DependsOn = append(step.DependsOn, fmt.Sprintf("step-%d", prerequisite))
 		}
@@ -181,25 +207,17 @@ func isWorkflowNotFound(err error) bool {
 	return errors.Is(err, workflow.ErrWorkflowNotFound)
 }
 
-func terminalFailureWorkflow(t *testing.T, ctx context.Context, preparationFailure bool) (api.Client, [2]api.WorkerEndpoint, string) {
+func terminalFailureWorkflow(t *testing.T, ctx context.Context) (api.Client, [2]api.WorkerEndpoint, string) {
 	t.Helper()
 	d := newClient(t)
 	const textType = "type.googleapis.com/google.protobuf.StringValue"
-	failing := workflow.TaskDefinition{
-		Key: "failing", Type: "failing", Version: 1, InputTypeURL: textType,
-		DependsOn: []string{"completed"}, MaxAttempts: 1,
-	}
-	if preparationFailure {
-		failing.Condition = "(" // Invalid expression evaluated after completed succeeds.
-	}
 	id, err := workflow.NewService(d.Schedulers[0]).Create(ctx, workflow.CreateRequest{
 		Type: "terminal-siblings", Version: 1, MaxConcurrency: 3, Timeout: time.Minute,
 		Input: workflow.ProtoEnvelope{TypeURL: textType}, ResultTaskKey: "failing",
 		Tasks: []workflow.TaskDefinition{
-			{Key: "completed", Type: "completed", Version: 1, InputTypeURL: textType},
-			{Key: "skipped", Type: "skipped", Version: 1, InputTypeURL: textType, Condition: "false"},
-			{Key: "peer", Type: "peer", Version: 1, InputTypeURL: textType},
-			failing,
+			{Key: "completed", Type: "completed", Version: 1},
+			{Key: "peer", Type: "peer", Version: 1},
+			{Key: "failing", Type: "failing", Version: 1, DependsOn: []string{"completed"}, MaxAttempts: 1},
 		},
 	})
 	if err != nil {
@@ -218,7 +236,7 @@ func workflowQueryFixtures(t *testing.T) (api.Client, func(int) *httptest.Server
 	id, err := wf.Create(ctx, workflow.CreateRequest{
 		Type: "status-only", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
 		Input: workflow.ProtoEnvelope{TypeURL: inputType},
-		Tasks: []workflow.TaskDefinition{{Key: "work", Type: "status-only", Version: 1, InputTypeURL: inputType}},
+		Tasks: []workflow.TaskDefinition{{Key: "work", Type: "status-only", Version: 1}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -421,8 +439,27 @@ func (e workerEndpoint) Pull(ctx context.Context, instance, taskType string, ver
 		return nil, err
 	}
 	job := resp.Task
+	var deps map[string]api.DependencyOutcome
+	if len(job.GetDependencies()) > 0 {
+		deps = make(map[string]api.DependencyOutcome, len(job.GetDependencies()))
+		for key, outcome := range job.GetDependencies() {
+			var st api.StepStatus
+			switch outcome.GetStatus() {
+			case pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED:
+				st = api.StepSucceeded
+			case pb.CompletionStatus_COMPLETION_STATUS_FAILED:
+				st = api.StepFailed
+			}
+			dep := api.DependencyOutcome{Status: st, ErrorMessage: outcome.GetErrorMessage()}
+			if outcome.GetOutput() != nil {
+				dep.Output = &api.ProtoEnvelope{TypeURL: outcome.GetOutput().GetTypeUrl(), Data: outcome.GetOutput().GetValue()}
+			}
+			deps[key] = dep
+		}
+	}
 	return &api.Assignment{WorkflowID: job.WorkflowId, StepName: job.StepName, ExecutionID: job.ExecutionId,
-		Input:             api.ProtoEnvelope{TypeURL: job.GetInput().GetTypeUrl(), Data: job.GetInput().GetValue()},
+		WorkflowInput:     api.ProtoEnvelope{TypeURL: job.GetWorkflowInput().GetTypeUrl(), Data: job.GetWorkflowInput().GetValue()},
+		Dependencies:      deps,
 		WorkflowRemaining: time.Duration(job.WorkflowRemainingMs) * time.Millisecond}, nil
 }
 

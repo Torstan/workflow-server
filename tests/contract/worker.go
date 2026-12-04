@@ -11,9 +11,16 @@ var (
 	ErrResultConflict = errors.New("a different result was already accepted")
 )
 
+type DependencyOutcome struct {
+	Status       StepStatus
+	Output       *ProtoEnvelope
+	ErrorMessage string
+}
+
 type Assignment struct {
 	WorkflowID, StepName, ExecutionID string
-	Input                             ProtoEnvelope
+	WorkflowInput                     ProtoEnvelope
+	Dependencies                      map[string]DependencyOutcome
 	WorkflowRemaining                 time.Duration
 }
 

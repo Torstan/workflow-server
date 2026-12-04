@@ -47,7 +47,7 @@ go run ./cmd/demo/pull-worker -scheduler scheduler.example.internal:9090 -slots 
 | `demo.process` | `google.protobuf.StringValue` | `http → grpc` | `google.protobuf.StringValue`，值为 `fallback` |
 | `demo.async` | `demo.EnrichInput` | `enrich → format` | `demo.WorkflowFallback` |
 
-表中的业务类型和步骤名沿用提交及查询契约。每个 DAG 的总期限均为一分钟。首步成功后，Scheduler 将其输出绑定到下游输入。[业务定义](business/demo)
+表中的业务类型和步骤名沿用提交及查询契约。每个 DAG 的总期限均为一分钟。首步成功后，Scheduler 在下游领取时透传工作流输入与首步结果，由下游 worker 直接解码处理。[业务定义](business/demo) · [汇聚与透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚)
 
 提交工作流。下例的 `payload` 是 `StringValue("hello")` 的二进制 protobuf 经 Base64 编码的结果。
 
@@ -83,7 +83,7 @@ go run ./cmd/demo/async-client
 
 | gRPC 方法 | 一次调用的作用 |
 | --- | --- |
-| `/workflow.worker.WorkerScheduler/PullTask` | 携带进程实例 ID、任务类型和版本。返回一项已绑定输入和剩余工作流时间，成功的空响应也登记实例活动。 |
+| `/workflow.worker.WorkerScheduler/PullTask` | 携带进程实例 ID、任务类型和版本。返回工作流原始输入、直接前置步骤的终态结果映射（`dependencies`）和剩余工作流时间，成功的空响应也登记实例活动。 |
 | `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID，包括等待结果回执的任务。调度器只返回该批中应取消的 ID。 |
 | `/workflow.worker.WorkerScheduler/ReportResult` | 提交本轮成功输出或失败原因。回执丢失可重报同一内容，下一次授予后旧执行失效。 |
 
@@ -101,9 +101,9 @@ worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 
 
 ## 工作流状态
 
-- 新步骤以 `BLOCKED` 入库。依赖满足后，Scheduler 先求值条件。条件为假则进入 `SKIPPED`，跳过的步骤可以满足下游依赖。条件为真时才绑定 protobuf 输入，成功后进入 `READY`。条件求值或输入准备出错可使步骤进入 `FAILED`。
+- 新步骤以 `BLOCKED` 入库。默认汇聚策略 `ALL_SUCCEEDED` 在全部前置步骤成功后进入 `READY`；`ALL_SETTLED` 在全部前置步骤进入 `SUCCEEDED` 或 `FAILED` 终态后进入 `READY`，并接管其直接上游的失败（不因上游失败终止工作流）。领取时 Scheduler 原样透传工作流输入和直接前置结果。
 - 主动取消会将工作流及未完成步骤设为 `CANCELLED`。工作流到达总期限时，未完成步骤也会取消，工作流进入 `FAILED` 并返回创建时配置的 fallback。
-- 所有步骤成功或跳过后，Scheduler 先将结果和 `REPORTING` 一起提交，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾。配置了回调地址时，业务层在终态后投递通知。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
+- 所有步骤进入终态后，Scheduler 先提交处于 `SUCCEEDED` 的结果步骤输出和 `REPORTING`，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾。配置了回调地址时，业务层在终态后投递通知。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [汇聚决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
 
 ### 升级失败回执存储
 
@@ -158,7 +158,7 @@ make verify-formal
 
 ### 跨实例查询验证
 
-现有契约测试从第一个 HTTP 入口提交 `demo.async`，关闭该入口后，从共享同一 PostgreSQL 的第二个实例领取步骤并查询原工作流 ID。测试核对下游绑定和查询返回的终态、结果类型及 protobuf 字节。[跨实例用例](tests/contract_postgres/workflow_query_test.go)
+现有契约测试从第一个 HTTP 入口提交 `demo.async`，关闭该入口后，从共享同一 PostgreSQL 的第二个实例领取步骤并查询原工作流 ID。测试核对下游透传的依赖输出和查询返回的终态、结果类型及 protobuf 字节。[跨实例用例](tests/contract_postgres/workflow_query_test.go)
 
 按下文配置 `TEST_DATABASE_URL` 后，可单独运行该用例。
 
@@ -181,7 +181,7 @@ TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?ss
 
 修改 `.proto` 后运行 `make proto`。仓库使用 `protoc-gen-go v1.36.11` 和 `protoc-gen-go-grpc v1.6.2` 生成 `gen/` 下的代码。新字段使用新编号。
 
-后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。进程内调用使用 `workflow.Service`。字段绑定使用已注册的业务消息类型。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。进程内配置的 gRPC 终态回调默认调用 `Callback.Report`。[通知与结果消息](proto/workflow/worker/worker.proto) · [旧工作流声明退役决策 D014](DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置)
+后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。进程内调用使用 `workflow.Service`。Scheduler 按二进制 `google.protobuf.Any` 透传工作流输入和上游结果，不依赖业务消息类型注册。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。进程内配置的 gRPC 终态回调默认调用 `Callback.Report`。[通知与结果消息](proto/workflow/worker/worker.proto) · [旧工作流声明退役决策 D014](DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置) · [透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚)
 
 ## 当前实现边界
 

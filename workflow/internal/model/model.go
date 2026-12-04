@@ -14,17 +14,18 @@ const (
 	Succeeded Status = "SUCCEEDED"
 	Failed    Status = "FAILED"
 	Cancelled Status = "CANCELLED"
-	Skipped   Status = "SKIPPED"
+)
+
+type JoinPolicy string
+
+const (
+	JoinPolicyAllSucceeded JoinPolicy = "ALL_SUCCEEDED"
+	JoinPolicyAllSettled   JoinPolicy = "ALL_SETTLED"
 )
 
 type ProtoEnvelope struct {
 	TypeURL string
 	Data    []byte
-}
-
-type Binding struct {
-	Target string `json:"target"`
-	Source string `json:"source"`
 }
 
 type Workflow struct {

@@ -86,10 +86,20 @@ func (r *Runtime) Pull(_ context.Context, instance, kind string, version int32) 
 		s.owner, s.execution, s.result = instance, fmt.Sprintf("run-%d", r.nextExecution), nil
 		s.firstDeadline = now.Add(failureWindow)
 		s.enter(api.StepWaiting, "", now)
-		// These fixture steps declare StringValue inputs with no field bindings.
+		var deps map[string]api.DependencyOutcome
+		if s.Name == "after" {
+			prev := w.steps[0]
+			out := api.DependencyOutcome{Status: prev.Status, ErrorMessage: prev.Message}
+			if prev.result != nil && prev.result.output != nil {
+				out.Output = &api.ProtoEnvelope{TypeURL: prev.result.output.TypeURL, Data: bytes.Clone(prev.result.output.Data)}
+			}
+			deps = map[string]api.DependencyOutcome{prev.Name: out}
+		}
 		return &api.Assignment{
 			WorkflowID: w.id, StepName: s.Name, ExecutionID: s.execution,
-			Input: api.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"}, WorkflowRemaining: w.deadline.Sub(now),
+			WorkflowInput:     api.ProtoEnvelope{TypeURL: w.input.TypeURL, Data: bytes.Clone(w.input.Data)},
+			Dependencies:      deps,
+			WorkflowRemaining: w.deadline.Sub(now),
 		}, nil
 	}
 	return nil, nil
@@ -164,7 +174,7 @@ func (r *Runtime) Report(_ context.Context, instance string, work api.Assignment
 	}
 	var final api.ProtoEnvelope
 	for _, step := range w.steps {
-		if step.Status != api.StepSucceeded && step.Status != api.StepSkipped {
+		if step.Status != api.StepSucceeded {
 			return nil
 		}
 		if step.Name == w.resultStep && step.result != nil && step.result.output != nil {

@@ -37,6 +37,7 @@ type workflow struct {
 	status     api.WorkflowStatus
 	reason     string
 	steps      []*step
+	input      api.ProtoEnvelope
 	output     api.ProtoEnvelope
 	deadline   time.Time
 	capacity   int
@@ -70,7 +71,10 @@ func (r *Runtime) Submit(_ context.Context, q api.SubmitRequest) (api.SubmitResp
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
-	w := &workflow{id: fmt.Sprintf("wf-%d", len(r.workflows)+1), status: api.WorkflowRunning, deadline: now.Add(time.Minute), capacity: 2}
+	w := &workflow{
+		id: fmt.Sprintf("wf-%d", len(r.workflows)+1), status: api.WorkflowRunning, deadline: now.Add(time.Minute), capacity: 2,
+		input: api.ProtoEnvelope{TypeURL: q.Payload.TypeURL, Data: bytes.Clone(q.Payload.Data)},
+	}
 	add := func(name, kind string, state api.StepStatus, attempts int) {
 		s := &step{StepInfo: api.StepInfo{Name: name}, kind: kind, limit: attempts}
 		s.enter(state, "", now)
@@ -81,10 +85,6 @@ func (r *Runtime) Submit(_ context.Context, q api.SubmitRequest) (api.SubmitResp
 		add("remote", "enrich", api.StepReady, 1)
 		add("after", "format", api.StepBlocked, 1)
 		w.resultStep = "after"
-	case "contract.skipped":
-		add("remote", "enrich", api.StepSkipped, 1)
-		add("after", "format", api.StepSkipped, 1)
-		w.status = api.WorkflowSucceeded
 	case "contract.timeout", "contract.active-deadline":
 		add("slow", "enrich", api.StepReady, 3)
 		w.resultStep = "slow"

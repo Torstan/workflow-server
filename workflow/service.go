@@ -21,10 +21,8 @@ type CreateRequest struct {
 type TaskDefinition struct {
 	Key, Type             string
 	Version               int
-	InputTypeURL          string
-	Bindings              []Binding
 	DependsOn             []string
-	Condition             string
+	JoinPolicy            JoinPolicy
 	Priority, MaxAttempts int
 }
 type Info struct {

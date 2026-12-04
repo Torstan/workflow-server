@@ -47,14 +47,21 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 				reports[1].output = &api.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.BytesValue", Data: []byte("\x0a\x04done")}
 			}
 
-			start := func(i int, want api.ProtoEnvelope) {
+			start := func(i int, wantDep *api.ProtoEnvelope) {
 				t.Helper()
 				step, r := f.request.Tasks[i], &reports[i]
 				r.assignment = pull(t, ctx, f.worker, r.owner, step.Type)
 				work := r.assignment
 				if work.WorkflowID != f.id || work.StepName != step.Key ||
-					work.Input.TypeURL != want.TypeURL || !bytes.Equal(work.Input.Data, want.Data) {
-					t.Fatalf("assignment for %s/%s = %+v, want input %+v", f.id, step.Key, work, want)
+					work.WorkflowInput.TypeURL != input.TypeURL || !bytes.Equal(work.WorkflowInput.Data, input.Data) {
+					t.Fatalf("assignment for %s/%s = %+v, want workflow input %+v", f.id, step.Key, work, input)
+				}
+				if wantDep == nil {
+					if len(work.Dependencies) != 0 {
+						t.Fatalf("assignment for %s/%s had unexpected dependencies %+v", f.id, step.Key, work.Dependencies)
+					}
+				} else {
+					assertDependency(t, work.Dependencies, "first", api.StepSucceeded, wantDep, "")
 				}
 				heartbeatStarted := time.Now().UnixMicro()
 				if lost, err := f.worker.Heartbeat(ctx, r.owner, work.ExecutionID); err != nil || len(lost) != 0 {
@@ -72,7 +79,7 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 				}
 			}
 
-			start(0, input)
+			start(0, nil)
 			if tc.serial {
 				f.checkStepStates(t, ctx, api.WorkflowRunning, api.StepRunning, api.StepBlocked)
 				second := f.request.Tasks[1]
@@ -80,12 +87,12 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 					t.Fatalf("second step while its prerequisite is running: got %+v, err=%v", got, err)
 				}
 			} else {
-				start(1, input)
+				start(1, nil)
 				f.checkStepStates(t, ctx, api.WorkflowRunning, api.StepRunning, api.StepRunning)
 			}
 			finish(reports[0])
 			if tc.serial {
-				start(1, *firstOutput)
+				start(1, firstOutput)
 			}
 			f.checkStepStates(t, ctx, api.WorkflowRunning, api.StepSucceeded, api.StepRunning)
 			finish(reports[1])

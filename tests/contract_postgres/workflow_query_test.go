@@ -147,9 +147,10 @@ func TestWorkflowQueryAfterHTTPReplacement(t *testing.T) {
 	}
 	downstream := pull(t, ctx, endpoint, "B", "format")
 	if downstream.WorkflowID != accepted.WorkflowID || downstream.StepName != "format" ||
-		downstream.Input.TypeURL != "type.googleapis.com/demo.FormatInput" || !bytes.Equal(downstream.Input.Data, middle.Data) {
-		t.Fatalf("downstream assignment after upstream completion = %+v; want bound text committed", downstream)
+		downstream.WorkflowInput.TypeURL != "type.googleapis.com/demo.EnrichInput" || !bytes.Equal(downstream.WorkflowInput.Data, []byte("\x0a\x05hello")) {
+		t.Fatalf("downstream assignment after upstream completion = %+v; want workflow input hello", downstream)
 	}
+	assertDependency(t, downstream.Dependencies, "enrich", api.StepSucceeded, &middle, "")
 	if err := endpoint.Report(ctx, "B", downstream, api.StepSucceeded, &final, ""); err != nil {
 		t.Fatal(err)
 	}

@@ -88,7 +88,7 @@ func TestPullExclusiveAndShortResult(t *testing.T) {
 			claim = got
 		}
 	}
-	if claim.w == nil || claim.w.WorkflowID != id || claim.w.StepName != "remote" || claim.w.ExecutionID == "" || claim.w.Input.TypeURL != "type.googleapis.com/google.protobuf.StringValue" {
+	if claim.w == nil || claim.w.WorkflowID != id || claim.w.StepName != "remote" || claim.w.ExecutionID == "" || claim.w.WorkflowInput.TypeURL != "type.googleapis.com/google.protobuf.StringValue" {
 		t.Fatalf("expected one matching assignment, got %+v", claim.w)
 	}
 	entered(t, ctx, c, id, "remote", api.StepWaiting)

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	_ "google.golang.org/protobuf/types/known/wrapperspb" // Register the fixture's input type.
 	api "workflowmvp/tests/contract"
 	"workflowmvp/workflow"
 	"workflowmvp/workflow/scheduler"
@@ -50,23 +49,17 @@ func (d *Driver) Close() error {
 }
 
 func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitResponse, error) {
-	const stringType = "type.googleapis.com/google.protobuf.StringValue"
 	def := workflow.CreateRequest{
 		RequestID: q.RequestID, Type: q.RequestType, Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
 		Input:    workflow.ProtoEnvelope{TypeURL: q.Payload.TypeURL, Data: q.Payload.Data},
 		Fallback: workflow.ProtoEnvelope{TypeURL: "fallback", Data: []byte("fallback")},
 	}
 	switch q.RequestType {
-	case "contract.chain", "contract.skipped":
+	case "contract.chain":
 		def.ResultTaskKey = "after"
 		def.Tasks = []workflow.TaskDefinition{
-			{Key: "remote", Type: "enrich", Version: 1, InputTypeURL: stringType},
-			{Key: "after", Type: "format", Version: 1, InputTypeURL: stringType, DependsOn: []string{"remote"}},
-		}
-		if q.RequestType == "contract.skipped" {
-			for i := range def.Tasks {
-				def.Tasks[i].Condition = "false"
-			}
+			{Key: "remote", Type: "enrich", Version: 1},
+			{Key: "after", Type: "format", Version: 1, DependsOn: []string{"remote"}},
 		}
 	case "contract.timeout", "contract.active-deadline":
 		def.Timeout = 40 * time.Millisecond
@@ -74,7 +67,7 @@ func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitRes
 			def.Timeout = 4 * time.Second
 		}
 		def.ResultTaskKey = "slow"
-		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1, InputTypeURL: stringType}}
+		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1}}
 	case "contract.parallel", "contract.serial":
 		def.MaxConcurrency = 3
 		if q.RequestType == "contract.serial" {
@@ -82,9 +75,9 @@ func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitRes
 		}
 		def.ResultTaskKey = "retry"
 		def.Tasks = []workflow.TaskDefinition{
-			{Key: "retry", Type: "retry", Version: 1, InputTypeURL: stringType, MaxAttempts: 2},
-			{Key: "peer", Type: "peer", Version: 1, InputTypeURL: stringType, MaxAttempts: 1},
-			{Key: "missing", Type: "missing", Version: 1, InputTypeURL: stringType, MaxAttempts: 1},
+			{Key: "retry", Type: "retry", Version: 1, MaxAttempts: 2},
+			{Key: "peer", Type: "peer", Version: 1, MaxAttempts: 1},
+			{Key: "missing", Type: "missing", Version: 1, MaxAttempts: 1},
 		}
 	default:
 		return api.SubmitResponse{}, fmt.Errorf("unsupported fixture request type %q", q.RequestType)

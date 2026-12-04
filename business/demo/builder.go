@@ -26,9 +26,7 @@ func (Builder) Build(_ context.Context, r app.Request) (workflow.CreateRequest, 
 	fallback, _ := workflow.MarshalMessage(wrapperspb.String("fallback"))
 	return workflow.CreateRequest{Type: "demo", Version: 1, Priority: 10, MaxConcurrency: 2, Timeout: time.Minute, Input: input, Fallback: fallback, ResultTaskKey: "grpc",
 		Tasks: []workflow.TaskDefinition{
-			{Key: "http", Type: "demo_http", Version: 1, MaxAttempts: 3,
-				InputTypeURL: "type.googleapis.com/demo.EnrichInput", Bindings: []workflow.Binding{{Target: "text", Source: "workflow.input.value"}}},
-			{Key: "grpc", Type: "demo_grpc", Version: 1, MaxAttempts: 3, DependsOn: []string{"http"},
-				InputTypeURL: "type.googleapis.com/demo.FormatInput", Bindings: []workflow.Binding{{Target: "text", Source: "tasks.http.output.text"}}},
+			{Key: "http", Type: "demo_http", Version: 1, MaxAttempts: 3},
+			{Key: "grpc", Type: "demo_grpc", Version: 1, MaxAttempts: 3, DependsOn: []string{"http"}},
 		}}, nil
 }

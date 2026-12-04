@@ -42,8 +42,8 @@
 
 - `business/app` 用 `workflow.ProtoEnvelope` 接收提交载荷，按业务类型调用 `business/demo` 构建 DAG，经 `workflow.Service` 创建工作流。事务提交后 HTTP 返回 202 和工作流 ID。提供回调地址时，`Service` 在返回前按工作流 ID 登记一条内存记录。查询调用 `workflow.Service.GetResult` 读取持久化状态和结果，可由连接同一 PostgreSQL 的任一后端处理。
 - `cmd/app` 默认在 `127.0.0.1:9090` 提供 worker gRPC。跨主机连接要求双向 TLS，受专用 Worker CA 信任的客户端可领取任意类型的就绪步骤。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls)
-- Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency` 和 `worker_session`。创建前校验每个步骤的版本属于正 `int32` 范围。创建事务在拓扑检查通过后一起提交 `RUNNING` 工作流、初始步骤和依赖边。维护循环在依赖满足后求值条件，条件为真才准备绑定输入。维护循环也负责全局回收到期执行。同一数据库至少需要一个运行中的维护循环。领取事务独占 READY 步骤及并发名额。发送成功记 WAITING，首个任务心跳记 RUNNING，首报即结果可直接结算。未首报和节点失联的回收门槛各为 20 秒。工作流取消、到期或步骤最终失败时，同一事务关闭未完成步骤，保留已接受且尚未被新领取取代的失败回执。到期的工作流返回创建时配置的 fallback。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [条件决策 D016](DECISIONS.md#d016-由条件分词结果确定输出引用) · [回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
-- 所有步骤成功或跳过后，Scheduler 在 PostgreSQL 提交汇总结果和 `REPORTING`，再将未到期的工作流结算为 `SUCCEEDED`。任一维护实例均可接续已提交的汇总。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
+- Scheduler 独占 PostgreSQL 中的 `workflow`、`task`、`task_dependency` 和 `worker_session`。创建前校验每个步骤的版本属于正 `int32` 范围及 `JoinPolicy` 合法。创建事务在拓扑检查通过后一起提交 `RUNNING` 工作流、初始步骤和依赖边。维护循环在依赖满足后直接将 `BLOCKED` 步骤批量推进为 `READY`（`ALL_SUCCEEDED` 要求全部前置成功，`ALL_SETTLED` 要求全部前置进入 `SUCCEEDED` 或 `FAILED` 终态），并负责全局回收到期执行。同一数据库至少需要一个运行中的维护循环。领取事务独占 READY 步骤及并发名额，并向 worker 原样透传工作流原始输入及所有直接前置步骤的终态、输出与错误消息。发送成功记 WAITING，首个任务心跳记 RUNNING，首报即结果可直接结算。未首报和节点失联的回收门槛各为 20 秒。步骤最终失败时，当且仅当该步骤存在下游且所有直接下游均为 `ALL_SETTLED` 时不终止工作流，仅释放名额并交由下游汇聚；否则连同工作流取消或到期一起，在同一事务关闭未完成步骤，保留已接受且尚未被新领取取代的失败回执。到期的工作流返回创建时配置的 fallback。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [汇聚与透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
+- 所有步骤进入终态（`SUCCEEDED` 或由 `ALL_SETTLED` 下游接管的 `FAILED`）后，Scheduler 在 PostgreSQL 提交 `status='SUCCEEDED'` 的结果步骤输出和 `REPORTING`，再将未到期的工作流结算为 `SUCCEEDED`。任一维护实例均可接续已提交的汇总。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
 - 每个 `app.Service` 运行一个 `CompletionWatcher`。它每轮用一次 `workflow.Service.GetResult` 读取每条待通知工作流的状态和结果，再把 `workflow.Result` 交给 `Notifier` 投递。成功后清除登记，失败后重试。后端重启会丢失进程内待通知记录，已提交的工作流仍在 PostgreSQL 中。[通知归属决策 D013](DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知)
 
 使用、配置和验证见 [README.md](README.md)，架构硬约束见 [ARCHITECTURE.md](ARCHITECTURE.md)，状态归属和通知边界见 [DECISIONS.md](DECISIONS.md)。
@@ -56,7 +56,7 @@
 | `workflow` | 面向业务的 Workflow／Step API、公开类型和 protobuf 辅助入口。 |
 | `workflow/scheduler`、`workflow/scheduler/internal/store` | 工作流创建、查询、取消、期限和依赖推进、worker gRPC 协议与 PostgreSQL 所有权事务。 |
 | `workflow/worker` | worker SDK 的本地槽位、独立心跳、handler 取消与结果重报。 |
-| `workflow/internal` | 引擎私有模型、条件求值和 protobuf 字段绑定。 |
+| `workflow/internal` | 引擎私有模型与 protobuf 信封编解码辅助（`Marshal`/`New`）。 |
 | `proto`、`gen` | 协议声明及生成代码。修改 `.proto` 后运行 `make proto`。 |
 | `tests/contract`、`tests/contract_postgres`、`tests/worker` | 工作流行为契约、真实 PostgreSQL 的相同断言，以及公开 protobuf 契约。[跨实例查询验证](README.md#跨实例查询验证) |
 | `tests/internal`、`workflow/integration/postgres`、`tests/scripts` | 契约验证用的内存参考实现、PG 驱动和测试运行设施。 |
@@ -67,7 +67,7 @@
 工作前阅读 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 1. 用户请求创建 Workflow。公开接口表达 Workflow／Step，数据库行 ID、持有者和锁细节属于 Scheduler。
-2. 只有 Scheduler 所属代码访问工作流与步骤状态表并执行转换。依赖、条件与输入绑定由同一调度维护流程处理。
+2. 只有 Scheduler 所属代码访问工作流与步骤状态表并执行转换。依赖推进、失败接管和依赖结果透传由同一调度存储层处理。
 3. 步骤声明业务类型、版本和 DAG 约束。工作流总期限和步骤的业务定义分别由其所属层维护。
 4. 业务方可以用工作流 ID 查询状态和终态结果。业务层在终态后向提供回调地址的提交方投递通知。修改通知协议要同步发送方、接收方、生成代码、测试与文档。
 

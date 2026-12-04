@@ -125,3 +125,69 @@ func TestCompletionStatusValues(t *testing.T) {
 		}
 	}
 }
+
+func TestAssignedTaskAndStepOutcomeFields(t *testing.T) {
+	assigned, err := protoregistry.GlobalTypes.FindMessageByName("workflow.worker.AssignedTask")
+	if err != nil {
+		t.Fatalf("workflow.worker.AssignedTask: %v", err)
+	}
+	fields := assigned.Descriptor().Fields()
+	if fields.ByName("input") != nil {
+		t.Errorf("AssignedTask should no longer define legacy field input")
+	}
+	for _, want := range []struct {
+		name     protoreflect.Name
+		number   protoreflect.FieldNumber
+		kind     protoreflect.Kind
+		typeName string
+	}{
+		{"workflow_id", 1, protoreflect.StringKind, ""},
+		{"step_name", 2, protoreflect.StringKind, ""},
+		{"execution_id", 3, protoreflect.StringKind, ""},
+		{"workflow_input", 4, protoreflect.MessageKind, ".google.protobuf.Any"},
+		{"workflow_remaining_ms", 5, protoreflect.Int64Kind, ""},
+	} {
+		field := fields.ByName(want.name)
+		if field == nil {
+			t.Errorf("AssignedTask is missing %s", want.name)
+			continue
+		}
+		typeName := protodesc.ToFieldDescriptorProto(field).GetTypeName()
+		if field.Number() != want.number || field.Kind() != want.kind || typeName != want.typeName {
+			t.Errorf("AssignedTask.%s = %d %s %q, want %d %s %q", want.name, field.Number(), field.Kind(), typeName, want.number, want.kind, want.typeName)
+		}
+	}
+	deps := fields.ByName("dependencies")
+	if deps == nil || deps.Number() != 6 || !deps.IsMap() ||
+		deps.MapKey().Kind() != protoreflect.StringKind ||
+		deps.MapValue().Kind() != protoreflect.MessageKind ||
+		deps.MapValue().Message().FullName() != "workflow.worker.StepOutcome" {
+		t.Errorf("AssignedTask.dependencies must be field 6 map<string, workflow.worker.StepOutcome>, got %v", deps)
+	}
+
+	outcome, err := protoregistry.GlobalTypes.FindMessageByName("workflow.worker.StepOutcome")
+	if err != nil {
+		t.Fatalf("workflow.worker.StepOutcome: %v", err)
+	}
+	outcomeFields := outcome.Descriptor().Fields()
+	for _, want := range []struct {
+		name     protoreflect.Name
+		number   protoreflect.FieldNumber
+		kind     protoreflect.Kind
+		typeName string
+	}{
+		{"status", 1, protoreflect.EnumKind, ".workflow.worker.CompletionStatus"},
+		{"output", 2, protoreflect.MessageKind, ".google.protobuf.Any"},
+		{"error_message", 3, protoreflect.StringKind, ""},
+	} {
+		field := outcomeFields.ByName(want.name)
+		if field == nil {
+			t.Errorf("StepOutcome is missing %s", want.name)
+			continue
+		}
+		typeName := protodesc.ToFieldDescriptorProto(field).GetTypeName()
+		if field.Number() != want.number || field.Kind() != want.kind || typeName != want.typeName {
+			t.Errorf("StepOutcome.%s = %d %s %q, want %d %s %q", want.name, field.Number(), field.Kind(), typeName, want.number, want.kind, want.typeName)
+		}
+	}
+}

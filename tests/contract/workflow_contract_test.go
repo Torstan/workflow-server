@@ -110,20 +110,6 @@ func cancellationOrDeadlineResult(t *testing.T, ctx context.Context, c api.Clien
 	return r.Status
 }
 
-func TestSkippedChainFinishesWithoutExecutingSteps(t *testing.T) {
-	c := newClient(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c, "contract.skipped")
-	eventually(t, func() bool {
-		r, err := c.GetResult(ctx, id)
-		return err == nil && r.Status == api.WorkflowSucceeded
-	})
-	assertSteps(t, ctx, c, id, api.WorkflowSucceeded, map[string]api.StepStatus{
-		"remote": api.StepSkipped, "after": api.StepSkipped,
-	})
-}
-
 func submit(t *testing.T, ctx context.Context, c api.Client, kind string) string {
 	t.Helper()
 	r, err := c.Submit(ctx, api.SubmitRequest{RequestID: kind, RequestType: kind,

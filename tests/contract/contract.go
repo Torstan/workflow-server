@@ -23,7 +23,6 @@ const (
 	StepWaiting   StepStatus = "WAITING"
 	StepSucceeded StepStatus = "SUCCEEDED"
 	StepFailed    StepStatus = "FAILED"
-	StepSkipped   StepStatus = "SKIPPED"
 	StepCancelled StepStatus = "CANCELLED"
 )
 
