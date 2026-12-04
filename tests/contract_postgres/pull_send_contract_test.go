@@ -214,6 +214,37 @@ func TestInvalidWorkerRequestsLeaveInstanceUnseen(t *testing.T) {
 	}
 }
 
+func TestWorkerRequestsRequireTransportContext(t *testing.T) {
+	c := transportClients(t, grpc.UnaryInterceptor(func(_ context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		return handler(context.Background(), req)
+	}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id := submit(t, ctx, c, "contract.chain")
+	entered(t, ctx, c, id, "remote", api.StepReady)
+
+	t.Run("heartbeat", func(t *testing.T) {
+		_, err := c.a.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "A"})
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("heartbeat without transport state returned %v, want Internal", err)
+		}
+		if seen, online, err := c.workerStatus(ctx, "A"); err != nil || online || !seen.IsZero() {
+			t.Fatalf("failed heartbeat registered worker: %v %t %v", seen, online, err)
+		}
+	})
+
+	t.Run("pull", func(t *testing.T) {
+		_, err := c.a.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "A", TaskType: "enrich", TaskVersion: 1})
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("pull without transport state returned %v, want Internal", err)
+		}
+		reply, err := c.b.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "B", TaskType: "enrich", TaskVersion: 1})
+		if err != nil || reply.GetTask().GetWorkflowId() != id {
+			t.Fatalf("valid pull after rejected request = %v, %v, want workflow %q", reply, err, id)
+		}
+	})
+}
+
 // Oversized trailers fail final status delivery after the response DATA was
 // accepted by the transport. The receiver may already have seen its assignment.
 func TestAmbiguousPullIsHeldUntilFirstReportDeadline(t *testing.T) {

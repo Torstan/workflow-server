@@ -23,6 +23,7 @@ type workerService struct {
 
 // NewWorkerServer registers both the worker protocol and its transport events.
 // The caller owns serving and shutting down the returned gRPC server.
+// Unary interceptors must preserve request context values.
 // Global recovery requires Scheduler.Run on at least one Scheduler sharing the database.
 func NewWorkerServer(s *Scheduler, opts ...grpc.ServerOption) *grpc.Server {
 	handler := &workerService{repo: s.repo}
@@ -88,15 +89,26 @@ func (s *workerService) HandleRPC(ctx context.Context, event stats.RPCStats) {
 	}
 }
 
+func requireWorkerCall(ctx context.Context) (*workerCall, error) {
+	call, ok := ctx.Value(rpcKey{}).(*workerCall)
+	if !ok {
+		return nil, status.Error(codes.Internal, "worker transport context is missing")
+	}
+	return call, nil
+}
+
 func (s *workerService) PullTask(ctx context.Context, req *pb.PullTaskRequest) (*pb.PullTaskResponse, error) {
 	if req.GetInstanceId() == "" || req.GetTaskType() == "" || req.GetTaskVersion() <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "instance_id, task_type and a positive task_version are required")
+	}
+	call, err := requireWorkerCall(ctx)
+	if err != nil {
+		return nil, err
 	}
 	task, err := s.repo.ClaimTask(ctx, req, newID())
 	if err != nil {
 		return nil, workerRPCError(ctx, err)
 	}
-	call := ctx.Value(rpcKey{}).(*workerCall)
 	call.instance, call.execution = req.InstanceId, task.GetExecutionId()
 	return &pb.PullTaskResponse{Task: task}, nil
 }
@@ -112,7 +124,11 @@ func (s *workerService) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest)
 		}
 		seen[id] = true
 	}
-	cancelled, err := s.repo.Heartbeat(ctx, req, ctx.Value(rpcKey{}).(*workerCall).received)
+	call, err := requireWorkerCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cancelled, err := s.repo.Heartbeat(ctx, req, call.received)
 	if err != nil {
 		return nil, workerRPCError(ctx, err)
 	}

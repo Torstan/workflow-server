@@ -23,6 +23,9 @@ type Engine struct {
 }
 
 func (e *Engine) Run(ctx context.Context) error {
+	if e.Config.PollInterval <= 0 {
+		return errors.New("scheduler poll interval must be positive")
+	}
 	maint := time.NewTicker(e.Config.PollInterval)
 	defer maint.Stop()
 	for {

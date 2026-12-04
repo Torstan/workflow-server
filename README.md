@@ -38,7 +38,7 @@ go run ./cmd/demo/pull-worker -scheduler scheduler.example.internal:9090 -slots 
   -tls-cert worker.pem -tls-key worker-key.pem -tls-ca scheduler-ca.pem
 ```
 
-受 Worker CA 信任的客户端可领取任意类型的就绪步骤。`instance_id` 用于标识进程及其执行归属，客户端证书用于认证连接。嵌入 Scheduler 的 Go 调用方通过 `NewWorkerServer` 的 gRPC options 配置传输凭据。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls)
+受 Worker CA 信任的客户端可领取任意类型的就绪步骤。`instance_id` 用于标识进程及其执行归属，客户端证书用于认证连接。嵌入 Scheduler 的 Go 调用方通过 `NewWorkerServer` 的 gRPC options 配置传输凭据。自定义拦截器需保留请求 context 中的传输状态，Pull 和 Heartbeat 缺少该状态时返回 `Internal`。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls) · [入口校验决策 D015](DECISIONS.md#d015-在字段绑定和服务入口报告可恢复错误)
 
 ## 业务提交与结果
 

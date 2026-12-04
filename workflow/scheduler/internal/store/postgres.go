@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
-	"strings"
+
 	"workflowmvp/workflow/internal/condition"
 	"workflowmvp/workflow/internal/model"
 	"workflowmvp/workflow/internal/protodata"
@@ -108,23 +109,23 @@ func toAny(m proto.Message) (any, error) {
 	return v, e
 }
 func sourceValue(src string, w proto.Message, outs map[string]proto.Message) (any, error) {
-	p := strings.Split(src, ".")
-	if len(p) >= 3 && p[0] == "workflow" && p[1] == "input" {
-		return protodata.Get(w, strings.Join(p[2:], "."))
+	taskKey, fields, ok := resolver.SplitPath(src)
+	if !ok {
+		return nil, fmt.Errorf("unsupported source %q", src)
 	}
-	if len(p) >= 4 && p[0] == "tasks" && p[2] == "output" {
-		m := outs[p[1]]
-		if m == nil {
-			return nil, fmt.Errorf("task output %s not found", p[1])
-		}
-		return protodata.Get(m, strings.Join(p[3:], "."))
+	if taskKey == "" {
+		return protodata.Get(w, fields)
 	}
-	return nil, fmt.Errorf("unsupported source %q", src)
+	m := outs[taskKey]
+	if m == nil {
+		return nil, fmt.Errorf("task output %s not found", taskKey)
+	}
+	return protodata.Get(m, fields)
 }
 
 // resolveReadyStep evaluates the condition and bindings with only their referenced outputs.
 // Invalid conditions and bindings fail this step and its workflow together.
-func resolveReadyStep(cond, inputType string, bindings []model.Binding, workflow model.ProtoEnvelope, outputs map[string]model.ProtoEnvelope) (model.Status, []byte, error) {
+func resolveReadyStep(cond condition.Expression, inputType string, bindings []model.Binding, workflow model.ProtoEnvelope, outputs map[string]model.ProtoEnvelope) (model.Status, []byte, error) {
 	wm, err := protodata.New(workflow)
 	if err != nil {
 		return model.Failed, nil, err
@@ -146,7 +147,7 @@ func resolveReadyStep(cond, inputType string, bindings []model.Binding, workflow
 			return model.Failed, nil, err
 		}
 	}
-	match, err := condition.Evaluate(cond, resolver.Context{WorkflowInput: wv, TaskOutputs: values})
+	match, err := cond.Evaluate(resolver.Context{WorkflowInput: wv, TaskOutputs: values})
 	if err != nil {
 		return model.Failed, nil, fmt.Errorf("condition: %w", err)
 	}
@@ -173,6 +174,33 @@ func resolveReadyStep(cond, inputType string, bindings []model.Binding, workflow
 	return model.Ready, data, nil
 }
 
+func readStepOutputs(ctx context.Context, tx pgx.Tx, wid string, keys []string, bindings []model.Binding) (map[string]model.ProtoEnvelope, error) {
+	for _, binding := range bindings {
+		if key, _, ok := resolver.SplitPath(binding.Source); ok && key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT task_key,coalesce(result_type_url,''),result_data FROM task
+		WHERE workflow_id=$1 AND status='SUCCEEDED' AND task_key=ANY($2::text[])`, wid, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	outputs := make(map[string]model.ProtoEnvelope)
+	for rows.Next() {
+		var key string
+		var out model.ProtoEnvelope
+		if err := rows.Scan(&key, &out.TypeURL, &out.Data); err != nil {
+			return nil, err
+		}
+		outputs[key] = out
+	}
+	return outputs, rows.Err()
+}
+
 func (s *Postgres) PromoteDependencies(ctx context.Context) error {
 	for range 100 {
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
@@ -188,32 +216,18 @@ func (s *Postgres) PromoteDependencies(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			rows, err := tx.Query(ctx, `SELECT task_key,coalesce(result_type_url,''),result_data
-				FROM task WHERE workflow_id=$1 AND status='SUCCEEDED'`, wid)
-			if err != nil {
-				return err
-			}
-			outputs := make(map[string]model.ProtoEnvelope)
-			for rows.Next() {
-				var taskKey string
-				var out model.ProtoEnvelope
-				if err := rows.Scan(&taskKey, &out.TypeURL, &out.Data); err != nil {
-					rows.Close()
+			expr, cause := condition.Tokenize(cond)
+			state := model.Failed
+			var data []byte
+			if cause != nil {
+				cause = fmt.Errorf("condition: %w", cause)
+			} else {
+				outputs, err := readStepOutputs(ctx, tx, wid, expr.ReferencedTasks(), bindings)
+				if err != nil {
 					return err
 				}
-				path := "tasks." + taskKey + ".output."
-				referenced := strings.Contains(cond, "${"+path)
-				for _, binding := range bindings {
-					referenced = referenced || strings.HasPrefix(binding.Source, path)
-				}
-				if referenced {
-					outputs[taskKey] = out
-				}
+				state, data, cause = resolveReadyStep(expr, inputType, bindings, input, outputs)
 			}
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			state, data, cause := resolveReadyStep(cond, inputType, bindings, input, outputs)
 			var message any
 			if cause != nil {
 				message = cause.Error()

@@ -56,12 +56,10 @@ func newWorkers(t *testing.T) (api.Client, [2]api.WorkerEndpoint) {
 }
 
 type twoStepFixture struct {
-	pool                      *pgxpool.Pool
-	service                   workflow.Service
-	worker                    api.WorkerEndpoint
-	request                   workflow.CreateRequest
-	id                        string
-	beforeCreate, afterCreate time.Time
+	service workflow.Service
+	worker  api.WorkerEndpoint
+	request workflow.CreateRequest
+	id      string
 }
 
 func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepFixture {
@@ -97,20 +95,11 @@ func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepF
 		request.Tasks[1].DependsOn = []string{"first"}
 		request.Tasks[1].Bindings[0].Source = "tasks.first.output.value"
 	}
-	f := twoStepFixture{pool: pool, service: service, worker: workerEndpoint{rpc: rpc, scheduler: s}, request: request}
-	// Either the scheduler or PostgreSQL can supply a timestamp. Bound both clocks around Create.
-	if err := pool.QueryRow(ctx, "SELECT least(clock_timestamp(), $1::timestamptz)", time.Now()).Scan(&f.beforeCreate); err != nil {
-		t.Fatal(err)
-	}
 	id, err := service.Create(ctx, request)
 	if err != nil || id == "" {
 		t.Fatalf("create two-step workflow: id=%q err=%v", id, err)
 	}
-	f.id = id
-	if err := pool.QueryRow(ctx, "SELECT greatest(clock_timestamp(), $1::timestamptz)", time.Now()).Scan(&f.afterCreate); err != nil {
-		t.Fatal(err)
-	}
-	return f
+	return twoStepFixture{service: service, worker: workerEndpoint{rpc: rpc, scheduler: s}, request: request, id: id}
 }
 
 func (f twoStepFixture) terminalResult(t *testing.T, ctx context.Context) workflow.Result {
@@ -142,6 +131,25 @@ func workerEndpoints(t *testing.T, d *pg.Driver) [2]api.WorkerEndpoint {
 		endpoints[i] = workerEndpoint{rpc: client, scheduler: s}
 	}
 	return endpoints
+}
+
+func conditionWorkflow(t *testing.T, ctx context.Context, condition string) (api.Client, api.WorkerEndpoint, string) {
+	t.Helper()
+	d := newClient(t)
+	const textType = "type.googleapis.com/google.protobuf.StringValue"
+	id, err := workflow.NewService(d.Schedulers[0]).Create(ctx, workflow.CreateRequest{
+		Type: "condition", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
+		Input: workflow.ProtoEnvelope{TypeURL: textType}, ResultTaskKey: "second",
+		Tasks: []workflow.TaskDefinition{
+			{Key: "first", Type: "prepare", Version: 1, InputTypeURL: textType},
+			{Key: "second", Type: "publish", Version: 1, InputTypeURL: textType, DependsOn: []string{"first"}, Condition: condition},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpc, _ := connectWorker(t, d.Schedulers[0])
+	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, id
 }
 
 func terminalFailureWorkflow(t *testing.T, ctx context.Context, preparationFailure bool) (api.Client, [2]api.WorkerEndpoint, string) {

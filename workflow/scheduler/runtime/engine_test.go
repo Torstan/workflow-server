@@ -10,6 +10,12 @@ import (
 	"testing"
 )
 
+func TestRunRejectsInvalidPollInterval(t *testing.T) {
+	if err := (&Engine{}).Run(context.Background()); err == nil {
+		t.Fatal("Run accepted a zero poll interval")
+	}
+}
+
 func TestMaintenanceLogLevel(t *testing.T) {
 	running := context.Background()
 	stopped, cancel := context.WithCancel(running)

@@ -65,9 +65,11 @@ func (l *lexer) next() (token, error) {
 		if end < 0 {
 			return token{}, fmt.Errorf("unterminated expression")
 		}
-		x := rest[:end+1]
 		l.i += end + 1
-		return token{tokExpr, x}, nil
+		if end == 2 {
+			return token{tokString, "${}"}, nil
+		}
+		return token{tokExpr, rest[2:end]}, nil
 	}
 	if rest[0] == '"' || rest[0] == '\'' {
 		q := rest[0]
@@ -119,23 +121,45 @@ type parser struct {
 	ctx  resolver.Context
 }
 
-func Evaluate(expression string, ctx resolver.Context) (bool, error) {
+type Expression struct {
+	tokens []token
+}
+
+func Tokenize(expression string) (Expression, error) {
 	if strings.TrimSpace(expression) == "" {
-		return true, nil
+		return Expression{}, nil
 	}
 	l := lexer{s: expression}
 	var toks []token
 	for {
 		t, err := l.next()
 		if err != nil {
-			return false, err
+			return Expression{}, err
 		}
 		toks = append(toks, t)
 		if t.kind == tokEOF {
-			break
+			return Expression{tokens: toks}, nil
 		}
 	}
-	p := parser{toks: toks, ctx: ctx}
+}
+
+func (e Expression) ReferencedTasks() []string {
+	var keys []string
+	for _, t := range e.tokens {
+		if t.kind == tokExpr {
+			if key, _, ok := resolver.SplitPath(t.text); ok && key != "" {
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
+}
+
+func (e Expression) Evaluate(ctx resolver.Context) (bool, error) {
+	if len(e.tokens) == 0 {
+		return true, nil
+	}
+	p := parser{toks: e.tokens, ctx: ctx}
 	v, err := p.parseOr()
 	if err != nil {
 		return false, err
@@ -241,15 +265,7 @@ func (p *parser) parsePrimary() (any, error) {
 		}
 		return v, nil
 	case tokExpr:
-		raw, e := resolver.Resolve(json.RawMessage(strconv.Quote(t.text)), p.ctx)
-		if e != nil {
-			return nil, e
-		}
-		var v any
-		if e = json.Unmarshal(raw, &v); e != nil {
-			return nil, e
-		}
-		return v, nil
+		return resolver.Lookup(t.text, p.ctx)
 	case tokString:
 		return t.text, nil
 	case tokNumber:

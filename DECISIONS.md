@@ -154,3 +154,21 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 隔离运行 `make proto` 后，保留的生成文件逐字节一致。公开契约用例验证了 WorkerScheduler 的三个 RPC 和 `Callback.Report`。[公开协议断言](tests/worker/surface_test.go)
 
 独立复核 `compatibility_review` 核对了 D013 的回调接线与通知契约、D014 的接口退役与重新生成，以及 Scheduler 的创建和回滚行为。代码复核通过。受控 PostgreSQL 用例在基线 `844bc5c` 和当前版本都复现了回收事务取消时的 TCP 写超时日志。最后一次 `make test` 通过，覆盖全仓 Go race 与 vet、真实 PostgreSQL 契约和 Gobra 证明。
+
+## D015 在字段绑定和服务入口报告可恢复错误
+
+**已采纳并实施，2026-12-04。** Protobuf 绑定由 `protodata` 校验字段形状并按目标位宽转换数值。路径中间只允许单值消息，来源可读取列表末端。map 来源、未知枚举编号、超出目标数值范围和没有类型的空消息返回错误。有效标量及已知枚举沿用现有转换。Scheduler 经 [D001](#d001-调度状态由-scheduler-持有) 的事务记录绑定失败，步骤和工作流进入 `FAILED`，其他未完成步骤被取消。如果业务需要 map 范围内的访问或未知枚举透传，再明确路径和转换契约。[Protobuf 绑定](workflow/internal/protodata/protodata.go) · [输入准备](workflow/scheduler/internal/store/postgres.go)
+
+沿用 [D006](#d006-worker-通过-grpc-独占领取步骤) 的收发事件和锁顺序。Pull 与 Heartbeat 在访问存储前确认请求带有传输事件状态。丢弃原请求 context 的拦截器收到 gRPC `Internal`，该次请求没有领取或续期副作用。`Scheduler.Run` 在轮询间隔非正时返回配置错误，沿用 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知) 的 watcher 在间隔非正时记录配置错误并结束运行。Go 调用方继续使用现有签名和配置字段。回退会重新暴露上述 panic 或数值溢出。[worker 接线](workflow/scheduler/worker.go) · [维护循环](workflow/scheduler/runtime/engine.go) · [通知扫描](business/app/completion.go)
+
+新增用例在原实现上复现了 panic 和越界写入，修复后通过。真实 PostgreSQL 的定向回归确认未知枚举和数值溢出提交为失败状态，同一个 Scheduler 随后还能领取输入绑定正确的工作流。Pull 和 Heartbeat 缺少上下文时返回 `Internal`，有效 worker 仍能领取原步骤。`make test` 通过，覆盖 Go race、vet、真实 PostgreSQL 契约和 Gobra。[字段回归](workflow/internal/protodata/protodata_test.go) · [Worker RPC 回归](tests/contract_postgres/pull_send_contract_test.go)
+
+2026-12-04 修订，已采纳并实施。直接按 32 位解析十进制文本会改变有效 `double` 来源在舍入中点的绑定结果，与保留既有转换的要求冲突。`float` 目标恢复按 64 位解析再窄化。有限值窄化为无穷时返回范围错误，合法值仍用 `ValueOfFloat32` 写入，保留动态消息所需的精确类型。舍入中点回归由写入 `1.0000001192092896` 修复为写入 `1`，动态消息写入和越界用例通过。`protodata` 与 Scheduler 相关包通过 race 和 vet。[转换实现](workflow/internal/protodata/protodata.go) · [舍入回归](workflow/internal/protodata/protodata_test.go)
+
+## D016 由条件分词结果确定输出引用
+
+**已采纳并实施，2026-12-04。** Scheduler 复用同一次条件分词来收集输出引用和求值。引号内的 `${...}` 是字符串字面量。原先按子串识别引用，会尝试解码未被引用的空输出，并将可就绪的步骤记为失败。Scheduler 在现有维护事务内批量读取真实引用或输入绑定所需的上游输出。条件引用直接查找 ProtoJSON 视图中的值，沿用比较规则和 [D001](#d001-调度状态由-scheduler-持有) 的失败事务。绑定沿用 [D015](#d015-在字段绑定和服务入口报告可恢复错误) 的 protobuf 字段路径。回退会重新暴露字面量引发的失败，无需迁移持久化的条件或表结构。[条件解析](workflow/internal/condition/condition.go) · [维护事务](workflow/scheduler/internal/store/postgres.go)
+
+两步测试通过公开接口证明串行依赖、并行执行、绑定输入和终态结果。首报期限与独占名额由已有 PostgreSQL 专项用例覆盖。逐列约束应由实际的存储不变量或迁移契约驱动。[两步行为测试](tests/contract_postgres/two_step_workflow_test.go) · [并发名额](tests/contract_postgres/pull_send_contract_test.go) · [首报期限](tests/contract_postgres/pull_crash_test.go)
+
+真实 PostgreSQL 回归中，带引号的字面量用例在基线使下游进入 `FAILED`，修复后进入 `READY` 并可领取。缺少真正引用的输出仍导致失败，正常输出比较仍可就绪。四个两步场景在简化前后均通过。`make test` 通过，覆盖全仓 race、vet、真实 PostgreSQL 契约和 Gobra。[条件回归](tests/contract_postgres/step_condition_test.go)

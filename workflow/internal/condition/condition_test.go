@@ -12,7 +12,11 @@ func TestEvaluate(t *testing.T) {
 		want bool
 	}{{`${workflow.input.enabled}`, true}, {`${tasks.detect.output.lang} == "zh"`, true}, {`${tasks.detect.output.score} >= 0.8 && ${workflow.input.min} == 10`, true}, {`!${workflow.input.enabled}`, false}}
 	for _, c := range cases {
-		got, err := Evaluate(c.e, ctx)
+		expr, err := Tokenize(c.e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := expr.Evaluate(ctx)
 		if err != nil || got != c.want {
 			t.Fatalf("%s got=%v err=%v", c.e, got, err)
 		}

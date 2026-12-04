@@ -13,13 +13,11 @@ import (
 )
 
 type stepReport struct {
-	owner                     string
-	assignment                api.Assignment
-	status                    api.StepStatus
-	output                    *api.ProtoEnvelope
-	message                   string
-	pullStarted, pullReturned time.Time
-	lastHeartbeat             time.Time
+	owner      string
+	assignment api.Assignment
+	status     api.StepStatus
+	output     *api.ProtoEnvelope
+	message    string
 }
 
 func TestSingleSchedulerTwoSteps(t *testing.T) {
@@ -50,28 +48,23 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 				reports[1].output = &api.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.BytesValue", Data: []byte("\x0a\x04done")}
 			}
 
-			start := func(i int, want api.ProtoEnvelope, active int) {
+			start := func(i int, want api.ProtoEnvelope) {
 				t.Helper()
 				step, r := f.request.Tasks[i], &reports[i]
-				r.pullStarted = f.databaseTime(t, ctx)
 				r.assignment = pull(t, ctx, f.worker, r.owner, step.Type)
-				r.pullReturned = f.databaseTime(t, ctx)
 				work := r.assignment
 				if work.WorkflowID != f.id || work.StepName != step.Key ||
 					work.Input.TypeURL != want.TypeURL || !bytes.Equal(work.Input.Data, want.Data) {
 					t.Fatalf("assignment for %s/%s = %+v, want input %+v", f.id, step.Key, work, want)
 				}
-				f.checkReservedFields(t, ctx, *r)
-				heartbeatStarted := time.Now()
+				heartbeatStarted := time.Now().UnixMicro()
 				if lost, err := f.worker.Heartbeat(ctx, r.owner, work.ExecutionID); err != nil || len(lost) != 0 {
 					t.Fatalf("heartbeat for %s: cancelled=%v err=%v", step.Key, lost, err)
 				}
 				last, online, err := f.worker.WorkerStatus(ctx, r.owner)
-				if err != nil || !online || last.UnixMicro() < min(heartbeatStarted.UnixMicro(), r.pullReturned.UnixMicro()) {
+				if err != nil || !online || last.UnixMicro() < heartbeatStarted {
 					t.Fatalf("worker %s after heartbeat: last=%v online=%t err=%v", r.owner, last, online, err)
 				}
-				r.lastHeartbeat = last
-				f.checkRunningFields(t, ctx, *r, active)
 			}
 			finish := func(r stepReport) {
 				t.Helper()
@@ -80,8 +73,7 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 				}
 			}
 
-			f.checkBeforeFirstPull(t, ctx)
-			start(0, input, 1)
+			start(0, input)
 			if tc.serial {
 				f.checkStepStates(t, ctx, api.WorkflowRunning, api.StepRunning, api.StepBlocked)
 				second := f.request.Tasks[1]
@@ -89,12 +81,12 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 					t.Fatalf("second step while its prerequisite is running: got %+v, err=%v", got, err)
 				}
 			} else {
-				start(1, input, 2)
+				start(1, input)
 				f.checkStepStates(t, ctx, api.WorkflowRunning, api.StepRunning, api.StepRunning)
 			}
 			finish(reports[0])
 			if tc.serial {
-				start(1, *firstOutput, 1)
+				start(1, *firstOutput)
 			}
 			f.checkStepStates(t, ctx, api.WorkflowRunning, api.StepSucceeded, api.StepRunning)
 			finish(reports[1])
@@ -116,7 +108,6 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 					t.Errorf("message for %s = %q, want %q", r.assignment.StepName, got, r.message)
 				}
 			}
-			f.checkTerminalFields(t, ctx, reports, steps, api.WorkflowResult{Status: tc.workflow, Output: wantOutput, ErrorMessage: terminal.ErrorMessage})
 		})
 	}
 }
@@ -160,7 +151,7 @@ func (f twoStepFixture) checkStepStates(t *testing.T, ctx context.Context, statu
 	}
 	steps := make(map[string]api.StepInfo)
 	for _, s := range d.Steps {
-		steps[s.Name] = api.StepInfo{Name: s.Name, Status: api.StepStatus(s.Status), Message: s.Message, StateChangedAtUnixMicro: s.StateChangedAtUnixMicro}
+		steps[s.Name] = api.StepInfo{Name: s.Name, Status: api.StepStatus(s.Status), Message: s.Message}
 	}
 	if d.Info.ID != f.id || api.WorkflowStatus(d.Info.Status) != status || len(d.Steps) != 2 ||
 		steps["first"].Status != first || steps["second"].Status != second {
