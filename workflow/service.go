@@ -63,7 +63,7 @@ func NewService(s scheduler.API) Service { return &service{s: s} }
 func (x *service) Create(ctx context.Context, r CreateRequest) (string, error) {
 	ts := make([]scheduler.TaskDefinition, 0, len(r.Tasks))
 	for _, t := range r.Tasks {
-		ts = append(ts, scheduler.TaskDefinition{Key: t.Key, Type: t.Type, Version: t.Version, InputTypeURL: t.InputTypeURL, Bindings: t.Bindings, DependsOn: t.DependsOn, Condition: t.Condition, Priority: t.Priority, MaxAttempts: t.MaxAttempts})
+		ts = append(ts, scheduler.TaskDefinition(t))
 	}
 	return x.s.Create(ctx, scheduler.CreateCommand{Type: r.Type, Version: r.Version, Priority: r.Priority, MaxConcurrency: r.MaxConcurrency, Timeout: r.Timeout, Input: r.Input, Fallback: r.Fallback, ResultTaskKey: r.ResultTaskKey, Tasks: ts})
 }
@@ -83,7 +83,7 @@ func (x *service) Detail(ctx context.Context, id string) (Detail, error) {
 	}
 	o := Detail{Info: Info{ID: d.Workflow.ID, Type: d.Workflow.Type, Version: d.Workflow.Version, Status: d.Workflow.Status, DeadlineAt: d.Workflow.DeadlineAt, ErrorMessage: d.Workflow.ErrorMessage}}
 	for _, s := range d.Steps {
-		o.Steps = append(o.Steps, Step{Name: s.Name, Status: s.Status, Message: s.Message, StateChangedAtUnixMicro: s.StateChangedAtUnixMicro})
+		o.Steps = append(o.Steps, Step(s))
 	}
 	return o, nil
 }

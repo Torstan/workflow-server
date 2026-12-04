@@ -133,16 +133,22 @@ func workerEndpoints(t *testing.T, d *pg.Driver) [2]api.WorkerEndpoint {
 	return endpoints
 }
 
-func conditionWorkflow(t *testing.T, ctx context.Context, condition string) (api.Client, api.WorkerEndpoint, string) {
+func conditionWorkflow(t *testing.T, ctx context.Context, condition, bindingSource string) (api.Client, api.WorkerEndpoint, string) {
 	t.Helper()
 	d := newClient(t)
 	const textType = "type.googleapis.com/google.protobuf.StringValue"
+	second := workflow.TaskDefinition{
+		Key: "second", Type: "publish", Version: 1, InputTypeURL: textType, DependsOn: []string{"first"}, Condition: condition,
+	}
+	if bindingSource != "" {
+		second.Bindings = []workflow.Binding{{Target: "value", Source: bindingSource}}
+	}
 	id, err := workflow.NewService(d.Schedulers[0]).Create(ctx, workflow.CreateRequest{
 		Type: "condition", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
 		Input: workflow.ProtoEnvelope{TypeURL: textType}, ResultTaskKey: "second",
 		Tasks: []workflow.TaskDefinition{
 			{Key: "first", Type: "prepare", Version: 1, InputTypeURL: textType},
-			{Key: "second", Type: "publish", Version: 1, InputTypeURL: textType, DependsOn: []string{"first"}, Condition: condition},
+			second,
 		},
 	})
 	if err != nil {
@@ -150,6 +156,29 @@ func conditionWorkflow(t *testing.T, ctx context.Context, condition string) (api
 	}
 	rpc, _ := connectWorker(t, d.Schedulers[0])
 	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, id
+}
+
+func createDependencyGraph(t *testing.T, ctx context.Context, dependencies [][]int) (api.Client, string, error) {
+	t.Helper()
+	d := newClient(t)
+	const textType = "type.googleapis.com/google.protobuf.StringValue"
+	request := workflow.CreateRequest{
+		Type: "dependency-graph", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
+		Input: workflow.ProtoEnvelope{TypeURL: textType},
+	}
+	for i, prerequisites := range dependencies {
+		step := workflow.TaskDefinition{Key: fmt.Sprintf("step-%d", i), Type: "prepare", Version: 1, InputTypeURL: textType}
+		for _, prerequisite := range prerequisites {
+			step.DependsOn = append(step.DependsOn, fmt.Sprintf("step-%d", prerequisite))
+		}
+		request.Tasks = append(request.Tasks, step)
+	}
+	id, err := workflow.NewService(d.Schedulers[0]).Create(ctx, request)
+	return d, id, err
+}
+
+func isWorkflowNotFound(err error) bool {
+	return errors.Is(err, workflow.ErrWorkflowNotFound)
 }
 
 func terminalFailureWorkflow(t *testing.T, ctx context.Context, preparationFailure bool) (api.Client, [2]api.WorkerEndpoint, string) {

@@ -87,7 +87,7 @@ go run ./cmd/demo/async-client
 | `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID，包括等待结果回执的任务。调度器只返回该批中应取消的 ID。 |
 | `/workflow.worker.WorkerScheduler/ReportResult` | 提交本轮成功输出或失败原因。回执丢失可重报同一内容，下一次授予后旧执行失效。 |
 
-创建工作流时，每个步骤的版本都必须在 1 至 2147483647 之间，与 worker 的 `PullTask` 一致。任一步骤越界，创建会返回包含步骤名和版本的错误，整个 DAG 不入库。
+创建工作流时，每个步骤的版本都必须在 1 至 2147483647 之间，与 worker 的 `PullTask` 一致。任一步骤越界，创建会返回包含步骤名和版本的错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环)
 
 首次领取先在数据库独占任务和工作流名额。非空响应进入 gRPC 本机发送队列且 RPC 成功结束时记 `WAITING`。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。
 
@@ -101,7 +101,7 @@ worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 
 
 ## 工作流状态
 
-- 新步骤以 `BLOCKED` 入库。Scheduler 检查依赖、求值条件并绑定 protobuf 输入。条件为真且绑定成功则进入 `READY`，条件为假则进入 `SKIPPED`。跳过的步骤可以满足下游依赖。条件或字段绑定出错可使步骤进入 `FAILED`。
+- 新步骤以 `BLOCKED` 入库。依赖满足后，Scheduler 先求值条件。条件为假则进入 `SKIPPED`，跳过的步骤可以满足下游依赖。条件为真时才绑定 protobuf 输入，成功后进入 `READY`。条件求值或输入准备出错可使步骤进入 `FAILED`。
 - 主动取消会将工作流及未完成步骤设为 `CANCELLED`。工作流到达总期限时，未完成步骤也会取消，工作流进入 `FAILED` 并返回创建时配置的 fallback。
 - 所有步骤成功或跳过后，Scheduler 先将结果和 `REPORTING` 一起提交，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾。配置了回调地址时，业务层在终态后投递通知。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
 

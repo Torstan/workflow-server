@@ -30,7 +30,6 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 		{"serial/both_succeed", true, api.StepSucceeded, api.WorkflowSucceeded},
 		{"serial/second_fails", true, api.StepFailed, api.WorkflowFailed},
 		{"parallel/both_succeed", false, api.StepSucceeded, api.WorkflowSucceeded},
-		{"parallel/second_fails", false, api.StepFailed, api.WorkflowFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

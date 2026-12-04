@@ -71,7 +71,7 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks [
 			}
 		}
 	}
-	if e = validateAcyclic(ctx, tx, w.ID); e != nil {
+	if e = validateAcyclic(tasks); e != nil {
 		return e
 	}
 	return tx.Commit(ctx)
@@ -88,13 +88,30 @@ func nullbytes(b []byte) any {
 	}
 	return b
 }
-func validateAcyclic(ctx context.Context, tx pgx.Tx, w string) error {
-	var c bool
-	e := tx.QueryRow(ctx, `WITH RECURSIVE walk(node,path,cycle) AS (SELECT d.depends_on_task_id,ARRAY[d.task_id,d.depends_on_task_id],false FROM task_dependency d JOIN task t ON t.id=d.task_id WHERE t.workflow_id=$1 UNION ALL SELECT d.depends_on_task_id,w.path||d.depends_on_task_id,d.depends_on_task_id=ANY(w.path) FROM walk w JOIN task_dependency d ON d.task_id=w.node WHERE NOT w.cycle) SELECT EXISTS(SELECT 1 FROM walk WHERE cycle)`, w).Scan(&c)
-	if e != nil {
-		return e
+
+// validateAcyclic runs after the task keys and dependency edges have been validated.
+func validateAcyclic(tasks []NewTask) error {
+	remaining := make(map[string]int, len(tasks))
+	dependents := make(map[string][]string)
+	ready := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		remaining[task.Key] = len(task.DependsOn)
+		if len(task.DependsOn) == 0 {
+			ready = append(ready, task.Key)
+		}
+		for _, prerequisite := range task.DependsOn {
+			dependents[prerequisite] = append(dependents[prerequisite], task.Key)
+		}
 	}
-	if c {
+	for i := 0; i < len(ready); i++ {
+		for _, dependent := range dependents[ready[i]] {
+			remaining[dependent]--
+			if remaining[dependent] == 0 {
+				ready = append(ready, dependent)
+			}
+		}
+	}
+	if len(ready) != len(tasks) {
 		return errors.New("dependency cycle")
 	}
 	return nil
@@ -123,9 +140,9 @@ func sourceValue(src string, w proto.Message, outs map[string]proto.Message) (an
 	return protodata.Get(m, fields)
 }
 
-// resolveReadyStep evaluates the condition and bindings with only their referenced outputs.
+// resolveReadyStep evaluates the condition before preparing the step input.
 // Invalid conditions and bindings fail this step and its workflow together.
-func resolveReadyStep(cond condition.Expression, inputType string, bindings []model.Binding, workflow model.ProtoEnvelope, outputs map[string]model.ProtoEnvelope) (model.Status, []byte, error) {
+func resolveReadyStep(cond condition.Expression, conditionKeys []string, inputType string, bindings []model.Binding, workflow model.ProtoEnvelope, outputs map[string]model.ProtoEnvelope) (model.Status, []byte, error) {
 	wm, err := protodata.New(workflow)
 	if err != nil {
 		return model.Failed, nil, err
@@ -136,7 +153,11 @@ func resolveReadyStep(cond condition.Expression, inputType string, bindings []mo
 	}
 	messages := make(map[string]proto.Message)
 	values := make(map[string]any)
-	for name, out := range outputs {
+	for _, name := range conditionKeys {
+		out, ok := outputs[name]
+		if !ok || messages[name] != nil {
+			continue
+		}
 		m, err := protodata.New(out)
 		if err != nil {
 			return model.Failed, nil, err
@@ -153,6 +174,16 @@ func resolveReadyStep(cond condition.Expression, inputType string, bindings []mo
 	}
 	if !match {
 		return model.Skipped, nil, nil
+	}
+	for name, out := range outputs {
+		if messages[name] != nil {
+			continue
+		}
+		m, err := protodata.New(out)
+		if err != nil {
+			return model.Failed, nil, err
+		}
+		messages[name] = m
 	}
 	target, err := protodata.Empty(inputType)
 	if err != nil {
@@ -222,11 +253,12 @@ func (s *Postgres) PromoteDependencies(ctx context.Context) error {
 			if cause != nil {
 				cause = fmt.Errorf("condition: %w", cause)
 			} else {
-				outputs, err := readStepOutputs(ctx, tx, wid, expr.ReferencedTasks(), bindings)
+				conditionKeys := expr.ReferencedTasks()
+				outputs, err := readStepOutputs(ctx, tx, wid, conditionKeys, bindings)
 				if err != nil {
 					return err
 				}
-				state, data, cause = resolveReadyStep(expr, inputType, bindings, input, outputs)
+				state, data, cause = resolveReadyStep(expr, conditionKeys, inputType, bindings, input, outputs)
 			}
 			var message any
 			if cause != nil {
@@ -354,9 +386,6 @@ func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) 
 	defer tx.Rollback(ctx)
 	var status model.Status
 	e = tx.QueryRow(ctx, `SELECT status FROM workflow WHERE id=$1 FOR UPDATE`, id).Scan(&status)
-	if errors.Is(e, pgx.ErrNoRows) {
-		return false, e
-	}
 	if e != nil {
 		return false, e
 	}

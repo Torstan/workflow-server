@@ -172,3 +172,15 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 两步测试通过公开接口证明串行依赖、并行执行、绑定输入和终态结果。首报期限与独占名额由已有 PostgreSQL 专项用例覆盖。逐列约束应由实际的存储不变量或迁移契约驱动。[两步行为测试](tests/contract_postgres/two_step_workflow_test.go) · [并发名额](tests/contract_postgres/pull_send_contract_test.go) · [首报期限](tests/contract_postgres/pull_crash_test.go)
 
 真实 PostgreSQL 回归中，带引号的字面量用例在基线使下游进入 `FAILED`，修复后进入 `READY` 并可领取。缺少真正引用的输出仍导致失败，正常输出比较仍可就绪。四个两步场景在简化前后均通过。`make test` 通过，覆盖全仓 race、vet、真实 PostgreSQL 契约和 Gobra。[条件回归](tests/contract_postgres/step_condition_test.go)
+
+**2026-12-04 修订，已采纳并实施。** 依赖满足后，Scheduler 沿用一次批查读取条件和绑定所需的上游输出。条件求值只将自身引用的上游输出转成 ProtoJSON。条件为假时写入 `SKIPPED`。条件为真后才解码仅供绑定使用的输出并准备步骤输入。条件求值失败和需要绑定时的输入准备失败沿用原事务处理。工作流输入校验和持久化格式沿用现有契约。回退会重新暴露条件为假时的绑定解码错误。[步骤准备](workflow/scheduler/internal/store/postgres.go)
+
+PostgreSQL 17.12 和真实 gRPC 的同一用例中，上游成功且没有输出，条件为假的下游由 `FAILED` 改为 `SKIPPED`，工作流最终成功。条件为真时，缺少绑定输出仍使步骤失败，合法输出绑定后由 worker 收到对应字节。[条件回归](tests/contract_postgres/step_condition_test.go)
+
+## D017 创建事务中按提交图校验依赖环
+
+**已采纳并实施，2026-12-04。** 旧版 Scheduler 用递归 SQL 枚举依赖路径查找环。无环的汇合图也可能产生大量路径，使创建事务用尽 PostgreSQL 临时文件预算。Scheduler 继续在同一事务内写入工作流、步骤和依赖边，先由现有步骤校验和数据库约束处理无效键及依赖，再根据本次提交的边按顺序移除入度为零的步骤。未处理完的步骤表示有环，沿用 `dependency cycle` 错误并回滚。校验时间和内存随步骤数与边数线性增长。
+
+将验环放在依赖写入之后，保留未知依赖、重复依赖、自依赖与环同时出现时的错误顺序。依赖边继续用于维护循环推进流程。回退可恢复原 SQL，无需迁移表结构。若允许在创建事务内从提交以外的来源补充依赖边，须重新确定验环使用的图。[调度状态归属 D001](#d001-调度状态由-scheduler-持有) · [建图事务](workflow/scheduler/internal/store/postgres.go) · [建图回归](tests/contract_postgres/create_workflow_test.go)
+
+PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇合图时触及上限。新实现在相同限制下创建成功，查询可见全部步骤。环与未知依赖在改动前后均返回原错误，按返回的工作流 ID 查询均得到工作流不存在。包含本次两项改动的 `make test` 通过。[建图回归](tests/contract_postgres/create_workflow_test.go)

@@ -97,7 +97,7 @@ func (s *Scheduler) Detail(ctx context.Context, id string) (Detail, error) {
 	}
 	d := Detail{Workflow: w}
 	for _, v := range vs {
-		d.Steps = append(d.Steps, Step{Name: v.Name, Status: v.Status, Message: v.Message, StateChangedAtUnixMicro: v.StateChangedAtUnixMicro})
+		d.Steps = append(d.Steps, Step(v))
 	}
 	return d, nil
 }
