@@ -1,5 +1,4 @@
-// Package contract defines configuration for final workflow notifications.
-package contract
+package app
 
 type CallbackKind string
 
@@ -8,6 +7,7 @@ const (
 	CallbackGRPC CallbackKind = "GRPC"
 )
 
+// CallbackSpec configures final-workflow notifications.
 type CallbackSpec struct {
 	Kind     CallbackKind
 	Target   string

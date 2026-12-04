@@ -1,4 +1,4 @@
-package protodata
+package workflow
 
 import (
 	"testing"
@@ -9,11 +9,11 @@ import (
 )
 
 func TestRoundTrip(t *testing.T) {
-	e, err := Marshal(wrapperspb.String("hello"))
+	e, err := MarshalMessage(wrapperspb.String("hello"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := New(e)
+	m, err := NewMessage(e)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-func TestMarshalRequiresMessageType(t *testing.T) {
+func TestMarshalMessageRequiresMessageType(t *testing.T) {
 	const stringType = "type.googleapis.com/google.protobuf.StringValue"
 	var emptyString *wrapperspb.StringValue
 	for _, test := range []struct {
@@ -38,15 +38,15 @@ func TestMarshalRequiresMessageType(t *testing.T) {
 		{"empty_dynamic", dynamicpb.NewMessage(emptyString.ProtoReflect().Descriptor()), stringType},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			envelope, err := Marshal(test.message)
+			envelope, err := MarshalMessage(test.message)
 			if test.wantType == "" {
 				if err == nil {
-					t.Fatalf("Marshal(%T) returned %+v, want a missing type error", test.message, envelope)
+					t.Fatalf("MarshalMessage(%T) returned %+v, want a missing type error", test.message, envelope)
 				}
 				return
 			}
 			if err != nil || envelope.TypeURL != test.wantType || len(envelope.Data) != 0 {
-				t.Fatalf("Marshal(%T) = %+v, %v, want empty %s", test.message, envelope, err, test.wantType)
+				t.Fatalf("MarshalMessage(%T) = %+v, %v, want empty %s", test.message, envelope, err, test.wantType)
 			}
 		})
 	}

@@ -133,6 +133,8 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 **已采纳并实施，2026-12-03。** `workflow` 持有提交载荷和工作流结果的 Go 类型。业务提交直接使用 `workflow.ProtoEnvelope`，通知直接传递 `workflow.Result`，回调配置继续由 `business/contract.CallbackSpec` 表达。独立的业务结果结构会重复维护工作流状态和载荷类型，并要求提交、构建与通知逐层转换。HTTP 投递按 [D004](#d004-业务层按终态投递最终结果) 编码 `Any`，进程内配置的 gRPC 投递使用 gRPC 的消息编码。查询继续读取 [D009](#d009-业务方按工作流-id-查询状态和结果) 的持久化结果。
 
+2026-12-05 修订。[D019](#d019-收敛历史残留包死字段与跨层重复类型) 将 `CallbackKind`、`CallbackSpec` 并入 `business/app`，移除独立的 `business/contract` 包。
+
 这次移除重复的业务 Go 类型，调整 `app.Request.Payload` 的类型以及 `Service.Submission` 和 `Notifier.Send` 的签名。仓内调用方同步迁移。依赖原类型的仓外 Go 调用方可以固定旧版本，或改用 `workflow` 类型和 `CallbackSpec`。保留独立模型的理由应来自实际的业务结果语义，例如回调需要额外的业务数据。若需回退，可从 Git 恢复这些 Go 类型和调用点。
 
 `make test` 通过。回归覆盖 HTTP 通知重试与清理、跨实例查询以及 gRPC 默认和自定义方法收到的 `Any`。示例客户端用例核对提交载荷、类型 URL 和省略的 `request_id` 字段。独立复核 `compatibility_review` 核对 Go 类型迁移、HTTP 和 gRPC 消息及两个 demo 的输入边界，复核通过。仓外 Go 使用情况仍待核对。[通知回归](tests/contract_postgres/workflow_notification_test.go) · [示例客户端用例](cmd/demo/async-client/main_test.go)
@@ -165,7 +167,7 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 2026-12-04 修订，已采纳并实施。直接按 32 位解析十进制文本会改变有效 `double` 来源在舍入中点的绑定结果，与保留既有转换的要求冲突。`float` 目标恢复按 64 位解析再窄化。有限值窄化为无穷时返回范围错误，合法值仍用 `ValueOfFloat32` 写入，保留动态消息所需的精确类型。舍入中点回归由写入 `1.0000001192092896` 修复为写入 `1`，动态消息写入和越界用例通过。`protodata` 与 Scheduler 相关包通过 race 和 vet。[转换实现](workflow/internal/protodata/protodata.go) · [舍入回归](workflow/internal/protodata/protodata_test.go)
 
-2026-12-05 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧字段反射绑定，部分替代本决策中 `protodata.Get`/`Set` 转换契约；服务入口校验与 `Marshal`/`New` 契约继续适用。
+2026-12-05 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧字段反射绑定，部分替代本决策中 `protodata.Get`/`Set` 转换契约；服务入口校验与 `Marshal`/`New` 契约继续适用。同日 [D019](#d019-收敛历史残留包死字段与跨层重复类型) 将 `protodata.Marshal`/`New` 直接内联进 [protobuf.go](workflow/protobuf.go)。
 
 ## D016 由条件分词结果确定输出引用
 
@@ -199,3 +201,16 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 - **回退成本与重审条件**：改动覆盖 `worker.proto`、`schema.sql`、公开 Go API、Scheduler 存储与测试夹具；上线前可通过版本控制回退，上线后需协调两端协议与表结构迁移。若未来出现以下需求，重新评估扩展：(1) 多步子链（如 `A1 -> A2 -> C(ALL_SETTLED)`）需要整条分支容错；(2) 同一 Worker handler 需跨不同 DAG 复用且无法统一上游 `step_key`（可增加纯字符串别名映射）；(3) 单步需要跨超大载荷传输（应改为外部存储传引用）；(4) 确实需要在调度侧零派发跳过步骤。[Worker 协议](proto/workflow/worker/worker.proto) · [数据库结构](schema.sql) · [依赖推进](workflow/scheduler/internal/store/postgres.go) · [领取与结算](workflow/scheduler/internal/store/pull.go)
 
 协议契约用例 `TestAssignedTaskAndStepOutcomeFields` 在修改 `.proto` 前按预期失败，重新生成协议并完成实现后通过。真实 PostgreSQL 契约测试验证了未注册业务 Protobuf 类型的完整合并（`ALL_SUCCEEDED`）、失败快速终止、`ALL_SETTLED` 降级合并（失败不取消兄弟步骤、并发名额归还、失败回执幂等与冲突重报、双分支全失败终止工作流、混合下游 fail-fast）及非法 `JoinPolicy` 拒绝。全仓 `make test`（Gobra 0 errors、Go race/vet、真实 PostgreSQL 契约测试及 0 ERROR 日志门禁）通过；独立只读复核针对 `ClaimTask` 依赖读取合并进同批 `pgx.Batch` 与失败释放预留提出修复建议并已完成复核。[协议断言](tests/worker/surface_test.go) · [汇聚与降级契约](tests/contract_postgres/merge_and_settled_test.go)
+
+## D019 收敛历史残留包、死字段与跨层重复类型
+
+**已采纳并实施，2026-12-05。** [D010](#d010-scheduler-在数据库内结束-reporting)、[D012](#d012-业务层复用工作流载荷与结果)、[D014](#d014-退役未接线的-workflowapi-协议与-reporter-配置)、[D015](#d015-在字段绑定和服务入口报告可恢复错误) 与 [D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 陆续收敛引擎后，仓内仍残留若干仅剩单一薄封装的包、跨层重复定义及无运行时消费的历史字段。系统尚未上线，为降低认知与同步维护成本：
+
+- **消除薄中转包与假公开入口**：将 `workflow/internal/protodata` 内联回 [workflow/protobuf.go](workflow/protobuf.go)；将 `workflow/scheduler/runtime` 合并入 `workflow/scheduler/maintenance.go`（直接导出 `scheduler.RunConfig` 与 `(*Scheduler).Run`），并取消导出不可外部构造的 `scheduler.New(*store.Postgres)`，保留 `scheduler.NewPostgres`。
+- **消除三层重复 DTO 与多余列读取**：在 [workflow/internal/model/model.go](workflow/internal/model/model.go) 集中定义 `TaskDefinition` 与 `Step`，由 `workflow` 和 `scheduler` 以 type alias 暴露并删除 `store.StepView` 及逐层拷贝循环；移除未使用的 `model.Workflow.RunningTasks`，收窄 `workflowQuery` 为仅读取 `Get` / `GetResult` / `Detail` 实际消费的 8 列。
+- **清理死字段、不可达状态、微型包与测试边界倒置**：从 `httpSubmit`、`app.Request`、`workflow.CreateRequest`、`tests/contract.SubmitRequest` 移除跨四层静默丢弃的 `RequestID`（HTTP JSON 仍默认忽略未声明字段）；从 [proto/demo/demo.proto](proto/demo/demo.proto) 移除零引用的 `FormatInput` 并重新生成 `gen/demo`；从 Go 与 [schema.sql](schema.sql) 移除不可达状态 `PENDING`；将 16 行的 `business/contract` 并入 [business/app/callback.go](business/app/callback.go)；将仅服务于契约夹具的 PostgreSQL 测试驱动迁至 `tests/internal/postgres`，解除 `workflow/` 对 `tests/contract` 的反向依赖；删除三个历史空目录。
+- **局部健壮性修复**：`CompletionWatcher` 统一 `Log == nil` 时的 `slog.Default()` 兜底；`demo.Builder.Build` 改为与 `AsyncBuilder` 一致透传 `r.Payload` 并检查 `MarshalMessage` 错误。
+- **替代方案与暂留边界**：曾评估一并移除单实现接口 `scheduler.API` 与生产零调用的 `workflow.Service.Get`，当前暂保留这两个公开契约不变，仅用别名消除内部拷贝；曾评估保留 `RequestID`、`workflow/scheduler/runtime` 或 `business/contract` 以维持源码级向后兼容，但当前系统未上线且死字段易误导幂等语义，优先清理。
+- **回退成本与重审条件**：改动只涉及 Go 源码包路径/类型与未上线的演示 proto 及 `schema.sql` 约束，上线前可通过版本控制回退。若未来出现以下需求，再重新引入对应边界：(1) 业务接入需要幂等键（重新设计持久化 `request_id` 唯一约束与冲突语义）；(2) 多状态创建流或独立回调契约包被多业务域共享；(3) `scheduler.API` 确认无多实现需求时再评估收口。
+
+`CompletionWatcher` 空 logger 回归用例先确认修复前 panic、修复后通过。`make proto` 仅更新 `gen/demo/demo.pb.go`；`tests/contract` 与 `tests/contract_postgres` 的三份共享契约文件逐字一致；全仓 `make test`（Gobra `0 errors`、`go vet`、全仓 `go test -race -count=1`、Docker PostgreSQL 17 契约测试及 0 `ERROR` 日志门禁）通过；`architecture.html` 经本地静态服务与浏览器核验全部 SVG 与链接渲染无重叠。独立只读审查（`76fa2e99-377e-4f4f-993a-72653860483a`）核对了改动边界、依赖方向、契约一致性与 `workflowQuery` 窄化安全性，未发现 P0–P3 缺陷。[Protobuf 入口](workflow/protobuf.go) · [维护循环](workflow/scheduler/maintenance.go) · [回调配置](business/app/callback.go)

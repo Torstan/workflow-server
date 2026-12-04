@@ -54,10 +54,10 @@ go run ./cmd/demo/pull-worker -scheduler scheduler.example.internal:9090 -slots 
 ```bash
 curl -i http://127.0.0.1:8080/v1/submit \
   -H 'Content-Type: application/json' \
-  -d '{"request_id":"example-1","type":"demo.process","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":"CgVoZWxsbw=="}'
+  -d '{"type":"demo.process","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":"CgVoZWxsbw=="}'
 ```
 
-后端完成建图事务后返回 HTTP 202，正文形如 `{"WorkflowID":"…","Status":"SUBMITTED"}`。`request_id` 当前仅作业务标识。业务方持久保存返回的 `WorkflowID`，用它向任一连接同一 PostgreSQL 的后端定期查询。
+后端完成建图事务后返回 HTTP 202，正文形如 `{"WorkflowID":"…","Status":"SUBMITTED"}`。业务方持久保存返回的 `WorkflowID`，用它向任一连接同一 PostgreSQL 的后端定期查询。
 
 ```bash
 curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 
-	"workflowmvp/business/contract"
 	"workflowmvp/workflow"
 )
 
@@ -14,7 +13,6 @@ type HTTPServer struct {
 	App *Service
 }
 type httpSubmit struct {
-	RequestID   string `json:"request_id"`
 	Type        string `json:"type"`
 	TypeURL     string `json:"type_url"`
 	Payload     []byte `json:"payload"`
@@ -46,10 +44,9 @@ func (s *HTTPServer) Handler() http.Handler {
 			return
 		}
 		a, err := s.App.Submit(r.Context(), Request{
-			RequestID: q.RequestID,
-			Type:      q.Type,
-			Payload:   workflow.ProtoEnvelope{TypeURL: q.TypeURL, Data: q.Payload},
-			Callback:  contract.CallbackSpec{Kind: contract.CallbackHTTP, Target: q.CallbackURL},
+			Type:     q.Type,
+			Payload:  workflow.ProtoEnvelope{TypeURL: q.TypeURL, Data: q.Payload},
+			Callback: CallbackSpec{Kind: CallbackHTTP, Target: q.CallbackURL},
 		})
 		if err != nil {
 			http.Error(w, err.Error(), 400)

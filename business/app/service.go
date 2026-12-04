@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync"
 
-	"workflowmvp/business/contract"
 	"workflowmvp/workflow"
 )
 
@@ -14,14 +13,13 @@ type Service struct {
 	Workflow    workflow.Service
 	mu          sync.RWMutex
 	builders    map[string]Builder
-	submissions map[string]contract.CallbackSpec
+	submissions map[string]CallbackSpec
 }
 
 type Request struct {
-	RequestID string
-	Type      string
-	Payload   workflow.ProtoEnvelope
-	Callback  contract.CallbackSpec
+	Type     string
+	Payload  workflow.ProtoEnvelope
+	Callback CallbackSpec
 }
 type Accepted struct {
 	WorkflowID string
@@ -32,7 +30,7 @@ type Builder interface {
 }
 
 func New(w workflow.Service) *Service {
-	return &Service{Workflow: w, builders: map[string]Builder{}, submissions: map[string]contract.CallbackSpec{}}
+	return &Service{Workflow: w, builders: map[string]Builder{}, submissions: map[string]CallbackSpec{}}
 }
 func (s *Service) Register(requestType string, b Builder) {
 	s.mu.Lock()
@@ -63,7 +61,7 @@ func (s *Service) Submit(ctx context.Context, r Request) (Accepted, error) {
 }
 
 // Submission returns the callback configuration registered for the workflow.
-func (s *Service) Submission(id string) (contract.CallbackSpec, bool) {
+func (s *Service) Submission(id string) (CallbackSpec, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	callback, ok := s.submissions[id]

@@ -51,15 +51,14 @@
 | 位置 | 职责与约束 |
 | --- | --- |
 | `cmd/app`、`cmd/demo/async-client`、`cmd/demo/pull-worker` | 后端组装入口、演示提交／接收最终通知的客户端与示例工作进程。 |
-| `business/app`、`business/demo` | 业务提交、DAG 构建、状态查询与最终结果通知，通过公开 workflow API 使用引擎。 |
-| `business/contract` | 终态通知的回调配置。 |
+| `business/app`、`business/demo` | 业务提交、DAG 构建、状态查询、回调配置与最终结果通知，通过公开 workflow API 使用引擎。 |
 | `workflow` | 面向业务的 Workflow／Step API、公开类型和 protobuf 辅助入口。 |
 | `workflow/scheduler`、`workflow/scheduler/internal/store` | 工作流创建、查询、取消、期限和依赖推进、worker gRPC 协议与 PostgreSQL 所有权事务。 |
 | `workflow/worker` | worker SDK 的本地槽位、独立心跳、handler 取消与结果重报。 |
-| `workflow/internal` | 引擎私有模型与 protobuf 信封编解码辅助（`Marshal`/`New`）。 |
+| `workflow/internal` | 引擎私有模型。 |
 | `proto`、`gen` | 协议声明及生成代码。修改 `.proto` 后运行 `make proto`。 |
 | `tests/contract`、`tests/contract_postgres`、`tests/worker` | 工作流行为契约、真实 PostgreSQL 的相同断言，以及公开 protobuf 契约。[跨实例查询验证](README.md#跨实例查询验证) |
-| `tests/internal`、`workflow/integration/postgres`、`tests/scripts` | 契约验证用的内存参考实现、PG 驱动和测试运行设施。 |
+| `tests/internal`、`tests/scripts` | 契约验证用的内存参考实现、PG 驱动和测试运行设施。 |
 | `schema.sql` | 首次建库的运行时数据库结构。 |
 
 ## 必须遵守的设计契约

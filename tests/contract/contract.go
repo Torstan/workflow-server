@@ -48,8 +48,8 @@ type WorkflowResult struct {
 	ErrorMessage string
 }
 type SubmitRequest struct {
-	RequestID, RequestType string
-	Payload                ProtoEnvelope
+	RequestType string
+	Payload     ProtoEnvelope
 }
 type SubmitResponse struct {
 	WorkflowID string

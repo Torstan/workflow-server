@@ -1,4 +1,4 @@
-package engine
+package scheduler
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 )
 
 func TestRunRejectsInvalidPollInterval(t *testing.T) {
-	if err := (&Engine{}).Run(context.Background()); err == nil {
+	if err := (&Scheduler{}).Run(context.Background(), RunConfig{}); err == nil {
 		t.Fatal("Run accepted a zero poll interval")
 	}
 }
@@ -36,8 +36,8 @@ func TestMaintenanceLogLevel(t *testing.T) {
 		{"database failure during shutdown", stopped, fmt.Errorf("connect: %w", errors.Join(canceledQuery, dbFailure)), slog.LevelError},
 	} {
 		var output bytes.Buffer
-		e := Engine{Log: slog.New(slog.NewTextHandler(&output, nil))}
-		e.logMaintenanceError(tc.ctx, "claim reports", tc.err)
+		log := slog.New(slog.NewTextHandler(&output, nil))
+		logMaintenanceError(log, tc.ctx, "claim reports", tc.err)
 		if !strings.Contains(output.String(), "level="+tc.want.String()+" ") {
 			t.Errorf("%s: want level %s, got %s", tc.name, tc.want, output.String())
 		}

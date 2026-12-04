@@ -50,7 +50,7 @@ func (d *Driver) Close() error {
 
 func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitResponse, error) {
 	def := workflow.CreateRequest{
-		RequestID: q.RequestID, Type: q.RequestType, Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
+		Type: q.RequestType, Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
 		Input:    workflow.ProtoEnvelope{TypeURL: q.Payload.TypeURL, Data: q.Payload.Data},
 		Fallback: workflow.ProtoEnvelope{TypeURL: "fallback", Data: []byte("fallback")},
 	}
@@ -114,7 +114,7 @@ func (d *Driver) Cancel(ctx context.Context, id string) error {
 }
 
 func status(s workflow.Status) api.WorkflowStatus {
-	if s == workflow.Pending || s == workflow.Reporting {
+	if s == workflow.Reporting {
 		return api.WorkflowRunning
 	}
 	return api.WorkflowStatus(s)

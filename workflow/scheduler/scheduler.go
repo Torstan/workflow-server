@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"time"
 
@@ -15,16 +14,11 @@ import (
 
 	"workflowmvp/workflow/internal/model"
 	"workflowmvp/workflow/scheduler/internal/store"
-	"workflowmvp/workflow/scheduler/runtime"
 )
 
-type TaskDefinition struct {
-	Key, Type             string
-	Version               int
-	DependsOn             []string
-	JoinPolicy            model.JoinPolicy
-	Priority, MaxAttempts int
-}
+type TaskDefinition = model.TaskDefinition
+type Step = model.Step
+
 type CreateCommand struct {
 	Type                              string
 	Version, Priority, MaxConcurrency int
@@ -32,13 +26,6 @@ type CreateCommand struct {
 	Input, Fallback                   model.ProtoEnvelope
 	ResultTaskKey                     string
 	Tasks                             []TaskDefinition
-}
-type Step struct {
-	Name    string
-	Status  model.Status
-	Message string
-	// StateChangedAtUnixMicro is when the step last entered its current status.
-	StateChangedAtUnixMicro int64
 }
 type Detail struct {
 	Workflow model.Workflow
@@ -54,8 +41,6 @@ type API interface {
 var ErrWorkflowNotFound = errors.New("workflow not found")
 
 type Scheduler struct{ repo *store.Postgres }
-
-func New(repo *store.Postgres) *Scheduler { return &Scheduler{repo: repo} }
 
 func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error) {
 	if c.Timeout <= 0 {
@@ -99,11 +84,7 @@ func (s *Scheduler) Detail(ctx context.Context, id string) (Detail, error) {
 	if e != nil {
 		return Detail{}, e
 	}
-	d := Detail{Workflow: w}
-	for _, v := range vs {
-		d.Steps = append(d.Steps, Step(v))
-	}
-	return d, nil
+	return Detail{Workflow: w, Steps: vs}, nil
 }
 func (s *Scheduler) Cancel(ctx context.Context, id string) (bool, error) {
 	return s.repo.CancelWorkflow(ctx, id)
@@ -116,11 +97,4 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func NewPostgres(db *pgxpool.Pool) *Scheduler { return New(&store.Postgres{DB: db}) }
-
-type RunConfig = engine.Config
-
-func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
-	eng := &engine.Engine{Store: s.repo, Log: slog.Default(), Config: c}
-	return eng.Run(ctx)
-}
+func NewPostgres(db *pgxpool.Pool) *Scheduler { return &Scheduler{repo: &store.Postgres{DB: db}} }

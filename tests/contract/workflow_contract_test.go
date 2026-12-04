@@ -112,7 +112,7 @@ func cancellationOrDeadlineResult(t *testing.T, ctx context.Context, c api.Clien
 
 func submit(t *testing.T, ctx context.Context, c api.Client, kind string) string {
 	t.Helper()
-	r, err := c.Submit(ctx, api.SubmitRequest{RequestID: kind, RequestType: kind,
+	r, err := c.Submit(ctx, api.SubmitRequest{RequestType: kind,
 		Payload: api.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"}})
 	if err != nil || r.WorkflowID == "" || r.Status != api.WorkflowSubmitted {
 		t.Fatalf("submit %s returned %+v, err=%v", kind, r, err)

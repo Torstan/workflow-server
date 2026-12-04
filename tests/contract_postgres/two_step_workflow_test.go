@@ -97,12 +97,24 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 			f.checkStepStates(t, ctx, api.WorkflowRunning, api.StepSucceeded, api.StepRunning)
 			finish(reports[1])
 
-			terminal := f.terminalResult(t, ctx)
+			var terminal api.WorkflowResult
+			eventually(t, func() bool {
+				r, err := f.service.GetResult(ctx, f.id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				terminal = api.WorkflowResult{
+					Status:       api.WorkflowStatus(r.Status),
+					Output:       api.ProtoEnvelope{TypeURL: r.Output.TypeURL, Data: r.Output.Data},
+					ErrorMessage: r.ErrorMessage,
+				}
+				return terminal.Status == api.WorkflowSucceeded || terminal.Status == api.WorkflowFailed || terminal.Status == api.WorkflowCancelled
+			})
 			var wantOutput api.ProtoEnvelope
 			if reports[1].output != nil {
 				wantOutput = *reports[1].output
 			}
-			if api.WorkflowStatus(terminal.Status) != tc.workflow || terminal.Output.TypeURL != wantOutput.TypeURL || !bytes.Equal(terminal.Output.Data, wantOutput.Data) {
+			if terminal.Status != tc.workflow || terminal.Output.TypeURL != wantOutput.TypeURL || !bytes.Equal(terminal.Output.Data, wantOutput.Data) {
 				t.Fatalf("terminal result = %+v, want %s with output %+v", terminal, tc.workflow, wantOutput)
 			}
 			if (terminal.ErrorMessage != "") != (tc.workflow == api.WorkflowFailed) {
@@ -121,8 +133,9 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 func TestCreateRejectsUnpullableStepVersion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	f := newTwoStepWorkflow(t, ctx, false)
-	step := &f.request.Tasks[1]
+	service, worker := newSingleScheduler(t, ctx)
+	request := twoStepRequest(false)
+	step := &request.Tasks[1]
 	invalid := []int{0, -1}
 	if strconv.IntSize > 32 {
 		maxVersion := int(math.MaxInt32)
@@ -130,18 +143,18 @@ func TestCreateRejectsUnpullableStepVersion(t *testing.T) {
 	}
 	for _, version := range invalid {
 		step.Version = version
-		id, err := f.service.Create(ctx, f.request)
+		id, err := service.Create(ctx, request)
 		if id != "" || err == nil || !strings.Contains(err.Error(), step.Key) || !strings.Contains(err.Error(), strconv.Itoa(version)) {
 			t.Errorf("create with %s version %d: got id=%q err=%v, want empty ID and error identifying the step and version", step.Key, version, id, err)
 		}
 	}
 	step.Version = math.MaxInt32
-	id, err := f.service.Create(ctx, f.request)
+	id, err := service.Create(ctx, request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, func() bool {
-		work, err := f.worker.Pull(ctx, "B", step.Type, math.MaxInt32)
+		work, err := worker.Pull(ctx, "B", step.Type, math.MaxInt32)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -50,7 +50,7 @@ func TestWorkflowQueryAfterHTTPReplacement(t *testing.T) {
 	defer cancel()
 
 	first := startHTTP(0)
-	body := strings.NewReader(`{"request_id":"polling","type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":"CgVoZWxsbw=="}`)
+	body := strings.NewReader(`{"type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":"CgVoZWxsbw=="}`)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, first.URL+"/v1/submit", body)
 	if err != nil {
 		t.Fatal(err)

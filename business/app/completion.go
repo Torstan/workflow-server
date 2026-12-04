@@ -21,13 +21,16 @@ func NewCompletionWatcher(a *Service, n *Notifier) *CompletionWatcher {
 	return &CompletionWatcher{App: a, Notifier: n, Interval: time.Second, Log: slog.Default()}
 }
 
+func (w *CompletionWatcher) logger() *slog.Logger {
+	if w.Log != nil {
+		return w.Log
+	}
+	return slog.Default()
+}
+
 func (w *CompletionWatcher) Run(ctx context.Context) {
 	if w.Interval <= 0 {
-		logger := w.Log
-		if logger == nil {
-			logger = slog.Default()
-		}
-		logger.ErrorContext(ctx, "completion watcher interval must be positive", "interval", w.Interval)
+		w.logger().ErrorContext(ctx, "completion watcher interval must be positive", "interval", w.Interval)
 		return
 	}
 	t := time.NewTicker(w.Interval)
@@ -58,7 +61,7 @@ func (w *CompletionWatcher) scan(ctx context.Context) {
 		err = w.Notifier.Send(nctx, callback, id, res)
 		cancel()
 		if err != nil {
-			w.Log.Error("notify client", "workflow_id", id, "err", err)
+			w.logger().Error("notify client", "workflow_id", id, "err", err)
 			continue
 		}
 		w.App.Forget(id)

@@ -11,19 +11,12 @@ import (
 var ErrWorkflowNotFound = scheduler.ErrWorkflowNotFound
 
 type CreateRequest struct {
-	RequestID, Type                   string
+	Type                              string
 	Version, Priority, MaxConcurrency int
 	Timeout                           time.Duration
 	Input, Fallback                   ProtoEnvelope
 	ResultTaskKey                     string
 	Tasks                             []TaskDefinition
-}
-type TaskDefinition struct {
-	Key, Type             string
-	Version               int
-	DependsOn             []string
-	JoinPolicy            JoinPolicy
-	Priority, MaxAttempts int
 }
 type Info struct {
 	ID, Type     string
@@ -36,13 +29,6 @@ type Result struct {
 	Status       Status
 	Output       ProtoEnvelope
 	ErrorMessage string
-}
-type Step struct {
-	Name    string
-	Status  Status
-	Message string
-	// StateChangedAtUnixMicro is when the step last entered its current status.
-	StateChangedAtUnixMicro int64
 }
 type Detail struct {
 	Info  Info
@@ -59,11 +45,7 @@ type service struct{ s scheduler.API }
 
 func NewService(s scheduler.API) Service { return &service{s: s} }
 func (x *service) Create(ctx context.Context, r CreateRequest) (string, error) {
-	ts := make([]scheduler.TaskDefinition, 0, len(r.Tasks))
-	for _, t := range r.Tasks {
-		ts = append(ts, scheduler.TaskDefinition(t))
-	}
-	return x.s.Create(ctx, scheduler.CreateCommand{Type: r.Type, Version: r.Version, Priority: r.Priority, MaxConcurrency: r.MaxConcurrency, Timeout: r.Timeout, Input: r.Input, Fallback: r.Fallback, ResultTaskKey: r.ResultTaskKey, Tasks: ts})
+	return x.s.Create(ctx, scheduler.CreateCommand{Type: r.Type, Version: r.Version, Priority: r.Priority, MaxConcurrency: r.MaxConcurrency, Timeout: r.Timeout, Input: r.Input, Fallback: r.Fallback, ResultTaskKey: r.ResultTaskKey, Tasks: r.Tasks})
 }
 func (x *service) Get(ctx context.Context, id string) (Info, error) {
 	w, e := x.s.Get(ctx, id)
@@ -79,9 +61,8 @@ func (x *service) Detail(ctx context.Context, id string) (Detail, error) {
 	if e != nil {
 		return Detail{}, e
 	}
-	o := Detail{Info: Info{ID: d.Workflow.ID, Type: d.Workflow.Type, Version: d.Workflow.Version, Status: d.Workflow.Status, DeadlineAt: d.Workflow.DeadlineAt, ErrorMessage: d.Workflow.ErrorMessage}}
-	for _, s := range d.Steps {
-		o.Steps = append(o.Steps, Step(s))
-	}
-	return o, nil
+	return Detail{
+		Info:  Info{ID: d.Workflow.ID, Type: d.Workflow.Type, Version: d.Workflow.Version, Status: d.Workflow.Status, DeadlineAt: d.Workflow.DeadlineAt, ErrorMessage: d.Workflow.ErrorMessage},
+		Steps: d.Steps,
+	}, nil
 }

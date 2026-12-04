@@ -223,7 +223,7 @@
         <a class="node" href="#scheduler" aria-label="后台维护，查看依赖与期限">
           <rect x="120" y="401" width="220" height="48" rx="4"/>
           <text class="node-title" x="136" y="421">维护循环</text>
-          <text class="sub mono" x="136" y="442">runtime.Engine</text>
+          <text class="sub mono" x="136" y="442">Scheduler.Run</text>
         </a>
         <a class="node core" href="#scheduler" aria-label="Scheduler，查看状态与调度">
           <rect x="392" y="401" width="276" height="48" rx="4"/>
@@ -357,7 +357,7 @@
 
 <section id="scheduler" tabindex="-1">
   <h2>Scheduler 拥有步骤状态和数据库事务</h2>
-  <p><code>Scheduler.Run</code> 启动模块内的 <code>runtime.Engine</code>。请求入口和维护循环调用同一个私有 Postgres Store，由 Store 持有数据库事务和锁。每轮维护先处理工作流总期限，再回收到期执行、推进依赖并汇总结果。同一个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。业务方可在等待期间查询或取消工作流。</p>
+  <p><code>Scheduler.Run</code> 在 <code>workflow/scheduler</code> 内运行周期维护循环。请求入口和维护循环调用同一个私有 Postgres Store，由 Store 持有数据库事务和锁。每轮维护先处理工作流总期限，再回收到期执行、推进依赖并汇总结果。同一个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。业务方可在等待期间查询或取消工作流。</p>
   <figure>
     <div class="stage" tabindex="0" aria-label="当前可发生的步骤状态转换，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 196" role="img" aria-labelledby="state-title" xmlns="http://www.w3.org/2000/svg">
@@ -397,7 +397,7 @@
       </tbody>
     </table>
   </div>
-  <p class="refs"><a href="workflow/scheduler/scheduler.go">Scheduler.Run</a><a href="workflow/scheduler/runtime/engine.go">Engine.Run</a><a href="workflow/scheduler/internal/store/postgres.go">Postgres Store</a><a href="schema.sql">数据库结构</a><a href="DECISIONS.md#d001-调度状态由-scheduler-持有">状态归属决策</a><a href="DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发">回收决策 D008</a></p>
+  <p class="refs"><a href="workflow/scheduler/scheduler.go">Scheduler.Run</a><a href="workflow/scheduler/maintenance.go">维护循环</a><a href="workflow/scheduler/internal/store/postgres.go">Postgres Store</a><a href="schema.sql">数据库结构</a><a href="DECISIONS.md#d001-调度状态由-scheduler-持有">状态归属决策</a><a href="DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发">回收决策 D008</a></p>
 </section>
 
 <section id="worker" tabindex="-1">
@@ -503,14 +503,14 @@
     <figcaption><span class="fig">图 5</span>扫描读到 <code>SUCCEEDED</code>、<code>FAILED</code> 或 <code>CANCELLED</code> 后才投递。HTTP 请求携带二进制 <code>Any</code>、<code>X-Workflow-ID</code> 和 <code>X-Workflow-Status</code>。投递失败时保留登记，留待后续扫描重试。后端重启会丢失内存中的待通知登记。</figcaption>
   </figure>
   <p class="lead">嵌入 Go 业务服务时，可通过进程内 <code>CallbackSpec</code> 选择兼容用的 gRPC 回调，要求 <code>Insecure=true</code>。默认方法 <code>/workflow.worker.Callback/Report</code> 已在 proto 中标为弃用。<a href="proto/workflow/worker/worker.proto">业务结果通知 RPC</a></p>
-  <p class="refs"><a href="business/app/http.go">提交路由</a><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/contract/callback.go">CallbackSpec</a><a href="DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知">通知归属决策 D013</a></p>
+  <p class="refs"><a href="business/app/http.go">提交路由</a><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/app/callback.go">CallbackSpec</a><a href="DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知">通知归属决策 D013</a></p>
 </section>
 
 <section id="sources" tabindex="-1">
   <h2>源码、契约与运行边界</h2>
   <ul class="source-list">
     <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">旧工作流声明退役决策 D014</a></li>
-    <li>worker 领取、心跳、重试与回收的决策记录于 D006。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="README.md">工作流运行与配置</a></li>
+    <li>worker 领取、心跳、重试与回收的决策记录于 D006，近期包与类型收敛见 D019。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="DECISIONS.md#d019-收敛历史残留包死字段与跨层重复类型">收敛决策 D019</a> · <a href="README.md">工作流运行与配置</a></li>
     <li>仓库用独立契约验证网络协议和调度行为。PostgreSQL 契约测试的两个 Scheduler 实例属于测试接线。 <a href="tests/worker/surface_test.go">公开协议断言</a> · <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
     <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/submit</code> 向 A 提交，随后关闭 A 的 HTTP 入口。用例通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对结果字节。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/contract_postgres/workflow_query_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>
   </ul>

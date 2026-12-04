@@ -43,14 +43,10 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks [
 			return fmt.Errorf("duplicate task key %s", t.Key)
 		}
 		ids[t.Key] = t.ID
-		joinPolicy := t.JoinPolicy
-		if joinPolicy == "" {
-			joinPolicy = model.JoinPolicyAllSucceeded
-		}
 		_, e = tx.Exec(ctx, `INSERT INTO task(
 			id,workflow_id,task_key,task_type,task_version,status,join_policy,priority,max_attempts
 		) VALUES($1,$2,$3,$4,$5,'BLOCKED',$6,$7,$8)`,
-			t.ID, w.ID, t.Key, t.Type, t.Version, joinPolicy, t.Priority, t.MaxAttempts)
+			t.ID, w.ID, t.Key, t.Type, t.Version, t.JoinPolicy, t.Priority, t.MaxAttempts)
 		if e != nil {
 			return e
 		}
@@ -199,9 +195,8 @@ func (s *Postgres) CompleteReportingWorkflows(ctx context.Context, limit int) er
 	return err
 }
 
-const workflowQuery = `SELECT id,workflow_type,workflow_version,priority,max_concurrency,status,
-		input_type_url,input_data,COALESCE(result_task_key,''),result_type_url,result_data,fallback_type_url,fallback_data,
-		deadline_at,COALESCE(error_message,'')
+const workflowQuery = `SELECT id,workflow_type,workflow_version,status,
+		result_type_url,result_data,deadline_at,COALESCE(error_message,'')
 		FROM workflow WHERE id=$1`
 
 func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, error) {
@@ -210,22 +205,17 @@ func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, 
 
 func scanWorkflow(row pgx.Row) (model.Workflow, error) {
 	var w model.Workflow
-	var resultType, fallbackType *string
-	var resultData, fallbackData []byte
+	var resultType *string
+	var resultData []byte
 	e := row.Scan(
-		&w.ID, &w.Type, &w.Version, &w.Priority, &w.MaxConcurrency, &w.Status,
-		&w.Input.TypeURL, &w.Input.Data, &w.ResultTaskKey, &resultType, &resultData, &fallbackType, &fallbackData,
-		&w.DeadlineAt, &w.ErrorMessage)
+		&w.ID, &w.Type, &w.Version, &w.Status,
+		&resultType, &resultData, &w.DeadlineAt, &w.ErrorMessage)
 	if e != nil {
 		return model.Workflow{}, e
 	}
 	if resultType != nil {
 		w.Result.TypeURL = *resultType
 		w.Result.Data = resultData
-	}
-	if fallbackType != nil {
-		w.Fallback.TypeURL = *fallbackType
-		w.Fallback.Data = fallbackData
 	}
 	return w, nil
 }
@@ -256,18 +246,11 @@ func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) 
 	return true, tx.Commit(ctx)
 }
 
-type StepView struct {
-	Name                    string
-	Status                  model.Status
-	Message                 string
-	StateChangedAtUnixMicro int64
-}
-
 // WorkflowDetail reads both portions of the public detail from one snapshot:
 // concurrent terminal transitions may change the workflow and several steps.
-func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflow, []StepView, error) {
+func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflow, []model.Step, error) {
 	var w model.Workflow
-	var steps []StepView
+	var steps []model.Step
 	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 	err := pgx.BeginTxFunc(ctx, s.DB, opts, func(tx pgx.Tx) error {
 		var err error
@@ -280,7 +263,7 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflo
 		if err != nil {
 			return err
 		}
-		steps, err = pgx.CollectRows(rows, pgx.RowToStructByPos[StepView])
+		steps, err = pgx.CollectRows(rows, pgx.RowToStructByPos[model.Step])
 		return err
 	})
 	if err != nil {

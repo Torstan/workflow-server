@@ -23,12 +23,11 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 	"workflowmvp/business/app"
-	"workflowmvp/business/contract"
 	"workflowmvp/business/demo"
 	pb "workflowmvp/gen/workflow/worker"
 	api "workflowmvp/tests/contract"
+	pg "workflowmvp/tests/internal/postgres"
 	"workflowmvp/workflow"
-	pg "workflowmvp/workflow/integration/postgres"
 	"workflowmvp/workflow/scheduler"
 	"workflowmvp/workflow/worker"
 )
@@ -62,7 +61,7 @@ type twoStepFixture struct {
 	id      string
 }
 
-func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepFixture {
+func newSingleScheduler(t *testing.T, ctx context.Context) (workflow.Service, api.WorkerEndpoint) {
 	t.Helper()
 	pool := newPool(t)
 	s := scheduler.NewPostgres(pool)
@@ -76,8 +75,10 @@ func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepF
 		}
 	})
 	rpc, _ := connectWorker(t, s)
-	service := workflow.NewService(s)
+	return workflow.NewService(s), workerEndpoint{rpc: rpc, scheduler: s}
+}
 
+func twoStepRequest(serial bool) workflow.CreateRequest {
 	const textType = "type.googleapis.com/google.protobuf.StringValue"
 	request := workflow.CreateRequest{
 		Type: "two-step", Version: 7, Priority: 11, MaxConcurrency: 2, Timeout: time.Minute,
@@ -92,32 +93,18 @@ func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepF
 	if serial {
 		request.Tasks[1].DependsOn = []string{"first"}
 	}
+	return request
+}
+
+func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepFixture {
+	t.Helper()
+	service, worker := newSingleScheduler(t, ctx)
+	request := twoStepRequest(serial)
 	id, err := service.Create(ctx, request)
 	if err != nil || id == "" {
 		t.Fatalf("create two-step workflow: id=%q err=%v", id, err)
 	}
-	return twoStepFixture{service: service, worker: workerEndpoint{rpc: rpc, scheduler: s}, request: request, id: id}
-}
-
-func (f twoStepFixture) terminalResult(t *testing.T, ctx context.Context) workflow.Result {
-	t.Helper()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		r, err := f.service.GetResult(ctx, f.id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		switch r.Status {
-		case workflow.Succeeded, workflow.Failed, workflow.Cancelled:
-			return r
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("waiting for workflow %s to finish: last status %s, %v", f.id, r.Status, ctx.Err())
-		case <-tick.C:
-		}
-	}
+	return twoStepFixture{service: service, worker: worker, request: request, id: id}
 }
 
 func workerEndpoints(t *testing.T, d *pg.Driver) [2]api.WorkerEndpoint {
@@ -282,7 +269,7 @@ func newWorkflowNotificationFixture(t *testing.T) workflowNotificationFixture {
 			accepted, err := business.Submit(ctx, app.Request{
 				Type:     "demo.async",
 				Payload:  workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.EnrichInput"},
-				Callback: contract.CallbackSpec{Kind: contract.CallbackHTTP, Target: target},
+				Callback: app.CallbackSpec{Kind: app.CallbackHTTP, Target: target},
 			})
 			return accepted.WorkflowID, err
 		},
@@ -325,7 +312,7 @@ func (s *countedWorkflowReads) GetResult(ctx context.Context, id string) (workfl
 func sendGRPCWorkflowNotification(ctx context.Context, target, method string, output *anypb.Any) error {
 	notifier := app.NewNotifier()
 	defer notifier.Close()
-	callback := contract.CallbackSpec{Kind: contract.CallbackGRPC, Target: target, Method: method, Insecure: true}
+	callback := app.CallbackSpec{Kind: app.CallbackGRPC, Target: target, Method: method, Insecure: true}
 	return notifier.Send(ctx, callback, "workflow-result", workflow.Result{
 		Status: workflow.Succeeded,
 		Output: workflow.ProtoEnvelope{TypeURL: output.GetTypeUrl(), Data: output.GetValue()},

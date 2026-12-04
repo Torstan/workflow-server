@@ -7,9 +7,10 @@ import "workflowmvp/workflow/internal/model"
 type Status = model.Status
 type JoinPolicy = model.JoinPolicy
 type ProtoEnvelope = model.ProtoEnvelope
+type TaskDefinition = model.TaskDefinition
+type Step = model.Step
 
 const (
-	Pending   = model.Pending
 	Blocked   = model.Blocked
 	Ready     = model.Ready
 	Running   = model.Running

@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS workflow (
   max_concurrency int NOT NULL DEFAULT 1 CHECK(max_concurrency > 0),
   running_tasks int NOT NULL DEFAULT 0 CHECK(running_tasks >= 0),
   last_scheduled_at timestamptz,
-  status varchar(16) NOT NULL CHECK(status IN ('PENDING','RUNNING','REPORTING','SUCCEEDED','FAILED','CANCELLED')),
+  status varchar(16) NOT NULL CHECK(status IN ('RUNNING','REPORTING','SUCCEEDED','FAILED','CANCELLED')),
   input_type_url text NOT NULL,
   input_data bytea NOT NULL,
   result_task_key varchar(128),
@@ -34,7 +34,7 @@ COMMENT ON COLUMN workflow.running_tasks IS
 COMMENT ON COLUMN workflow.last_scheduled_at IS
   '最近一次预留步骤的数据库时间，首次预留前为 NULL。同优先级时先选 NULL，再按时间从早到晚选择。';
 COMMENT ON COLUMN workflow.status IS
-  '工作流生命周期状态。必填，允许 PENDING（创建中）、RUNNING（运行中）、REPORTING（已汇总待结算）、SUCCEEDED（成功）、FAILED（失败）、CANCELLED（取消）。';
+  '工作流生命周期状态。必填，允许 RUNNING（运行中）、REPORTING（已汇总待结算）、SUCCEEDED（成功）、FAILED（失败）、CANCELLED（取消）。';
 COMMENT ON COLUMN workflow.input_type_url IS
   '工作流原始输入的 protobuf 类型 URL，领取步骤时原样透传给 worker。不可为 NULL。';
 COMMENT ON COLUMN workflow.input_data IS

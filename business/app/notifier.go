@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
-	"workflowmvp/business/contract"
 	workerpb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
 )
@@ -25,10 +24,10 @@ type Notifier struct {
 func NewNotifier() *Notifier {
 	return &Notifier{HTTP: http.DefaultClient, conns: map[string]*grpc.ClientConn{}}
 }
-func (n *Notifier) Send(ctx context.Context, callback contract.CallbackSpec, workflowID string, result workflow.Result) error {
+func (n *Notifier) Send(ctx context.Context, callback CallbackSpec, workflowID string, result workflow.Result) error {
 	envelope := &anypb.Any{TypeUrl: result.Output.TypeURL, Value: result.Output.Data}
 	switch callback.Kind {
-	case contract.CallbackHTTP:
+	case CallbackHTTP:
 		body, err := proto.Marshal(envelope)
 		if err != nil {
 			return err
@@ -49,7 +48,7 @@ func (n *Notifier) Send(ctx context.Context, callback contract.CallbackSpec, wor
 			return fmt.Errorf("callback http status %d", resp.StatusCode)
 		}
 		return nil
-	case contract.CallbackGRPC:
+	case CallbackGRPC:
 		if !callback.Insecure {
 			return fmt.Errorf("MVP callback grpc requires insecure=true")
 		}

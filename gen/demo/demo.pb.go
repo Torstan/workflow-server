@@ -170,50 +170,6 @@ func (x *EnrichOutput) GetText() string {
 	return ""
 }
 
-type FormatInput struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Text          string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *FormatInput) Reset() {
-	*x = FormatInput{}
-	mi := &file_demo_demo_proto_msgTypes[3]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *FormatInput) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*FormatInput) ProtoMessage() {}
-
-func (x *FormatInput) ProtoReflect() protoreflect.Message {
-	mi := &file_demo_demo_proto_msgTypes[3]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use FormatInput.ProtoReflect.Descriptor instead.
-func (*FormatInput) Descriptor() ([]byte, []int) {
-	return file_demo_demo_proto_rawDescGZIP(), []int{3}
-}
-
-func (x *FormatInput) GetText() string {
-	if x != nil {
-		return x.Text
-	}
-	return ""
-}
-
 type FormatOutput struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Text          string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
@@ -223,7 +179,7 @@ type FormatOutput struct {
 
 func (x *FormatOutput) Reset() {
 	*x = FormatOutput{}
-	mi := &file_demo_demo_proto_msgTypes[4]
+	mi := &file_demo_demo_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -235,7 +191,7 @@ func (x *FormatOutput) String() string {
 func (*FormatOutput) ProtoMessage() {}
 
 func (x *FormatOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_demo_demo_proto_msgTypes[4]
+	mi := &file_demo_demo_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -248,7 +204,7 @@ func (x *FormatOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FormatOutput.ProtoReflect.Descriptor instead.
 func (*FormatOutput) Descriptor() ([]byte, []int) {
-	return file_demo_demo_proto_rawDescGZIP(), []int{4}
+	return file_demo_demo_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *FormatOutput) GetText() string {
@@ -270,8 +226,6 @@ const file_demo_demo_proto_rawDesc = "" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12\x16\n" +
 	"\x06suffix\x18\x02 \x01(\tR\x06suffix\"\"\n" +
 	"\fEnrichOutput\x12\x12\n" +
-	"\x04text\x18\x01 \x01(\tR\x04text\"!\n" +
-	"\vFormatInput\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\"\"\n" +
 	"\fFormatOutput\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04textB\x1bZ\x19workflowmvp/gen/demo;demob\x06proto3"
@@ -288,13 +242,12 @@ func file_demo_demo_proto_rawDescGZIP() []byte {
 	return file_demo_demo_proto_rawDescData
 }
 
-var file_demo_demo_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_demo_demo_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_demo_demo_proto_goTypes = []any{
 	(*WorkflowFallback)(nil), // 0: demo.WorkflowFallback
 	(*EnrichInput)(nil),      // 1: demo.EnrichInput
 	(*EnrichOutput)(nil),     // 2: demo.EnrichOutput
-	(*FormatInput)(nil),      // 3: demo.FormatInput
-	(*FormatOutput)(nil),     // 4: demo.FormatOutput
+	(*FormatOutput)(nil),     // 3: demo.FormatOutput
 }
 var file_demo_demo_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for method output_type
@@ -315,7 +268,7 @@ func file_demo_demo_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_demo_demo_proto_rawDesc), len(file_demo_demo_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
