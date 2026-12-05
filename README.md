@@ -1,6 +1,6 @@
 # Go Workflow V12
 
-这是一个 Go 和 PostgreSQL 工作流引擎。业务方提交 DAG 后取得工作流 ID，随后可以查询状态、取消工作流，并接收最终结果通知。Scheduler 推进 DAG，自有 worker 通过 gRPC 领取步骤、上报心跳和最终结果。[架构图](architecture.html) · [Pull 决策](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤)
+这是一个 Go 和 PostgreSQL 工作流引擎。业务方提交 DAG 后取得工作流 ID，随后可以按 ID 查询状态与终态结果或取消工作流。Scheduler 推进 DAG，自有 worker 通过 gRPC 领取步骤、上报心跳和最终结果。[架构图](architecture.html) · [Pull 决策](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤) · [移除回调决策 D024](DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果)
 
 ## 运行后端
 
@@ -65,19 +65,15 @@ curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"
 
 查询返回 HTTP 200 和 JSON `workflow_id`、`status`，处理中只返回这两个字段。`SUCCEEDED`、`FAILED` 或 `CANCELLED` 表示可以停止轮询。成功或失败时若有输出，`result` 包含 `type_url` 和 Base64 编码的 `payload`。工作流到期可同时返回 fallback 和 `error_message`。取消时可返回原因。未知 ID 返回 404，存储异常返回 500。工作流详情和取消通过进程内 Go API 访问。[查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果) · [workflow.Service](workflow/service.go)
 
-业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。
+业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。`POST /v1/submit` 限制请求体上限为 4 MiB（超限返回 413），参数或载荷校验失败返回 400，底层存储故障返回通用 500。
 
-提交时可以附带合法的 `http`/`https` `callback_url`（格式或协议无效以及提交载荷校验失败返回 400，底层存储故障返回通用 500）。后端返回 202 前登记待通知 ID，工作流达到终态后向该地址发送 POST。请求头包含 `X-Workflow-ID`、`X-Workflow-Status` 和 `Content-Type: application/x-protobuf`，正文是二进制 `google.protobuf.Any`。HTTP 2xx 表示接收成功；遇到 `ErrWorkflowNotFound` 或永久性 HTTP 4xx（非 408/429）时立即清除登记，5xx/网络/408/429/gRPC 失败按指数退避（上限 30 秒）在默认最多 10 次后放弃并清理，单轮并发上限为 8。进程内配置也支持向外部 gRPC 接收器调用 `/workflow.worker.Callback/Report`。[通知实现](business/app/notifier.go)
-
-嵌入 Go 业务服务时，为每个 `app.Service` 启动一个 `CompletionWatcher`。`Service.Submit` 在回调地址非空时自动登记，升级现有接线时可移除 `Track` 调用和 `HTTPServer.Watcher` 初始化。[通知归属决策 D013](DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知)
-
-自带客户端可以用一次调用提交 `demo.async` 并监听最终通知。提交和等待结果共用 75 秒的默认期限，可通过 `-timeout` 调整。
+自带客户端可以用一次调用提交 `demo.async` 并轮询 `GET /v1/workflows/{id}` 直到终态。提交和等待结果共用 75 秒的默认期限，可通过 `-timeout` 与 `-poll-interval` 调整。
 
 ```bash
 go run ./cmd/demo/async-client
 ```
 
-示例 worker 在线时，该命令先打印 `SUBMITTED`，随后打印 `status=SUCCEEDED` 和 `text="[grpc:hello-async]"`。没有匹配的 worker 时，到工作流期限后会收到 `FAILED` 和 fallback。部署在不同主机时，使用 `-listen` 和 `-callback-url` 指定后端可达的接收地址。[客户端参数与结果处理](cmd/demo/async-client/main.go)
+示例 worker 在线时，该命令先打印 `SUBMITTED`，随后打印 `status=SUCCEEDED` 和 `text="[grpc:hello-async]"`。没有匹配的 worker 时，到工作流期限后会查询到 `FAILED` 和 fallback。部署在不同主机时，使用 `-backend` 指定后端地址。[客户端参数与结果处理](cmd/demo/async-client/main.go)
 
 ## Worker 执行与故障接管
 
@@ -103,7 +99,7 @@ worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 
 
 - 新步骤以 `BLOCKED` 入库。默认汇聚策略 `ALL_SUCCEEDED` 在全部前置步骤成功后进入 `READY`；`ALL_SETTLED` 在全部前置步骤进入 `SUCCEEDED` 或 `FAILED` 终态后进入 `READY`，并接管其直接上游的失败（不因上游失败终止工作流）。领取时 Scheduler 原样透传工作流输入和直接前置结果。
 - 主动取消会将工作流及未完成步骤设为 `CANCELLED`。工作流到达总期限时，未完成步骤也会取消，工作流进入 `FAILED` 并返回创建时配置的 fallback。
-- 所有步骤进入终态后，Scheduler 先提交处于 `SUCCEEDED` 的结果步骤输出和 `REPORTING`，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾。配置了回调地址时，业务层在终态后投递通知。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [汇聚决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
+- 所有步骤进入终态后，Scheduler 先提交处于 `SUCCEEDED` 的结果步骤输出和 `REPORTING`，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾，调用方随时可通过工作流 ID 查询最终状态与输出。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [汇聚决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
 
 ### 升级失败回执存储
 
@@ -186,7 +182,7 @@ TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?ss
 
 ### 黑盒契约 E2E 与实时性压测
 
-`tests/e2e` 仅通过公开契约（`workflow.Service`、业务 HTTP `/v1/submit` & `/v1/workflows/{id}`、`WorkerScheduler` gRPC 及独立 OS 进程运行的真实 `workflow/worker.Run`）验证复杂 DAG 通用性（串行、宽并行、`MaxConcurrency`、`ALL_SUCCEEDED`/`ALL_SETTLED`、多版本路由与回调闭环）、常态并发加速比与优先级效率，以及稳定性（三端边界防 Panic、错误重试与兄弟实时 `ctx` 取消、真实 20s 窗口下的 Worker `SIGKILL`/handler `panic`/`SIGSTOP` 脑裂恢复与双活 Scheduler 切换）。常规用例随 `make test` 自动执行（`-race` + 0 `ERROR` 日志门禁）。
+`tests/e2e` 仅通过公开契约（`workflow.Service`、业务 HTTP `/v1/submit` & `/v1/workflows/{id}`、`WorkerScheduler` gRPC 及独立 OS 进程运行的真实 `workflow/worker.Run`）验证复杂 DAG 通用性（串行、宽并行、`MaxConcurrency`、`ALL_SUCCEEDED`/`ALL_SETTLED`、多版本路由与跨实例 HTTP 提交/查询闭环）、常态并发加速比与优先级效率，以及稳定性（三端边界防 Panic、错误重试与兄弟实时 `ctx` 取消、真实 20s 窗口下的 Worker `SIGKILL`/handler `panic`/`SIGSTOP` 脑裂恢复与双活 Scheduler 切换）。常规用例随 `make test` 自动执行（`-race` + 0 `ERROR` 日志门禁）。
 
 如需在无 `-race` 失真条件下量化批量菱形 DAG 吞吐（`tasks/s`）与调度服务端步骤推进/RPC 延迟分位数（P50/P95/P99，与 `workflow/worker` 默认 1 秒空轮询休眠区分测量），可运行：
 
@@ -200,8 +196,8 @@ make e2e-perf
 
 修改 `.proto` 后运行 `make proto`。仓库使用 `protoc-gen-go v1.36.11` 和 `protoc-gen-go-grpc v1.6.2` 生成 `gen/` 下的代码。新字段使用新编号。
 
-后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。进程内调用使用 `workflow.Service`。Scheduler 按二进制 `google.protobuf.Any` 透传工作流输入和上游结果，不依赖业务消息类型注册。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。进程内配置的 gRPC 终态回调默认调用 `Callback.Report`。[通知与结果消息](proto/workflow/worker/worker.proto) · [旧工作流声明退役决策 D014](DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置) · [透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚)
+后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。进程内调用使用 `workflow.Service`。Scheduler 按二进制 `google.protobuf.Any` 透传工作流输入和上游结果，不依赖业务消息类型注册。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。[Worker 协议消息](proto/workflow/worker/worker.proto) · [旧工作流声明退役决策 D014](DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置) · [透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [移除回调决策 D024](DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果)
 
 ## 当前实现边界
 
-工作流、步骤、依赖和实例心跳持久化在 PostgreSQL。业务回调地址和待通知记录在进程内存中，后端重启会丢失待投递通知。终态工作流持续保存在 PostgreSQL 中。一个任务只保留当前轮的结果回执。[状态归属与通知决策](DECISIONS.md)
+工作流、步骤、依赖和实例心跳全部持久化在 PostgreSQL；后端不维护进程内待通知回调记录，业务方按工作流 ID 向连接同一 PostgreSQL 的任一实例查询状态和终态结果。一个任务只保留当前轮的结果回执。[状态归属与决策记录](DECISIONS.md)

@@ -5,11 +5,6 @@ option go_package = "workflowmvp/gen/workflow/worker;worker";
 import "google/protobuf/any.proto";
 import "google/protobuf/empty.proto";
 
-// Existing final-workflow notification to the business receiver.
-service Callback {
-  rpc Report(google.protobuf.Any) returns (google.protobuf.Any) { option deprecated = true; }
-}
-
 service WorkerScheduler {
   rpc PullTask(PullTaskRequest) returns (PullTaskResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);

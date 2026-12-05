@@ -51,9 +51,6 @@ func run() error {
 	business := app.New(wf)
 	business.Register("demo.process", demo.Builder{})
 	business.Register("demo.async", demo.AsyncBuilder{})
-	notifier := app.NewNotifier()
-	defer notifier.Close()
-	watcher := app.NewCompletionWatcher(business, notifier)
 	httpAPI := &app.HTTPServer{App: business}
 	srv := newHTTPServer(getenv("HTTP_ADDR", ":8080"), httpAPI.Handler())
 	listener, workerOptions, err := listenWorker(getenv("WORKER_GRPC_ADDR", "127.0.0.1:9090"), workertls.Files{
@@ -68,7 +65,7 @@ func run() error {
 
 	errCh := make(chan error, 3)
 	var serving sync.WaitGroup
-	serving.Add(4)
+	serving.Add(3)
 	go func() {
 		defer serving.Done()
 		if err := sched.Run(ctx, runCfg); err != nil {
@@ -76,10 +73,6 @@ func run() error {
 			errCh <- err
 			stop()
 		}
-	}()
-	go func() {
-		defer serving.Done()
-		watcher.Run(ctx)
 	}()
 	go func() {
 		defer serving.Done()

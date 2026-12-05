@@ -56,20 +56,11 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) dagSystem {
 		biz := app.New(wf)
 		biz.Register("demo.process", demo.Builder{})
 		biz.Register("demo.async", demo.AsyncBuilder{})
-		notifier := app.NewNotifier()
-		watcher := app.NewCompletionWatcher(biz, notifier)
-		watcher.Interval, watcher.Log = 20*time.Millisecond, quiet
-		wCtx, wCancel := context.WithCancel(context.Background())
-		wDone := make(chan struct{})
-		go func() { defer close(wDone); watcher.Run(wCtx) }()
 		httpSrv := httptest.NewServer((&app.HTTPServer{App: biz, Log: quiet}).Handler())
 
 		inst := &localInstance{
 			wf: wf, grpcAddr: lis.Addr().String(), httpURL: httpSrv.URL,
 			stop: sync.OnceFunc(func() {
-				wCancel()
-				<-wDone
-				notifier.Close()
 				httpSrv.Close()
 				grpcSrv.GracefulStop()
 				_ = lis.Close()

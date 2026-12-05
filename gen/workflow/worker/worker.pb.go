@@ -560,9 +560,7 @@ const file_workflow_worker_worker_proto_rawDesc = "" +
 	"\x10CompletionStatus\x12!\n" +
 	"\x1dCOMPLETION_STATUS_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bCOMPLETION_STATUS_SUCCEEDED\x10\x01\x12\x1c\n" +
-	"\x18COMPLETION_STATUS_FAILED\x10\x022E\n" +
-	"\bCallback\x129\n" +
-	"\x06Report\x12\x14.google.protobuf.Any\x1a\x14.google.protobuf.Any\"\x03\x88\x02\x012\x80\x02\n" +
+	"\x18COMPLETION_STATUS_FAILED\x10\x022\x80\x02\n" +
 	"\x0fWorkerScheduler\x12O\n" +
 	"\bPullTask\x12 .workflow.worker.PullTaskRequest\x1a!.workflow.worker.PullTaskResponse\x12R\n" +
 	"\tHeartbeat\x12!.workflow.worker.HeartbeatRequest\x1a\".workflow.worker.HeartbeatResponse\x12H\n" +
@@ -604,16 +602,14 @@ var file_workflow_worker_worker_proto_depIdxs = []int32{
 	0,  // 5: workflow.worker.CompleteRequest.status:type_name -> workflow.worker.CompletionStatus
 	9,  // 6: workflow.worker.CompleteRequest.output:type_name -> google.protobuf.Any
 	2,  // 7: workflow.worker.AssignedTask.DependenciesEntry.value:type_name -> workflow.worker.StepOutcome
-	9,  // 8: workflow.worker.Callback.Report:input_type -> google.protobuf.Any
-	1,  // 9: workflow.worker.WorkerScheduler.PullTask:input_type -> workflow.worker.PullTaskRequest
-	5,  // 10: workflow.worker.WorkerScheduler.Heartbeat:input_type -> workflow.worker.HeartbeatRequest
-	7,  // 11: workflow.worker.WorkerScheduler.ReportResult:input_type -> workflow.worker.CompleteRequest
-	9,  // 12: workflow.worker.Callback.Report:output_type -> google.protobuf.Any
-	4,  // 13: workflow.worker.WorkerScheduler.PullTask:output_type -> workflow.worker.PullTaskResponse
-	6,  // 14: workflow.worker.WorkerScheduler.Heartbeat:output_type -> workflow.worker.HeartbeatResponse
-	10, // 15: workflow.worker.WorkerScheduler.ReportResult:output_type -> google.protobuf.Empty
-	12, // [12:16] is the sub-list for method output_type
-	8,  // [8:12] is the sub-list for method input_type
+	1,  // 8: workflow.worker.WorkerScheduler.PullTask:input_type -> workflow.worker.PullTaskRequest
+	5,  // 9: workflow.worker.WorkerScheduler.Heartbeat:input_type -> workflow.worker.HeartbeatRequest
+	7,  // 10: workflow.worker.WorkerScheduler.ReportResult:input_type -> workflow.worker.CompleteRequest
+	4,  // 11: workflow.worker.WorkerScheduler.PullTask:output_type -> workflow.worker.PullTaskResponse
+	6,  // 12: workflow.worker.WorkerScheduler.Heartbeat:output_type -> workflow.worker.HeartbeatResponse
+	10, // 13: workflow.worker.WorkerScheduler.ReportResult:output_type -> google.protobuf.Empty
+	11, // [11:14] is the sub-list for method output_type
+	8,  // [8:11] is the sub-list for method input_type
 	8,  // [8:8] is the sub-list for extension type_name
 	8,  // [8:8] is the sub-list for extension extendee
 	0,  // [0:8] is the sub-list for field type_name
@@ -632,7 +628,7 @@ func file_workflow_worker_worker_proto_init() {
 			NumEnums:      1,
 			NumMessages:   8,
 			NumExtensions: 0,
-			NumServices:   2,
+			NumServices:   1,
 		},
 		GoTypes:           file_workflow_worker_worker_proto_goTypes,
 		DependencyIndexes: file_workflow_worker_worker_proto_depIdxs,

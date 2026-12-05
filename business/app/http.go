@@ -26,10 +26,9 @@ func (s *HTTPServer) logger() *slog.Logger {
 }
 
 type httpSubmit struct {
-	Type        string `json:"type"`
-	TypeURL     string `json:"type_url"`
-	Payload     []byte `json:"payload"`
-	CallbackURL string `json:"callback_url"`
+	Type    string `json:"type"`
+	TypeURL string `json:"type_url"`
+	Payload []byte `json:"payload"`
 }
 
 type httpWorkflowResult struct {
@@ -75,9 +74,8 @@ func (s *HTTPServer) Handler() http.Handler {
 			return
 		}
 		a, err := s.App.Submit(r.Context(), Request{
-			Type:     q.Type,
-			Payload:  workflow.ProtoEnvelope{TypeURL: q.TypeURL, Data: q.Payload},
-			Callback: CallbackSpec{Kind: CallbackHTTP, Target: q.CallbackURL},
+			Type:    q.Type,
+			Payload: workflow.ProtoEnvelope{TypeURL: q.TypeURL, Data: q.Payload},
 		})
 		if err != nil {
 			if errors.Is(err, ErrInvalidRequest) {

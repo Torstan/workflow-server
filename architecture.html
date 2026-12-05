@@ -9,7 +9,7 @@
   :root {
     color-scheme: light dark;
     --bg: #f2f6fa; --surface: #fff; --border: #d6e0ea; --outline: #727f8e;
-    --ink: #0f1a26; --muted: #4d6074; --main: #a34700; --worker: #145f99; --notice: #1c7443;
+    --ink: #0f1a26; --muted: #4d6074; --main: #a34700; --worker: #145f99;
     --accent-bg: #fff4e8;
     --sans: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", sans-serif;
     --mono: "IBM Plex Mono", "SFMono-Regular", Consolas, "PingFang SC", monospace;
@@ -17,7 +17,7 @@
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #0d1520; --surface: #132031; --border: #22324a; --outline: #657692;
-      --ink: #e3ecf5; --muted: #a1b4ca; --main: #ffb547; --worker: #7cc0f0; --notice: #6fd3a0;
+      --ink: #e3ecf5; --muted: #a1b4ca; --main: #ffb547; --worker: #7cc0f0;
       --accent-bg: #33291f;
     }
   }
@@ -67,17 +67,10 @@
   .edge.main { stroke: var(--main); stroke-width: 2; marker-end: url(#arrow-main); }
   .edge.worker { stroke: var(--worker); marker-end: url(#arrow-worker); }
   .edge.maintenance { stroke-dasharray: 5 4; }
-  .edge.notice { stroke: var(--notice); stroke-dasharray: 2 4; marker-end: url(#arrow-notice); }
   .edge.reply, .lifeline { stroke-dasharray: 5 4; }
   .lifeline { fill: none; stroke: var(--outline); stroke-width: 1; }
-  @media screen {
-    #notification svg.diagram { min-width: 45rem; }
-  }
-  #notification .edge-label, #notification .sub { font-size: 16px; }
-  #notification .edge.notice { stroke-dasharray: none; }
   .mark-neutral { fill: var(--muted); } .mark-main { fill: var(--main); }
   .module-title, .mark-worker { fill: var(--worker); }
-  .mark-notice { fill: var(--notice); }
   svg a:hover rect, svg a:focus rect, svg a:hover .db, svg a:focus .db {
     stroke: var(--worker); stroke-width: 2.6;
   }
@@ -110,7 +103,7 @@
   .source-list { padding-left: 1.2rem; }
   .source-list li + li { margin-top: .5rem; }
   @media print {
-    :root { color-scheme: light; --bg: #fff; --surface: #fff; --border: #d6e0ea; --outline: #727f8e; --ink: #0f1a26; --muted: #4d6074; --main: #a34700; --worker: #145f99; --notice: #1c7443; --accent-bg: #fff4e8; }
+    :root { color-scheme: light; --bg: #fff; --surface: #fff; --border: #d6e0ea; --outline: #727f8e; --ink: #0f1a26; --muted: #4d6074; --main: #a34700; --worker: #145f99; --accent-bg: #fff4e8; }
     nav, .skip { display: none; }
     main { width: 100%; }
     figure, .table-wrap { break-inside: avoid; }
@@ -125,13 +118,12 @@
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="mark-neutral" d="M0 0 8 4 0 8Z"/></marker>
     <marker id="arrow-main" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="mark-main" d="M0 0 8 4 0 8Z"/></marker>
     <marker id="arrow-worker" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="mark-worker" d="M0 0 8 4 0 8Z"/></marker>
-    <marker id="arrow-notice" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path class="mark-notice" d="M0 0 8 4 0 8Z"/></marker>
   </defs>
 </svg>
 <nav aria-label="架构图导航">
   <div class="nav-inner">
     <a href="#overview">架构总图</a><a href="#submission">提交与查询</a><a href="#scheduler">调度与存储</a><a href="#worker">Worker 协议</a>
-    <a href="#notification">可选结果通知</a><a href="#sources">源码与契约</a>
+    <a href="#sources">源码与契约</a>
   </div>
 </nav>
 <main>
@@ -251,7 +243,7 @@
 
 <section id="submission" tabindex="-1">
   <h2>提交工作流并按 ID 查询</h2>
-  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型和 Base64 编码的 protobuf 业务消息。<code>callback_url</code> 可省略。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>。</p>
+  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型和 Base64 编码的 protobuf 业务消息。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>，随后通过 <code>GET /v1/workflows/{id}</code> 查询持久化状态与结果。</p>
   <figure>
     <div class="stage" tabindex="0" aria-label="工作流创建路径，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 172" role="img" aria-labelledby="submit-title" xmlns="http://www.w3.org/2000/svg">
@@ -261,7 +253,7 @@
         <text class="edge-label mono" x="236" y="62" text-anchor="middle">Submit</text>
         <text class="edge-label mono" x="504" y="62" text-anchor="middle">Create</text>
         <text class="edge-label" x="769" y="62" text-anchor="middle">建图</text>
-        <text class="edge-label" x="522" y="138" text-anchor="middle">事务提交后返回工作流 ID。有回调地址时先登记待通知 ID</text>
+        <text class="edge-label" x="522" y="138" text-anchor="middle">事务提交后返回工作流 ID，状态全部持久化在 PostgreSQL</text>
         <g class="node">
           <rect x="26" y="42" width="179" height="62" rx="4"/>
           <text class="node-title mono" x="115" y="67" text-anchor="middle">HTTPServer</text>
@@ -290,7 +282,7 @@
     <div class="stage" tabindex="0" aria-label="后端重启后的查询时序，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 430" role="img" aria-labelledby="query-restart-title" aria-describedby="query-restart-desc" xmlns="http://www.w3.org/2000/svg">
         <title id="query-restart-title">后端重启后按原工作流 ID 查询已提交结果</title>
-        <desc id="query-restart-desc">业务方保存原后端返回的 WorkflowID。Worker 的结果提交后，Scheduler 将工作流终态和汇总结果写入 PostgreSQL。原后端退出，内存中的待通知记录丢失。业务方将同一 ID 发给新后端，新后端从同一 PostgreSQL 读取工作流行并返回已提交的结果。</desc>
+        <desc id="query-restart-desc">业务方保存原后端返回的 WorkflowID。Worker 的结果提交后，Scheduler 将工作流终态和汇总结果写入 PostgreSQL。原后端退出后，业务方将同一 ID 发给新后端，新后端从同一 PostgreSQL 读取工作流行并返回已提交的结果。</desc>
         <path class="lifeline" d="M121 64 V418 M360 64 V223 M644 277 V418 M958 64 V418"/>
         <path class="edge main" d="M121 98 H360"/>
         <path class="edge main" d="M360 130 H958"/>
@@ -306,7 +298,7 @@
         <text class="edge-label" x="659" y="193" text-anchor="middle">写入 Worker 结果并汇总工作流终态</text>
         <text class="edge-label" x="341" y="233" text-anchor="end">原后端退出</text>
         <text class="node-title" x="360" y="234" text-anchor="middle">×</text>
-        <text class="edge-label" x="378" y="233">内存中的待通知记录丢失</text>
+        <text class="edge-label" x="378" y="233">无进程内易失回调状态</text>
         <text class="edge-label mono" x="382" y="292" text-anchor="middle">GET /v1/workflows/{id}</text>
         <text class="edge-label" x="801" y="326" text-anchor="middle"><tspan class="mono">GetResult</tspan> 读取工作流行</text>
         <text class="edge-label" x="801" y="360" text-anchor="middle">已提交的终态和结果</text>
@@ -384,7 +376,7 @@
   <div class="notes">
     <div><h3>依赖推进与透传</h3><p>维护循环按 <code>join_policy</code> 批量推进 <code>BLOCKED</code> 步骤：<code>ALL_SUCCEEDED</code> 等待全部前置成功，<code>ALL_SETTLED</code> 等待全部前置进入 <code>SUCCEEDED</code> 或 <code>FAILED</code> 终态。Scheduler 不解码业务 protobuf，领取时直接向 worker 透传 <code>workflow_input</code> 和所有直接前置步骤的终态、输出与错误消息。 <a href="DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚">汇聚与透传决策 D018</a> · <a href="workflow/scheduler/internal/store/pull.go">领取与结算事务</a></p></div>
     <div><h3>工作流期限与取消</h3><p>先锁工作流，再关闭未完成步骤。关闭事务撤销在途执行，保留尚未再次领取的失败回执。步骤详情显示关闭原因，原 worker 仍可原样重报。到期时写入创建时配置的 fallback。</p></div>
-    <div><h3>汇总终态</h3><p>所有步骤进入终态（成功或由 <code>ALL_SETTLED</code> 下游接管的失败）后，Scheduler 按 <code>workflow.id</code> 有界批处理并跳过已锁行提交处于 <code>SUCCEEDED</code> 的结果步骤输出和 <code>REPORTING</code>。任一实例可在 PostgreSQL 将仍未到期的工作流结算为 <code>SUCCEEDED</code>。业务层在终态后投递通知。<a href="DECISIONS.md#d010-scheduler-在数据库内结束-reporting">收尾决策 D010</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a></p></div>
+    <div><h3>汇总终态</h3><p>所有步骤进入终态（成功或由 <code>ALL_SETTLED</code> 下游接管的失败）后，Scheduler 按 <code>workflow.id</code> 有界批处理并跳过已锁行提交处于 <code>SUCCEEDED</code> 的结果步骤输出和 <code>REPORTING</code>。任一实例可在 PostgreSQL 将仍未到期的工作流结算为 <code>SUCCEEDED</code>，供业务方按工作流 ID 查询。<a href="DECISIONS.md#d010-scheduler-在数据库内结束-reporting">收尾决策 D010</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">D024</a></p></div>
   </div>
   <div class="table-wrap">
     <table>
@@ -425,91 +417,10 @@
   <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 入口</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交">同步领取决策 D023</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
 </section>
 
-<section id="notification" tabindex="-1">
-  <h2>提交带回调地址时投递终态通知</h2>
-  <p><code>POST /v1/submit</code> 收到 <code>callback_url</code> 时，在返回 202 前登记通知。工作流达到终态后，后端向该地址发送 HTTP 通知。业务方也可<a href="#query-after-restart">用原 WorkflowID 查询持久化结果</a>。</p>
-  <figure>
-    <div class="stage" tabindex="0" aria-label="HTTP 终态通知时序，可横向滚动">
-      <svg class="diagram" viewBox="0 0 1020 646" role="img" aria-labelledby="notice-title" aria-describedby="notice-desc" xmlns="http://www.w3.org/2000/svg">
-        <title id="notice-title">带回调地址的提交与 HTTP 终态通知时序</title>
-        <desc id="notice-desc">工作流事务提交后，业务服务按 WorkflowID 在内存登记回调。HTTP 返回 202。每个业务服务的 CompletionWatcher 独立扫描其登记记录，每轮通过 workflow.Service.GetResult 读取状态与结果，由 Scheduler 的私有 Store 访问 PostgreSQL。扫描读到终态后，Notifier 封装 Any 并向回调地址发送 POST。收到 2xx 后，CompletionWatcher 清除登记。失败时保留登记，后续扫描重试。</desc>
-        <path class="lifeline" d="M72 74 V634 M237 74 V634 M422 74 V634 M616 74 V634 M780 74 V634 M954 74 V634"/>
-        <rect class="boundary" x="12" y="249" width="996" height="383" rx="4"/>
-        <path class="boundary" d="M12 296 H1008"/>
-        <rect class="boundary" x="219" y="426" width="775" height="192" rx="4"/>
-
-        <path class="edge main" d="M72 104 H237"/>
-        <text class="edge-label mono" x="154" y="94" text-anchor="middle">POST /v1/submit</text>
-        <path class="edge" d="M237 126 H616"/>
-        <text class="edge-label" x="426" y="116" text-anchor="middle"><tspan class="mono">Create</tspan> 创建工作流</text>
-        <path class="edge reply" d="M616 156 H237"/>
-        <text class="edge-label" x="426" y="146" text-anchor="middle">事务提交后返回 WorkflowID</text>
-        <path class="edge" d="M237 177 H258 V195 H237"/>
-        <text class="edge-label" x="269" y="191">按 ID 在内存登记回调</text>
-        <text class="edge-label" x="27" y="254">并行</text>
-        <path class="edge main reply" d="M237 281 H72"/>
-        <text class="edge-label mono" x="154" y="271" text-anchor="middle">202 + WorkflowID</text>
-
-        <text class="edge-label" x="27" y="320">后台扫描 · 默认每秒触发</text>
-        <path class="edge" d="M422 345 H237"/>
-        <text class="edge-label" x="329" y="335" text-anchor="middle">读取待通知 ID</text>
-        <path class="edge" d="M422 375 H616"/>
-        <text class="edge-label mono" x="519" y="365" text-anchor="middle">GetResult(id)</text>
-        <path class="edge reply" d="M616 405 H422"/>
-        <text class="edge-label" x="519" y="395" text-anchor="middle">返回状态与结果</text>
-
-        <text class="edge-label" x="234" y="429">读到终态时投递</text>
-        <path class="edge" d="M422 465 H237"/>
-        <text class="edge-label" x="329" y="455" text-anchor="middle">读取回调地址</text>
-        <path class="edge" d="M422 484 H780"/>
-        <text class="edge-label" x="601" y="474" text-anchor="middle"><tspan class="mono">Send</tspan> 传入 <tspan class="mono">workflow.Result</tspan></text>
-        <path class="edge notice" d="M780 514 H954"/>
-        <text class="edge-label mono" x="867" y="504" text-anchor="middle">POST callback_url</text>
-        <path class="edge reply" d="M954 544 H780"/>
-        <text class="edge-label" x="867" y="534" text-anchor="middle">HTTP 响应</text>
-        <path class="edge reply" d="M780 574 H422"/>
-        <text class="edge-label" x="601" y="564" text-anchor="middle">返回投递结果</text>
-        <path class="edge" d="M422 604 H237"/>
-        <text class="edge-label" x="329" y="594" text-anchor="middle">收到 2xx 后清除登记</text>
-
-        <g class="node">
-          <rect x="16" y="14" width="112" height="60" rx="4"/>
-          <text class="node-title" x="72" y="50" text-anchor="middle">业务方</text>
-        </g>
-        <g class="node">
-          <rect x="151" y="14" width="172" height="60" rx="4"/>
-          <text class="node-title" x="237" y="50" text-anchor="middle">业务服务</text>
-        </g>
-        <g class="node">
-          <rect x="334" y="14" width="176" height="60" rx="4"/>
-          <text class="node-title" x="422" y="39" text-anchor="middle">CompletionWatcher</text>
-          <text class="sub" x="422" y="64" text-anchor="middle">每个业务服务一个</text>
-        </g>
-        <g class="node">
-          <rect x="516" y="14" width="200" height="60" rx="4"/>
-          <text class="node-title" x="616" y="39" text-anchor="middle">workflow.Service</text>
-          <text class="sub" x="616" y="64" text-anchor="middle">Scheduler → PostgreSQL</text>
-        </g>
-        <g class="node">
-          <rect x="730" y="14" width="100" height="60" rx="4"/>
-          <text class="node-title" x="780" y="50" text-anchor="middle">Notifier</text>
-        </g>
-        <g class="node">
-          <rect x="894" y="14" width="120" height="60" rx="4"/>
-          <text class="node-title" x="954" y="50" text-anchor="middle">HTTP 接收器</text>
-        </g>
-      </svg>
-    </div>
-    <figcaption><span class="fig">图 5</span>扫描每轮将全部到期且未在途的工作流入队，由有界并发 worker 池（默认上限 8）派发，读到 <code>SUCCEEDED</code>、<code>FAILED</code> 或 <code>CANCELLED</code> 后投递。HTTP 请求携带二进制 <code>Any</code>、<code>X-Workflow-ID</code> 和 <code>X-Workflow-Status</code>，并排空有界响应体复用连接。工作流不存在或永久 4xx 立即清除；其余失败指数退避并在达到上限（默认 10 次）后放弃。后端重启会丢失内存中的待通知登记。</figcaption>
-  </figure>
-  <p class="lead">嵌入 Go 业务服务时，可通过进程内 <code>CallbackSpec</code> 选择兼容用的 gRPC 回调，要求 <code>Insecure=true</code>。默认方法 <code>/workflow.worker.Callback/Report</code> 已在 proto 中标为弃用。<a href="proto/workflow/worker/worker.proto">业务结果通知 RPC</a></p>
-  <p class="refs"><a href="business/app/http.go">提交路由</a><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.dispatch</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/app/callback.go">CallbackSpec</a><a href="DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知">通知归属决策 D013</a><a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">时钟与边界决策 D020</a></p>
-</section>
-
 <section id="sources" tabindex="-1">
   <h2>源码、契约与运行边界</h2>
   <ul class="source-list">
-    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">旧工作流声明退役决策 D014</a></li>
+    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法，不维护进程内主动回调队列。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">D014</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">移除回调决策 D024</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006，近期包与类型收敛见 D019。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="DECISIONS.md#d019-收敛历史残留包死字段与跨层重复类型">收敛决策 D019</a> · <a href="README.md">工作流运行与配置</a></li>
     <li>仓库通过真实 PostgreSQL 双实例契约测试与随机状态机属性测试验证调度与协议行为。 <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/stateful_pbt_test.go">状态机属性测试</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
     <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/submit</code> 向 A 提交，随后关闭 A 的 HTTP 入口。用例通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对结果字节。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/contract_postgres/workflow_query_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>

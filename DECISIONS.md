@@ -38,6 +38,7 @@
 
 2026-12-04 更新回调登记入口和 watcher 归属，见 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知)。
 2026-12-05 补充，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 为回调投递增加有界并发、指数退避、永久失败与上限淘汰策略。
+2026-12-06 替代，[D024](#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) 因进程内内存登记存在重启丢通知风险，已移除业务层主动回调机制，结果统一由主调按工作流 ID 查询持久化状态。
 
 ## D005 分两步替换步骤执行机制
 
@@ -151,6 +152,7 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 在真实 PostgreSQL 的 race 回归中，直接 Go 提交用例由等待回调超时转为收到对应工作流的回调并清除登记。HTTP 用例验证了 202 前登记、失败后重试以及每次投递只读取一次结果。默认和自定义 gRPC 回调仍收到原始 `Any`。[通知回归](tests/contract_postgres/workflow_notification_test.go)
 
 2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将 `CompletionWatcher` 串行扫描调整为单轮有界并发与失败退避淘汰，并增加回调 URL 入口校验与连接生命周期上限。
+2026-12-06 替代，[D024](#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) 移除 `CompletionWatcher`、`Notifier` 及内存待通知登记。
 
 ## D014 退役未接线的 workflow.api 协议与 Reporter 配置
 
@@ -233,7 +235,7 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 - **回调有界并发、指数退避淘汰与入口边界**：在保留 [D004](#d004-业务层按终态投递最终结果) 与 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知) 内存登记语义的前提下，`Service.Submit` 校验 HTTP 回调地址合法性；`CompletionWatcher` 每轮将全部到期且未在途的工作流入队，由跨 tick 共享的有界 worker 池（默认最大并发 `8`）投递消除队头阻塞与活跃任务饿死，对 `ErrWorkflowNotFound` 与永久性 HTTP 4xx（非 408/429）立即 `Forget`，对 5xx/网络/408/429/gRPC 失败按基数 `Interval`、上限 `30s` 指数退避并在默认连续 `10` 次失败后放弃并清理；`Notifier` 排空有界 HTTP 响应体复用连接并对 gRPC 连接缓存限制容量（上限 `64`）与关闭后拒绝复用。`Scheduler.Run` 校验 `ClaimBatch > 0`，`Scheduler.Create` 校验非空 `Tasks` 与非空 `TaskDefinition.Type`，Worker SDK 以单探测令牌协调多槽位空闲轮询，`POST /v1/submit` 区分参数错误（400）与存储故障（500），`cmd/app` 在异常退出时返回非零退出码。
 - **P3 边界与长期生命周期补充（2026-12-05）**：`CreateWorkflow` 改为预校验后通过单次 `pgx.Batch` 写入工作流、步骤与依赖边（维持 [D017](#d017-创建事务中按提交图校验依赖环) 错误顺序）；新增 `idx_worker_session_heartbeat(last_heartbeat_at, instance_id)` 并由维护循环每轮以 `LIMIT 100 FOR UPDATE OF s SKIP LOCKED` 清理离线超过 `24h` 且无 `RUNNING` 任务的旧会话，同时将 `observeWorker` 改为单句原子 upsert 加锁防恢复竞态；`Scheduler.Get`/`Detail`/`Cancel` 统一将 `pgx.ErrNoRows` 映射为纯 `ErrWorkflowNotFound`；业务 HTTP 为 `POST /v1/submit` 设置 `4 MiB` 请求体上限（超限返回 `413`），`cmd/app` 为 `http.Server` 配置 `ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`IdleTimeout=60s`。
 - **回退与重审条件**：上述改动均可在上线前通过版本控制回退；若未来要求失败回调永不放弃并跨进程持久重试，或单轮百级以上慢回调场景需要动态扩缩并发，再重新评估持久化回调队列表与独立投递池。
-- **2026-12-06 修订**：[D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 移除异步 `FinishPull`，`WAITING` 时间戳改由 `ClaimTask` 第二阶段直接取 PostgreSQL `clock_timestamp()`，`worker_session` 活性登记合并入 `ClaimTask` 第一阶段（沿用获取连接后计算单调年龄并相对 `now()` 落库的策略）。
+- **2026-12-06 修订**：[D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 移除异步 `FinishPull`，`WAITING` 时间戳改由 `ClaimTask` 第二阶段直接取 PostgreSQL `clock_timestamp()`，`worker_session` 活性登记合并入 `ClaimTask` 第一阶段（沿用获取连接后计算单调年龄并相对 `now()` 落库的策略）；[D024](#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) 移除本决策中关于回调 URL 校验、`CompletionWatcher` 有界并发退避投递与 `Notifier` 连接缓存的部分（保留其余数据库时钟、领取、索引与入口边界）。
 
 ## D021 聚焦高价值纯决策核的 Gobra 验证并修复整数边界缺陷
 
@@ -269,3 +271,13 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 - **回退成本与重审条件**：仅涉及 `workflow/scheduler/worker.go`、`workflow/scheduler/internal/store/pull.go` 及对应契约测试，不涉及 `.proto` 或表结构变更，可通过版本控制回退。若未来业务监控强依赖精确区分“调度已分配但未写入本机 TCP 发送缓冲”与“已发出待首报”，再重新评估传输层事件回调或显式确认协议。
 
 新增同步契约回归 `TestPullCommitsWaitingAndWorkerStatusSynchronously` 先红后绿，`tests/e2e` 单工作流 4 并行任务加速用例通过；全仓 `make test`（Docker PG17、`-race`、`-vet=all` 与 0 `ERROR` 日志门禁）及 `make e2e-perf`（`230.4 tasks/s`，handoff `p95=5.137ms`）通过；独立只读审查（`da002319-29dc-40bc-a5d6-a7f1464de2db`）核对并发锁序、错误取消路径、测试契约隔离、文档一致性与改动范围，并确认遗留文档项修复完成。[Worker RPC 入口](workflow/scheduler/worker.go) · [领取与结算事务](workflow/scheduler/internal/store/pull.go) · [同步领取契约](tests/contract_postgres/pull_send_contract_test.go)
+
+## D024 移除业务层进程内主动回调通知并统一按工作流 ID 查询结果
+
+**已采纳并实施，2026-12-06。** 原业务层（[D004](#d004-业务层按终态投递最终结果)、[D013](#d013-每个业务服务由一个-completionwatcher-投递通知) 及 [D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界)）在 `app.Service` 进程内存中保存待通知回调配置，由 `CompletionWatcher` 轮询 `workflow.Service.GetResult` 后经 `Notifier` 投递 HTTP/gRPC 通知。由于待通知记录仅驻留内存，后端重启、实例替换或故障切换会直接丢失未送达通知，且引入了额外的动态协程池、重试退避状态机、gRPC 连接缓存及已弃用的 `Callback.Report` RPC。
+
+- **移除业务层内存回调与废弃回调协议**：删除 `business/app/callback.go`、`completion.go`、`notifier.go`、`Service` 内存 `submissions`、`httpSubmit.CallbackURL` 与 `cmd/app` 的 watcher/notifier 接线；同步从 [proto/workflow/worker/worker.proto](proto/workflow/worker/worker.proto) 移除已弃用的 `service Callback` 并重新生成 `gen/workflow/worker/*`；示例客户端 [cmd/demo/async-client/main.go](cmd/demo/async-client/main.go) 改为提交后轮询 `GET /v1/workflows/{id}`。工作流状态与终态结果统一由主调方通过 `GET /v1/workflows/{id}` 或 Go API `workflow.Service.GetResult` 读取 PostgreSQL 持久化记录（沿用 [D009](#d009-业务方按工作流-id-查询状态和结果)）。
+- **契约与替代范围**：替代 [D004](#d004-业务层按终态投递最终结果) 与 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知)；部分替代 [D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 中关于回调校验、有界并发投递、退避淘汰与 `Notifier` 连接缓存的部分（保留 D020 的数据库单一时钟源、领取与索引优化、会话清理、4 MiB 提交体上限与错误映射）；移除 [D014](#d014-退役未接线的-workflowapi-协议与-reporter-配置) 保留至今的 `Callback.Report` 协议声明。
+- **替代方案与重审条件**：曾评估将回调任务持久化到 PostgreSQL 独立 outbox 表以支持跨重启投递，但会引入新的持久化表、跨实例投递租约、幂等去重键与死信策略，超出当前需求。在系统尚未上线的前提下直接移除不严谨的内存回调，回退可从 Git 恢复相关 Go 文件与 proto 声明。若未来确需可靠异步推送，须先明确持久化通知存储归属、至少一次投递的幂等契约与失败处置规则后再行设计。
+
+`make proto`、`go vet ./...`、`go build ./...` 与全仓 `make test`（Docker PostgreSQL 17、`-race`、`-vet=all` 与 0 `ERROR` 日志门禁，含跨实例 HTTP 提交/查询回归 `TestE2EBusinessHTTPSubmitAndQuery`）均通过；`architecture.html` 经本地静态服务与浏览器核验 5 项导航、锚点与 SVG 渲染无遮挡；独立只读审查（`31ad7c75-4944-4afb-bc2e-7ef6f84fae2d`）核对代码、proto 生成、测试、文档与 D023 保留边界，已按其反馈修正 `DECISIONS.md` 段落归属及 3 处代码/测试细节并复验通过。[业务服务](business/app/service.go) · [业务 HTTP 路由](business/app/http.go) · [示例轮询客户端](cmd/demo/async-client/main.go) · [Worker 协议](proto/workflow/worker/worker.proto) · [跨实例查询 E2E](tests/e2e/generality_test.go)

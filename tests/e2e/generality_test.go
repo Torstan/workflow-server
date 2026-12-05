@@ -1,14 +1,11 @@
 package e2e_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -124,26 +121,14 @@ func TestE2EComplexDAGTopologiesAndConcurrency(t *testing.T) {
 	})
 }
 
-func TestE2EBusinessHTTPSubmitQueryAndCallback(t *testing.T) {
+func TestE2EBusinessHTTPSubmitAndQuery(t *testing.T) {
 	sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver(t)
 	startWorkerProcess(t, workerConfig{Name: "demo-w", GRPCAddr: sys.WorkerGRPCAddr(1), ObserverURL: obs.URL(), Slots: 2, Types: "enrich:1,format:1"})
 	obs.waitReady(t, "demo-w")
 
-	type cbEvent struct {
-		id, status, ct string
-		body           []byte
-	}
-	gotCB := make(chan cbEvent, 1)
-	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		gotCB <- cbEvent{r.Header.Get("X-Workflow-ID"), r.Header.Get("X-Workflow-Status"), r.Header.Get("Content-Type"), body}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(receiver.Close)
-
 	rawIn, _ := proto.Marshal(&demopb.EnrichInput{Text: "  hello-e2e ", Suffix: "-ok"})
-	submitBody := fmt.Sprintf(`{"type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":%q,"callback_url":%q}`,
-		base64.StdEncoding.EncodeToString(rawIn), receiver.URL)
+	submitBody := fmt.Sprintf(`{"type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":%q}`,
+		base64.StdEncoding.EncodeToString(rawIn))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -160,26 +145,7 @@ func TestE2EBusinessHTTPSubmitQueryAndCallback(t *testing.T) {
 		t.Fatalf("submit failed: HTTP %d %+v", resp.StatusCode, accepted)
 	}
 
-	var cb cbEvent
-	select {
-	case cb = <-gotCB:
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for callback: %v", ctx.Err())
-	}
-	var cbAny anypb.Any
-	var out demopb.FormatOutput
-	if cb.id != accepted.WorkflowID || cb.status != string(workflow.Succeeded) || cb.ct != "application/x-protobuf" ||
-		proto.Unmarshal(cb.body, &cbAny) != nil || cbAny.UnmarshalTo(&out) != nil || out.GetText() != "[grpc:hello-e2e-ok]" {
-		t.Fatalf("unexpected callback: meta=%+v text=%q", cb, out.GetText())
-	}
-
-	qReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, sys.HTTPBaseURL(1)+"/v1/workflows/"+accepted.WorkflowID, nil)
-	qResp, err := http.DefaultClient.Do(qReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer qResp.Body.Close()
-	var queried struct {
+	type queryResp struct {
 		WorkflowID string `json:"workflow_id"`
 		Status     string `json:"status"`
 		Result     *struct {
@@ -187,9 +153,36 @@ func TestE2EBusinessHTTPSubmitQueryAndCallback(t *testing.T) {
 			Payload []byte `json:"payload"`
 		} `json:"result"`
 	}
-	if qResp.StatusCode != http.StatusOK || json.NewDecoder(qResp.Body).Decode(&queried) != nil ||
-		queried.WorkflowID != accepted.WorkflowID || queried.Status != string(workflow.Succeeded) ||
-		queried.Result == nil || queried.Result.TypeURL != cbAny.TypeUrl || !bytes.Equal(queried.Result.Payload, cbAny.Value) {
-		t.Fatalf("cross-instance query mismatch: HTTP %d %+v", qResp.StatusCode, queried)
+	var queried queryResp
+	for {
+		qReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, sys.HTTPBaseURL(1)+"/v1/workflows/"+accepted.WorkflowID, nil)
+		qResp, err := http.DefaultClient.Do(qReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queried = queryResp{}
+		decodeErr := json.NewDecoder(qResp.Body).Decode(&queried)
+		statusCode := qResp.StatusCode
+		qResp.Body.Close()
+		if statusCode != http.StatusOK || decodeErr != nil {
+			t.Fatalf("cross-instance query failed: HTTP %d err=%v", statusCode, decodeErr)
+		}
+		if queried.Status == string(workflow.Succeeded) {
+			break
+		}
+		if queried.Status == string(workflow.Failed) || queried.Status == string(workflow.Cancelled) {
+			t.Fatalf("unexpected terminal status: %+v", queried)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for cross-instance query SUCCEEDED (last=%+v): %v", queried, ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	var out demopb.FormatOutput
+	if queried.WorkflowID != accepted.WorkflowID || queried.Result == nil ||
+		(&anypb.Any{TypeUrl: queried.Result.TypeURL, Value: queried.Result.Payload}).UnmarshalTo(&out) != nil ||
+		out.GetText() != "[grpc:hello-e2e-ok]" {
+		t.Fatalf("cross-instance query mismatch: %+v text=%q", queried, out.GetText())
 	}
 }

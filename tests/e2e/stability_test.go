@@ -70,7 +70,6 @@ func TestE2EBoundaryInputsNeverPanicAndStayHealthy(t *testing.T) {
 	}{
 		{http.MethodGet, "/v1/submit", "", http.StatusMethodNotAllowed},
 		{http.MethodPost, "/v1/submit", `{bad-json`, http.StatusBadRequest},
-		{http.MethodPost, "/v1/submit", `{"type":"demo.async","callback_url":"ftp://bad"}`, http.StatusBadRequest},
 		{http.MethodPost, "/v1/submit", `{"type":"unknown","type_url":"x"}`, http.StatusBadRequest},
 		{http.MethodPost, "/v1/submit", `{"type":"demo.async","payload":"` + strings.Repeat("A", (4<<20)+16) + `"}`, http.StatusRequestEntityTooLarge},
 		{http.MethodGet, "/v1/workflows/does-not-exist", "", http.StatusNotFound},
