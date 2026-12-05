@@ -365,7 +365,7 @@
         <path class="edge main" d="M176 62 H251"/><path class="edge main" d="M406 62 H481"/>
         <path class="edge main" d="M636 62 H711"/><path class="edge main" d="M866 62 H941"/>
         <text class="edge-label" x="214" y="46" text-anchor="middle">就绪</text>
-        <text class="edge-label" x="444" y="46" text-anchor="middle">发送成功</text>
+        <text class="edge-label" x="444" y="46" text-anchor="middle">同步领取</text>
         <text class="edge-label" x="674" y="46" text-anchor="middle">首次心跳</text>
         <text class="edge-label" x="904" y="46" text-anchor="middle">成功结果</text>
         <g class="node"><rect x="24" y="39" width="152" height="48" rx="4"/><text class="node-title mono" x="100" y="69" text-anchor="middle">BLOCKED</text></g>
@@ -379,7 +379,7 @@
         <text class="edge-label" x="558" y="183" text-anchor="middle">执行失败或失联，仍有次数时立即重试</text>
       </svg>
     </div>
-    <figcaption><span class="fig">图 4</span>预留中的 READY 已占一个名额且独占。发送记录晚于首报时可直接结算。最终失败记 FAILED（若全部直接下游均为 <code>ALL_SETTLED</code> 则释放名额并由下游汇聚，否则关闭工作流），工作流关闭将其他未完成步骤记 CANCELLED。</figcaption>
+    <figcaption><span class="fig">图 4</span><code>PullTask</code> 返回前同步独占名额并将步骤记为 <code>WAITING</code>（附带 20 秒首报期限）。首报可直接是结果。最终失败记 FAILED（若全部直接下游均为 <code>ALL_SETTLED</code> 则释放名额并由下游汇聚，否则关闭工作流），工作流关闭将其他未完成步骤记 CANCELLED。</figcaption>
   </figure>
   <div class="notes">
     <div><h3>依赖推进与透传</h3><p>维护循环按 <code>join_policy</code> 批量推进 <code>BLOCKED</code> 步骤：<code>ALL_SUCCEEDED</code> 等待全部前置成功，<code>ALL_SETTLED</code> 等待全部前置进入 <code>SUCCEEDED</code> 或 <code>FAILED</code> 终态。Scheduler 不解码业务 protobuf，领取时直接向 worker 透传 <code>workflow_input</code> 和所有直接前置步骤的终态、输出与错误消息。 <a href="DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚">汇聚与透传决策 D018</a> · <a href="workflow/scheduler/internal/store/pull.go">领取与结算事务</a></p></div>
@@ -402,14 +402,14 @@
 
 <section id="worker" tabindex="-1">
   <h2>Worker 领取任务、上报心跳和结果</h2>
-  <p>本地槽位空闲时按类型和版本领取一项任务。收到响应后立即执行，独立心跳协程每秒上报所有在途执行 ID。下图三条调用均由 worker 发起。明文仅限回环地址。跨主机连接建立时，worker 校验服务端名称，后端用专用 Worker CA 验证客户端证书。受信任的 worker 可领取任意类型的就绪步骤。Pull 和 Heartbeat 在访问数据库前检查请求的传输状态，缺失时返回 <code>Internal</code>。</p>
+  <p>本地槽位空闲时按类型和版本领取一项任务。收到响应后立即执行，独立心跳协程每秒上报所有在途执行 ID。下图三条调用均由 worker 发起。明文仅限回环地址。跨主机连接建立时，worker 校验服务端名称，后端用专用 Worker CA 验证客户端证书。受信任的 worker 可领取任意类型的就绪步骤。</p>
   <figure><div class="stage" tabindex="0" aria-label="Worker 的三个 RPC 及其数据库事务">
     <svg class="diagram" viewBox="0 0 1086 312" role="img" aria-labelledby="worker-rpcs" xmlns="http://www.w3.org/2000/svg">
       <title id="worker-rpcs">WorkerScheduler 的三个 RPC 均写入 Scheduler 独占的共享主库。</title>
       <g class="node"><rect x="25" y="34" width="153" height="242" rx="4"/>
         <text class="node-title" x="42" y="69">Worker</text><text class="sub" x="42" y="105">空闲槽位</text><text class="sub" x="42" y="162">心跳协程</text><text class="sub" x="42" y="224">业务 handler</text></g>
       <g class="node core"><rect x="604" y="34" width="159" height="242" rx="4"/>
-        <text class="node-title" x="620" y="69">Scheduler</text><text class="sub" x="620" y="105">独占与发送记录</text><text class="sub" x="620" y="162">判活与首报</text><text class="sub" x="620" y="224">校验并结算</text></g>
+        <text class="node-title" x="620" y="69">Scheduler</text><text class="sub" x="620" y="105">同步领取与记活</text><text class="sub" x="620" y="162">判活与首报</text><text class="sub" x="620" y="224">校验并结算</text></g>
       <g class="node"><rect x="947" y="34" width="125" height="242" rx="4"/>
         <text class="node-title" x="959" y="69">PostgreSQL</text><text class="sub" x="959" y="105">workflow</text><text class="sub" x="959" y="162">worker_session</text><text class="sub" x="959" y="224">task</text></g>
       <path class="edge main" d="M178 110 H603"/><path class="edge main" d="M178 167 H603"/><path class="edge main" d="M178 229 H603"/>
@@ -417,12 +417,12 @@
       <text class="edge-label mono" x="390" y="157" text-anchor="middle">/workflow.worker.WorkerScheduler/Heartbeat</text>
       <text class="edge-label mono" x="390" y="219" text-anchor="middle">/workflow.worker.WorkerScheduler/ReportResult</text>
       <path class="edge" d="M763 110 H946"/><path class="edge" d="M763 167 H946"/><path class="edge" d="M763 229 H946"/>
-      <text class="edge-label" x="855" y="100" text-anchor="middle">占名额、预留任务</text><text class="edge-label" x="855" y="157" text-anchor="middle">更新实例、确认执行</text><text class="edge-label" x="855" y="219" text-anchor="middle">写回执、释放名额</text>
+      <text class="edge-label" x="855" y="100" text-anchor="middle">记活、占名额写 WAITING</text><text class="edge-label" x="855" y="157" text-anchor="middle">更新实例、确认执行</text><text class="edge-label" x="855" y="219" text-anchor="middle">写回执、释放名额</text>
     </svg></div>
     <figcaption>未首报的任务单独计时，已确认的任务共用实例心跳。两种回收门槛均为 20 秒。全局回收由维护循环触发，接管还需下一次匹配的 Pull。新领取生成新执行 ID，迟到的旧心跳收到定向取消。</figcaption>
   </figure>
-  <p>先预留再发送，在预留提交前读取前置依赖，响应进入本机 gRPC 发送队列且 RPC 成功结束时记录 WAITING（时间均以 PostgreSQL 数据库时钟为准），若批量写失败则立即释放未发预留。Worker 空闲槽位共享单探测令牌抑制空轮询放大。本地心跳回执超时会停止 handler 并保留待结算的执行。已发送的结果原样重报，直到获得确定答复或工作流到期。若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
-  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 发送与接收</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
+  <p><code>PullTask</code> 先登记实例活性，再预留步骤、读取前置依赖并在返回前同步提交 <code>WAITING</code> 与 20 秒首报期限（时间均以 PostgreSQL 数据库时钟为准），若批量写失败则立即释放未发预留。Worker 空闲槽位共享单探测令牌抑制空轮询放大。本地心跳回执超时会停止 handler 并保留待结算的执行。已发送的结果原样重报，直到获得确定答复或工作流到期。若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
+  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 入口</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交">同步领取决策 D023</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
 </section>
 
 <section id="notification" tabindex="-1">

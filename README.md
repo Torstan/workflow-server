@@ -38,7 +38,7 @@ go run ./cmd/demo/pull-worker -scheduler scheduler.example.internal:9090 -slots 
   -tls-cert worker.pem -tls-key worker-key.pem -tls-ca scheduler-ca.pem
 ```
 
-受 Worker CA 信任的客户端可领取任意类型的就绪步骤。`instance_id` 用于标识进程及其执行归属，客户端证书用于认证连接。嵌入 Scheduler 的 Go 调用方通过 `NewWorkerServer` 的 gRPC options 配置传输凭据。自定义拦截器需保留请求 context 中的传输状态，Pull 和 Heartbeat 缺少该状态时返回 `Internal`。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls) · [入口校验决策 D015](DECISIONS.md#d015-在字段绑定和服务入口报告可恢复错误)
+受 Worker CA 信任的客户端可领取任意类型的就绪步骤。`instance_id` 用于标识进程及其执行归属，客户端证书用于认证连接。嵌入 Scheduler 的 Go 调用方通过 `NewWorkerServer` 的 gRPC options 配置传输凭据。[连接决策 D007](DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls) · [同步领取决策 D023](DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交)
 
 ## 业务提交与结果
 
@@ -89,7 +89,7 @@ go run ./cmd/demo/async-client
 
 创建工作流时要求至少包含一个步骤，每个步骤的业务类型非空且版本在 1 至 2147483647 之间（与 worker 的 `PullTask` 一致），同时工作流版本/优先级、步骤优先级、`max_concurrency` 与 `max_attempts` 均落在 PostgreSQL `int32` 合法范围内。任一字段越界或为空，创建会返回错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。工作流期限、心跳判活和状态时间戳统一以 PostgreSQL `clock_timestamp()` 为单一时钟源，嵌入运行维护循环时需同时配置正的 `PollInterval` 与 `ClaimBatch`。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [时钟与边界决策 D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [形式化验证边界 D021](DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷)
 
-首次领取先在数据库独占任务和工作流名额。非空响应进入 gRPC 本机发送队列且 RPC 成功结束时记 `WAITING`。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。
+首次领取先在数据库同步登记实例活性、独占任务和工作流名额，并在返回响应前同步写入 `WAITING` 与 20 秒首报期限。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。[同步领取决策 D023](DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交)
 
 领取后满 20 秒仍未收到首报，该执行可回收且次数不变，即使节点仍为其他任务发送心跳。已确认的执行按实例判活，距最后一次有效 Pull 或 Heartbeat 的接收时间满 20 秒后可回收。实例在失联后恢复时，Scheduler 先处理该实例已到期的执行，再更新实例活动时间。步骤业务失败或执行被回收后，有剩余次数就重新就绪。用尽次数则在同一事务让工作流失败并取消其他未完成步骤。
 

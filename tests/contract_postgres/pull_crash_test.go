@@ -32,15 +32,13 @@ func TestSchedulerExitBeforePullResponse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	id := submit(t, ctx, client, "contract.parallel")
-	ready := entered(t, ctx, client, id, "missing", workflow.Ready)
+	entered(t, ctx, client, id, "missing", workflow.Ready)
 	active := pull(t, ctx, survivor, "A", "peer")
 	if revoked, err := survivor.Heartbeat(ctx, "A", active.ExecutionID); err != nil || len(revoked) != 0 {
 		t.Fatalf("confirm A's running step: cancelled %v, err %v", revoked, err)
 	}
 	old, started := pullFromExitingScheduler(t, ctx, schema, id)
-	if got := entered(t, ctx, client, id, "missing", workflow.Ready); got != ready {
-		t.Fatalf("unsent assignment changed READY entry time from %d to %d", ready, got)
-	}
+	entered(t, ctx, client, id, "missing", workflow.Waiting)
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()

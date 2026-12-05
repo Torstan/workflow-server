@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -58,15 +57,13 @@ func TestCreateRejectsInvalidCommandsBeforeStore(t *testing.T) {
 
 func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
 	svc := &workerService{}
-	pullCtx := svc.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: pb.WorkerScheduler_PullTask_FullMethodName})
-	hbCtx := svc.TagRPC(context.Background(), &stats.RPCTagInfo{FullMethodName: pb.WorkerScheduler_Heartbeat_FullMethodName})
 
 	for _, req := range []*pb.PullTaskRequest{
 		{TaskType: "tp", TaskVersion: 1},
 		{InstanceId: "w", TaskVersion: 1},
 		{InstanceId: "w", TaskType: "tp", TaskVersion: 0},
 	} {
-		if _, err := svc.PullTask(pullCtx, req); status.Code(err) != codes.InvalidArgument {
+		if _, err := svc.PullTask(context.Background(), req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("PullTask(%v) = %v, want InvalidArgument", req, err)
 		}
 	}
@@ -75,7 +72,7 @@ func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
 		{InstanceId: "w", ActiveExecutionIds: []string{""}},
 		{InstanceId: "w", ActiveExecutionIds: []string{"a", "a"}},
 	} {
-		if _, err := svc.Heartbeat(hbCtx, req); status.Code(err) != codes.InvalidArgument {
+		if _, err := svc.Heartbeat(context.Background(), req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("Heartbeat(%v) = %v, want InvalidArgument", req, err)
 		}
 	}

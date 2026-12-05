@@ -28,7 +28,7 @@ func newSchedulerTestPools(t *testing.T, schedMaxConns int32) (*pgxpool.Pool, *p
 	return schedPool, adminPool
 }
 
-func startTestWorkerRPC(t *testing.T, s *Scheduler) (pb.WorkerSchedulerClient, func()) {
+func startTestWorkerRPC(t *testing.T, s *Scheduler) pb.WorkerSchedulerClient {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -53,7 +53,7 @@ func startTestWorkerRPC(t *testing.T, s *Scheduler) (pb.WorkerSchedulerClient, f
 			t.Error(err)
 		}
 	})
-	return pb.NewWorkerSchedulerClient(conn), srv.GracefulStop
+	return pb.NewWorkerSchedulerClient(conn)
 }
 
 func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
@@ -63,8 +63,8 @@ func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
 
 	olderSched := NewPostgres(schedPool)
 	newerSched := NewPostgres(adminPool)
-	olderClient, _ := startTestWorkerRPC(t, olderSched)
-	newerClient, _ := startTestWorkerRPC(t, newerSched)
+	olderClient := startTestWorkerRPC(t, olderSched)
+	newerClient := startTestWorkerRPC(t, newerSched)
 
 	// Saturate olderSched's single DB connection so the earlier Heartbeat RPC waits on pool acquisition.
 	held, err := schedPool.Acquire(ctx)
@@ -112,15 +112,15 @@ func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
 	}
 }
 
-func TestFinishPullLockWaitDoesNotShiftWaitingTimestamp(t *testing.T) {
+func TestPullTaskLockWaitDoesNotShiftWorkerHeartbeatAndCommitsWaiting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	schedPool, adminPool := newSchedulerTestPools(t, 4)
 
 	sched := NewPostgres(schedPool)
-	client, drain := startTestWorkerRPC(t, sched)
+	client := startTestWorkerRPC(t, sched)
 
-	// Register worker_session row so we can lock it during FinishPull.
+	// Register worker_session row so we can lock it while PullTask is in flight.
 	if _, err := client.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "w-lock"}); err != nil {
 		t.Fatal(err)
 	}
@@ -145,13 +145,17 @@ func TestFinishPullLockWaitDoesNotShiftWaitingTimestamp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// PullTask sends the response to the client while server-side HandleRPC(*stats.End) blocks on worker_session lock.
-	resp, err := client.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "w-lock", TaskType: "work", TaskVersion: 1})
-	if err != nil || resp.GetTask() == nil {
-		t.Fatalf("PullTask = (%v, %v), want assigned task", resp, err)
+	type pullRes struct {
+		resp *pb.PullTaskResponse
+		err  error
 	}
+	done := make(chan pullRes, 1)
+	go func() {
+		resp, err := client.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "w-lock", TaskType: "work", TaskVersion: 1})
+		done <- pullRes{resp, err}
+	}()
 
-	// Hold the lock for 200ms after response delivery, capture DB time, then release so FinishPull completes.
+	// Hold the worker_session lock for 200ms while PullTask waits, then capture DB time before releasing.
 	time.Sleep(200 * time.Millisecond)
 	var afterLockWait time.Time
 	if err := adminPool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&afterLockWait); err != nil {
@@ -160,17 +164,27 @@ func TestFinishPullLockWaitDoesNotShiftWaitingTimestamp(t *testing.T) {
 	if err := lockTx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	drain()
 
+	res := <-done
+	if res.err != nil || res.resp.GetTask() == nil {
+		t.Fatalf("PullTask = (%v, %v), want assigned task", res.resp, res.err)
+	}
+
+	seen, online, err := sched.GetWorkerStatus(ctx, "w-lock")
+	if err != nil || !online || seen.IsZero() {
+		t.Fatalf("worker status = (%v, %t, %v), want online", seen, online, err)
+	}
+	if seen.After(afterLockWait) {
+		t.Fatalf("worker_session last_heartbeat_at = %v shifted past lock-wait checkpoint %v", seen, afterLockWait)
+	}
+
+	// WAITING must already be committed synchronously when PullTask returns (without draining the server).
 	detail, err := sched.Detail(ctx, id)
 	if err != nil || len(detail.Steps) != 1 {
 		t.Fatalf("Detail = (%+v, %v), want 1 step", detail, err)
 	}
 	step := detail.Steps[0]
-	if step.Status != model.Waiting {
-		t.Fatalf("step status = %s, want WAITING", step.Status)
-	}
-	if step.StateChangedAtUnixMicro > afterLockWait.UnixMicro() {
-		t.Fatalf("WAITING state_changed_at_us = %d shifted past lock-wait checkpoint %d", step.StateChangedAtUnixMicro, afterLockWait.UnixMicro())
+	if step.Status != model.Waiting || step.StateChangedAtUnixMicro <= 0 {
+		t.Fatalf("step = %+v, want WAITING with positive state_changed_at_us", step)
 	}
 }

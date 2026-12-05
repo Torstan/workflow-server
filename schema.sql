@@ -94,7 +94,7 @@ COMMENT ON COLUMN task.task_version IS
 COMMENT ON COLUMN task.execution_id IS
   '当前领取或仍保留结果回执的执行轮次 ID，用于识别迟到上报和同轮重报。每次领取生成 32 个小写十六进制字符。允许 NULL，非 NULL 值在表内唯一。';
 COMMENT ON COLUMN task.status IS
-  '步骤的调度和执行状态。必填，允许 BLOCKED（待依赖满足）、READY（就绪）、WAITING（已发送待首报）、RUNNING（执行中）、SUCCEEDED（成功）、FAILED（失败）、CANCELLED（取消）。';
+  '步骤的调度和执行状态。必填，允许 BLOCKED（待依赖满足）、READY（就绪）、WAITING（已授予待首报）、RUNNING（执行中）、SUCCEEDED（成功）、FAILED（失败）、CANCELLED（取消）。';
 COMMENT ON COLUMN task.state_changed_at_us IS
   '步骤最近一次进入当前状态的时间，供详情查询。以 Unix 微秒表示，默认取数据库当前时间，不可为 NULL。存储范围为 -9223372036854775808 至 9223372036854775807。';
 COMMENT ON COLUMN task.join_policy IS
@@ -149,7 +149,7 @@ CREATE TABLE IF NOT EXISTS worker_session (
 COMMENT ON COLUMN worker_session.instance_id IS
   'worker 进程的实例 ID，用于查询活跃状态和协调执行续期。接收非空文本，数据库主键保证唯一且不可为 NULL。worker SDK 由主机名、启动时的 Unix 微秒和随机数生成。';
 COMMENT ON COLUMN worker_session.last_heartbeat_at IS
-  '最近一次被接受的心跳或成功 Pull 的接收时刻，空 Pull 也计入。必填时间戳，只在接收时刻更晚时更新。满 20 秒未更新时，该实例的已确认执行可被回收。';
+  '最近一次有效心跳或 Pull 的接收时刻，空 Pull 也计入。必填时间戳，只在接收时刻更晚时更新。满 20 秒未更新时，该实例的已确认执行可被回收。';
 CREATE INDEX IF NOT EXISTS idx_worker_session_heartbeat ON worker_session(last_heartbeat_at,instance_id);
 
 CREATE INDEX IF NOT EXISTS idx_task_pull ON task(task_type,task_version,workflow_id,priority DESC) WHERE status='READY' AND lease_expires_at IS NULL;

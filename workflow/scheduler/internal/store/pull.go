@@ -34,14 +34,14 @@ const (
 		)`
 )
 
-// ClaimTask reserves one workflow slot before the response can be sent. READY
-// with a first-report deadline is exclusive, even before FinishPull records WAITING.
-func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, error) {
-	assigned, releaseNeeded, err := s.claimTask(ctx, req, executionID)
+// ClaimTask registers worker activity, reserves one workflow slot, and commits
+// WAITING with a finite first-report deadline before returning the assignment.
+func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string, receivedAt time.Time) (*workerpb.AssignedTask, error) {
+	assigned, releaseNeeded, err := s.claimTask(ctx, req, executionID, receivedAt)
 	if err != nil {
 		if releaseNeeded {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			_ = s.ReleaseUnsent(releaseCtx, req.InstanceId, executionID)
+			_ = s.releaseUnsent(releaseCtx, req.InstanceId, executionID)
 			cancel()
 		}
 		return nil, err
@@ -49,12 +49,13 @@ func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest,
 	return assigned, nil
 }
 
-func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, bool, error) {
+func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string, receivedAt time.Time) (*workerpb.AssignedTask, bool, error) {
 	conn, err := s.DB.Acquire(ctx)
 	if err != nil {
 		return nil, false, err
 	}
 	defer conn.Release()
+	receivedAgeUS := elapsedMicros(receivedAt)
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return nil, false, err
@@ -67,6 +68,9 @@ func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest,
 			cancel()
 		}
 	}()
+	if err := observeWorker(ctx, tx, req.InstanceId, receivedAgeUS, nil); err != nil {
+		return nil, false, err
+	}
 	var wid string
 	err = tx.QueryRow(ctx, claimWorkflowSQL, req.TaskType, req.TaskVersion).Scan(&wid)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -128,7 +132,9 @@ func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest,
 		locked AS (SELECT w.id,w.deadline_at,w.input_type_url,w.input_data FROM workflow w JOIN task t ON t.workflow_id=w.id
 		WHERE t.execution_id=$2 AND t.lease_owner=$1 AND w.status='RUNNING' AND w.deadline_at>(SELECT at FROM observed)
 		FOR UPDATE OF w)
-		UPDATE task t SET lease_expires_at=observed.at+`+faultInterval+` FROM locked w,observed
+		UPDATE task t SET status='WAITING',
+		state_changed_at_us=(extract(epoch FROM observed.at)*1000000)::bigint,
+		lease_expires_at=observed.at+`+faultInterval+` FROM locked w,observed
 		WHERE w.id=t.workflow_id AND w.deadline_at>clock_timestamp() AND observed.at+`+faultInterval+`>clock_timestamp()
 		AND t.status='READY' AND t.lease_owner=$1 AND t.execution_id=$2 AND t.lease_expires_at='infinity'
 		RETURNING w.id,t.task_key,w.input_type_url,w.input_data,
@@ -212,43 +218,16 @@ func observeWorker(ctx context.Context, tx pgx.Tx, owner string, receivedAgeUS i
 	return err
 }
 
-func (s *Postgres) FinishPull(ctx context.Context, instanceID, executionID string, receivedAt, sentAt time.Time) error {
-	conn, err := s.DB.Acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Release()
-	receivedAgeUS := elapsedMicros(receivedAt)
-	sentAgeUS := elapsedMicros(sentAt)
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		var ids []string
-		if executionID != "" {
-			ids = []string{executionID}
-		}
-		if err := observeWorker(ctx, tx, instanceID, receivedAgeUS, ids); err != nil {
-			return err
-		}
-		if executionID == "" {
-			return nil
-		}
-		_, err := tx.Exec(ctx, `UPDATE task t SET status='WAITING',
-			state_changed_at_us=(extract(epoch FROM (now()-($3::bigint*interval '1 microsecond')))*1000000)::bigint
-			FROM workflow w
-			WHERE t.workflow_id=w.id AND w.status='RUNNING' AND w.deadline_at>clock_timestamp()
-			AND t.lease_owner=$1 AND t.execution_id=$2 AND t.status='READY' AND isfinite(t.lease_expires_at) AND t.lease_expires_at>clock_timestamp()`,
-			instanceID, executionID, sentAgeUS)
-		return err
-	})
-}
-
-func (s *Postgres) ReleaseUnsent(ctx context.Context, instanceID, executionID string) error {
+func (s *Postgres) releaseUnsent(ctx context.Context, instanceID, executionID string) error {
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT w.id FROM workflow w JOIN task t ON t.workflow_id=w.id
 			WHERE t.lease_owner=$1 AND t.execution_id=$2 FOR UPDATE OF w`, instanceID, executionID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `WITH released AS (UPDATE task SET lease_owner=NULL,execution_id=NULL,lease_expires_at=NULL
-			WHERE lease_owner=$1 AND execution_id=$2 AND status='READY' AND lease_expires_at IS NOT NULL
+		_, err := tx.Exec(ctx, `WITH released AS (UPDATE task SET status='READY',
+			lease_owner=NULL,execution_id=NULL,lease_expires_at=NULL,
+			state_changed_at_us=CASE WHEN status<>'READY' THEN `+stateTimeSQL+` ELSE state_changed_at_us END
+			WHERE lease_owner=$1 AND execution_id=$2 AND status IN ('READY','WAITING') AND lease_expires_at IS NOT NULL
 			RETURNING workflow_id) UPDATE workflow w SET running_tasks=running_tasks-1 FROM released WHERE w.id=released.workflow_id`,
 			instanceID, executionID)
 		return err
@@ -447,8 +426,8 @@ func (s *Postgres) ReclaimExpiredTasks(ctx context.Context) error {
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 			var id string
 			running := false
-			// Pending grants need only the workflow lock. A successful Pull may
-			// never have been observed, so there may be no worker_session row.
+			// Pending grants expire independently on task.lease_expires_at even while
+			// the instance stays online, so they only need the workflow lock.
 			err := tx.QueryRow(ctx, `SELECT t.execution_id FROM workflow w JOIN task t ON t.workflow_id=w.id
 				WHERE w.status='RUNNING' AND w.deadline_at>statement_timestamp()
 				AND (t.lease_expires_at<=statement_timestamp() OR (t.lease_expires_at='infinity'

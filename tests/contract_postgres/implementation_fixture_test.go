@@ -215,13 +215,12 @@ func workerEndpoints(t *testing.T, d *pgDriver) [2]workerEndpoint {
 	t.Helper()
 	var ep [2]workerEndpoint
 	for i, s := range d.Schedulers {
-		c, _ := connectWorker(t, s)
-		ep[i] = workerEndpoint{rpc: c, scheduler: s}
+		ep[i] = workerEndpoint{rpc: connectWorker(t, s), scheduler: s}
 	}
 	return ep
 }
 
-func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOption) (pb.WorkerSchedulerClient, func()) {
+func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOption) pb.WorkerSchedulerClient {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -242,7 +241,7 @@ func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOpti
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return pb.NewWorkerSchedulerClient(conn), srv.GracefulStop
+	return pb.NewWorkerSchedulerClient(conn)
 }
 
 type mergeSpec struct {
@@ -277,7 +276,7 @@ func mergeWorkflow(t *testing.T, ctx context.Context, spec mergeSpec) (*pgDriver
 	if err != nil {
 		t.Fatal(err)
 	}
-	rpc, _ := connectWorker(t, d.Schedulers[0])
+	rpc := connectWorker(t, d.Schedulers[0])
 	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, id
 }
 
@@ -309,7 +308,7 @@ func workflowQueryFixtures(t *testing.T) (*pgDriver, func(int) *httptest.Server,
 	if err != nil || d.Cancel(ctx, id) != nil {
 		t.Fatalf("seed cancelled workflow: %v", err)
 	}
-	rpc, _ := connectWorker(t, d.Schedulers[1])
+	rpc := connectWorker(t, d.Schedulers[1])
 	startHTTP := func(idx int) *httptest.Server {
 		b := app.New(workflow.NewService(d.Schedulers[idx]))
 		b.Register("demo.async", demo.AsyncBuilder{})
@@ -330,7 +329,6 @@ func workersWithPausableMaintenance(t *testing.T) (*pgDriver, [2]workerEndpoint,
 type transportFixture struct {
 	*pgDriver
 	a, b            pb.WorkerSchedulerClient
-	drainA          func()
 	workerStatus    func(context.Context, string) (time.Time, bool, error)
 	now             func(context.Context) (time.Time, error)
 	checkInvariants func(context.Context) error
@@ -340,10 +338,10 @@ func transportClients(t *testing.T, options ...grpc.ServerOption) transportFixtu
 	t.Helper()
 	pool := newPool(t)
 	d := startDriver(t, pool)
-	a, drain := connectWorker(t, d.Schedulers[0], options...)
-	b, _ := connectWorker(t, d.Schedulers[1])
+	a := connectWorker(t, d.Schedulers[0], options...)
+	b := connectWorker(t, d.Schedulers[1])
 	return transportFixture{
-		pgDriver: d, a: a, b: b, drainA: drain,
+		pgDriver: d, a: a, b: b,
 		workerStatus: d.Schedulers[1].GetWorkerStatus,
 		now: func(ctx context.Context) (time.Time, error) {
 			var ts time.Time
@@ -357,7 +355,7 @@ func crashSurvivor(t *testing.T) (*pgDriver, workerEndpoint, string) {
 	t.Helper()
 	pool := newPool(t)
 	d := startDriver(t, pool)
-	rpc, _ := connectWorker(t, d.Schedulers[0])
+	rpc := connectWorker(t, d.Schedulers[0])
 	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, pgtest.SchemaOf(pool)
 }
 
@@ -392,7 +390,7 @@ func newClaimRaceFixture(t *testing.T, ctx context.Context) claimRaceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rpc, _ := connectWorker(t, d.Schedulers[0])
+	rpc := connectWorker(t, d.Schedulers[0])
 	return claimRaceFixture{adminPool: adminPool, client: d, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, stopMaintenance: d.stop, id: id}
 }
 
@@ -452,7 +450,7 @@ func newReconcileRaceFixture(t *testing.T, ctx context.Context) reconcileRaceFix
 		entered(t, ctx, d, id, "step", workflow.Ready)
 	}
 	d.stop()
-	rpc, _ := connectWorker(t, d.Schedulers[0])
+	rpc := connectWorker(t, d.Schedulers[0])
 	lockW1 := func() func() {
 		tx, err := pool.Begin(ctx)
 		if err != nil {

@@ -24,28 +24,28 @@ func TestE2EParallelSpeedupAndPriorityDispatch(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
-		// Use 4 concurrent workflows (each 200ms) so multi-slot speedup is measured without
-		// single-workflow FinishPull/SKIP LOCKED row-lock contention on back-to-back pulls.
-		ids := make([]string, 4)
-		for i := range ids {
-			id, err := sys.WorkflowAt(i%2).Create(ctx, workflow.CreateRequest{
-				Type: "e2e.speedup", Version: 1, MaxConcurrency: 1, Timeout: 30 * time.Second,
-				Input: planEnvelope(t, workflowPlan{Steps: map[string]stepAction{"run": {DelayMs: 200}}}),
-				Tasks: []workflow.TaskDefinition{{Key: "run", Type: "e2e.work", Version: 1, MaxAttempts: 2}},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			waitStepStatus(t, ctx, sys.WorkflowAt(0), id, "run", workflow.Ready)
-			ids[i] = id
+		// A single workflow with 4 parallel 200ms steps must saturate a 4-slot worker.
+		steps, tasks := map[string]stepAction{}, make([]workflow.TaskDefinition, 4)
+		for i := range tasks {
+			k := fmt.Sprintf("run%d", i)
+			steps[k] = stepAction{DelayMs: 200}
+			tasks[i] = workflow.TaskDefinition{Key: k, Type: "e2e.work", Version: 1, MaxAttempts: 2}
+		}
+		id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
+			Type: "e2e.speedup", Version: 1, MaxConcurrency: 4, Timeout: 30 * time.Second,
+			Input: planEnvelope(t, workflowPlan{Steps: steps}), Tasks: tasks,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, task := range tasks {
+			waitStepStatus(t, ctx, sys.WorkflowAt(0), id, task.Key, workflow.Ready)
 		}
 		startWorkerProcess(t, workerConfig{Name: "w-fast", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 4, Types: "e2e.work:1"})
 		obs.waitReady(t, "w-fast")
 
-		for _, id := range ids {
-			if res := waitTerminal(t, ctx, sys.WorkflowAt(1), id); res.Status != workflow.Succeeded {
-				t.Fatalf("parallel workflow %s status=%s", id, res.Status)
-			}
+		if res := waitTerminal(t, ctx, sys.WorkflowAt(1), id); res.Status != workflow.Succeeded {
+			t.Fatalf("parallel workflow %s status=%s", id, res.Status)
 		}
 		var minStart, maxEnd time.Time
 		for _, ev := range obs.snapshot() {
