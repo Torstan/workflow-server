@@ -27,28 +27,32 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 	log := slog.Default()
 	maint := time.NewTicker(c.PollInterval)
 	defer maint.Stop()
+	steps := []struct {
+		name string
+		fn   func() error
+	}{
+		{"expire workflows", func() error { return s.repo.ExpireWorkflows(ctx) }},
+		{"reclaim worker executions", func() error { return s.repo.ReclaimExpiredTasks(ctx) }},
+		{"promote dependencies", func() error { return s.repo.PromoteDependencies(ctx) }},
+		{"reconcile workflows", func() error { return s.repo.ReconcileWorkflows(ctx) }},
+		{"complete reporting workflows", func() error { return s.repo.CompleteReportingWorkflows(ctx, c.ClaimBatch) }},
+		{"prune worker sessions", func() error { return s.repo.PruneExpiredWorkerSessions(ctx, workerSessionRetention) }},
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-maint.C:
-			if x := s.repo.ExpireWorkflows(ctx); x != nil {
-				logMaintenanceError(log, ctx, "expire workflows", x)
-			}
-			if x := s.repo.ReclaimExpiredTasks(ctx); x != nil {
-				logMaintenanceError(log, ctx, "reclaim worker executions", x)
-			}
-			if x := s.repo.PromoteDependencies(ctx); x != nil {
-				logMaintenanceError(log, ctx, "promote dependencies", x)
-			}
-			if x := s.repo.ReconcileWorkflows(ctx); x != nil {
-				logMaintenanceError(log, ctx, "reconcile workflows", x)
-			}
-			if x := s.repo.CompleteReportingWorkflows(ctx, c.ClaimBatch); x != nil {
-				logMaintenanceError(log, ctx, "complete reporting workflows", x)
-			}
-			if x := s.repo.PruneExpiredWorkerSessions(ctx, workerSessionRetention); x != nil {
-				logMaintenanceError(log, ctx, "prune worker sessions", x)
+			for _, step := range steps {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if err := step.fn(); err != nil {
+					logMaintenanceError(log, ctx, step.name, err)
+					if ctx.Err() != nil {
+						return nil
+					}
+				}
 			}
 		}
 	}

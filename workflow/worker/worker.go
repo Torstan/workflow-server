@@ -22,6 +22,7 @@ import (
 
 const (
 	heartbeatInterval = time.Second
+	emptyPollInterval = 20 * time.Millisecond
 	lossTimeout       = 20 * time.Second
 )
 
@@ -116,7 +117,7 @@ func (r *runner) pull(ctx context.Context, handlers []Handler) error {
 			return err
 		}
 		if task == nil {
-			pause(ctx)
+			pause(ctx, emptyPollInterval)
 			r.probe <- struct{}{}
 			continue
 		}
@@ -226,7 +227,7 @@ func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, 
 		if !transient(err) {
 			return fmt.Errorf("report result for %s: %w", id, err)
 		}
-		pause(reportCtx)
+		pause(reportCtx, heartbeatInterval)
 	}
 	return nil
 }
@@ -286,9 +287,9 @@ func (r *runner) heartbeat(ctx context.Context) error {
 	}
 }
 
-func pause(ctx context.Context) {
+func pause(ctx context.Context, d time.Duration) {
 	select {
-	case <-time.After(heartbeatInterval):
+	case <-time.After(d):
 	case <-ctx.Done():
 	}
 }

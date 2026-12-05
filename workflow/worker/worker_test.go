@@ -326,6 +326,31 @@ func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
 }
 
 func TestIdleWorkerBoundsEmptyPullsAcrossSlots(t *testing.T) {
+	measureEmptyPulls := func(slots int) int32 {
+		p := newPeer()
+		p.acceptAllTypes = true
+		handlers := make([]worker.Handler, 4)
+		for i := range handlers {
+			handlers[i] = worker.Handler{
+				TaskType: string(rune('a' + i)), TaskVersion: 1,
+				Execute: func(context.Context, *pb.AssignedTask) (*anypb.Any, error) { return nil, nil },
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- worker.Run(ctx, p, slots, handlers...) }()
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+		<-done
+		return p.pullCount.Load()
+	}
+
+	singleSlotPulls := measureEmptyPulls(1)
+	multiSlotPulls := measureEmptyPulls(8)
+	if singleSlotPulls < 4 || multiSlotPulls > singleSlotPulls*2 {
+		t.Fatalf("empty pulls did not stay bounded across slots: 1 slot=%d, 8 slots=%d (want >=4 and 8-slot <= 2x 1-slot)", singleSlotPulls, multiSlotPulls)
+	}
+
 	p := newPeer()
 	p.acceptAllTypes = true
 	p.ack.Store(true)
@@ -354,10 +379,6 @@ func TestIdleWorkerBoundsEmptyPullsAcrossSlots(t *testing.T) {
 	go func() { done <- worker.Run(ctx, p, 8, handlers...) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	time.Sleep(1500 * time.Millisecond)
-	if pulls := p.pullCount.Load(); pulls > 12 {
-		t.Fatalf("idle worker with 8 slots and 4 handlers made %d empty PullTask calls in 1.5s, want <= 12", pulls)
-	}
 	for i := range 8 {
 		p.offers <- offer(string(rune('1'+i)), time.Minute)
 	}
