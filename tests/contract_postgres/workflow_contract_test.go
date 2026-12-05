@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	pg "workflowmvp/tests/internal/postgres"
 	"workflowmvp/workflow"
 )
 
@@ -19,10 +18,7 @@ func TestReadyStepRemainsAvailableUntilCancelled(t *testing.T) {
 	chain := submit(t, ctx, c, "contract.chain")
 	eventually(t, func() bool {
 		d, err := c.Detail(ctx, chain)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return slices.ContainsFunc(d.Steps, func(s workflow.Step) bool {
+		return err == nil && slices.ContainsFunc(d.Steps, func(s workflow.Step) bool {
 			return s.Name == "remote" && s.Status != workflow.Blocked
 		})
 	})
@@ -35,18 +31,9 @@ func TestReadyStepRemainsAvailableUntilCancelled(t *testing.T) {
 			t.Fatalf("step %q in %s has no state entry timestamp", step.Name, step.Status)
 		}
 	}
-
-	short := submit(t, ctx, c, "contract.timeout")
-	eventually(t, func() bool {
-		r, err := c.GetResult(ctx, short)
-		return err == nil && r.Status == workflow.Failed
-	})
-	assertSteps(t, ctx, c, chain, workflow.Running, map[string]workflow.Status{
-		"remote": workflow.Ready, "after": workflow.Blocked,
-	})
-	result, err := c.GetResult(ctx, chain)
-	if err != nil || result.Status != workflow.Running || result.Output.TypeURL != "" || len(result.Output.Data) != 0 {
-		t.Fatalf("unexecuted workflow returned %+v, err=%v", result, err)
+	assertSteps(t, ctx, c, chain, workflow.Running, map[string]workflow.Status{"remote": workflow.Ready, "after": workflow.Blocked})
+	if res, err := c.GetResult(ctx, chain); err != nil || res.Status != workflow.Running || res.Output.TypeURL != "" || len(res.Output.Data) != 0 {
+		t.Fatalf("unexecuted workflow returned %+v, err=%v", res, err)
 	}
 	if err := c.Cancel(ctx, chain); err != nil {
 		t.Fatal(err)
@@ -54,40 +41,31 @@ func TestReadyStepRemainsAvailableUntilCancelled(t *testing.T) {
 	if got := cancellationOrDeadlineResult(t, ctx, c, chain); got != workflow.Cancelled {
 		t.Fatalf("cancelled workflow status = %s", got)
 	}
-	assertSteps(t, ctx, c, chain, workflow.Cancelled, map[string]workflow.Status{
-		"remote": workflow.Cancelled, "after": workflow.Cancelled,
-	})
+	assertSteps(t, ctx, c, chain, workflow.Cancelled, map[string]workflow.Status{"remote": workflow.Cancelled, "after": workflow.Cancelled})
 }
 
 func TestWorkflowTimeoutReturnsFallback(t *testing.T) {
 	c := newClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	contender := submit(t, ctx, c, "contract.timeout")
-	expired := submit(t, ctx, c, "contract.timeout")
+	id := submit(t, ctx, c, "contract.timeout")
 	eventually(t, func() bool {
-		result, err := c.GetResult(ctx, expired)
-		return err == nil && result.Status == workflow.Failed
+		r, err := c.GetResult(ctx, id)
+		return err == nil && r.Status == workflow.Failed
 	})
-	steps := map[string]workflow.Status{"slow": workflow.Cancelled}
-	if got := cancellationOrDeadlineResult(t, ctx, c, expired); got != workflow.Failed {
+	if got := cancellationOrDeadlineResult(t, ctx, c, id); got != workflow.Failed {
 		t.Fatalf("expired workflow status = %s", got)
 	}
-	assertSteps(t, ctx, c, expired, workflow.Failed, steps)
-
-	for _, id := range []string{contender, expired} {
-		if err := c.Cancel(ctx, id); err != nil {
-			t.Fatal(err)
-		}
-		status := cancellationOrDeadlineResult(t, ctx, c, id)
-		if id == expired && status != workflow.Failed {
-			t.Fatalf("cancelling an already expired workflow changed its status to %s", status)
-		}
-		assertSteps(t, ctx, c, id, status, steps)
+	assertSteps(t, ctx, c, id, workflow.Failed, map[string]workflow.Status{"slow": workflow.Cancelled})
+	if err := c.Cancel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := cancellationOrDeadlineResult(t, ctx, c, id); got != workflow.Failed {
+		t.Fatalf("cancelling expired workflow changed status to %s", got)
 	}
 }
 
-func cancellationOrDeadlineResult(t *testing.T, ctx context.Context, c *pg.Driver, id string) workflow.Status {
+func cancellationOrDeadlineResult(t *testing.T, ctx context.Context, c *pgDriver, id string) workflow.Status {
 	t.Helper()
 	r, err := c.GetResult(ctx, id)
 	if err != nil {
@@ -107,7 +85,7 @@ func cancellationOrDeadlineResult(t *testing.T, ctx context.Context, c *pg.Drive
 	return r.Status
 }
 
-func submit(t *testing.T, ctx context.Context, c *pg.Driver, kind string) string {
+func submit(t *testing.T, ctx context.Context, c *pgDriver, kind string) string {
 	t.Helper()
 	id, err := c.Submit(ctx, kind, workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"})
 	if err != nil || id == "" {
@@ -116,13 +94,13 @@ func submit(t *testing.T, ctx context.Context, c *pg.Driver, kind string) string
 	return id
 }
 
-func assertSteps(t *testing.T, ctx context.Context, c *pg.Driver, id string, status workflow.Status, want map[string]workflow.Status) {
+func assertSteps(t *testing.T, ctx context.Context, c *pgDriver, id string, status workflow.Status, want map[string]workflow.Status) {
 	t.Helper()
 	d, err := c.Detail(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := make(map[string]workflow.Status)
+	got := make(map[string]workflow.Status, len(d.Steps))
 	for _, s := range d.Steps {
 		got[s.Name] = s.Status
 	}

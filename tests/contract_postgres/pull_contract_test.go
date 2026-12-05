@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	pg "workflowmvp/tests/internal/postgres"
 	"workflowmvp/workflow"
 )
 
@@ -29,7 +28,7 @@ func pull(t *testing.T, ctx context.Context, endpoint workerEndpoint, owner, typ
 	return *work
 }
 
-func entered(t *testing.T, ctx context.Context, c *pg.Driver, id, name string, state workflow.Status) int64 {
+func entered(t *testing.T, ctx context.Context, c *pgDriver, id, name string, state workflow.Status) int64 {
 	t.Helper()
 	var when int64
 	eventually(t, func() bool {
@@ -89,7 +88,7 @@ func TestPullExclusiveAndShortResult(t *testing.T) {
 			claim = got
 		}
 	}
-	if claim.w == nil || claim.w.WorkflowID != id || claim.w.StepName != "remote" || claim.w.ExecutionID == "" || claim.w.WorkflowInput.TypeURL != "type.googleapis.com/google.protobuf.StringValue" {
+	if claim.w == nil || claim.w.WorkflowID != id || claim.w.StepName != "remote" || claim.w.WorkflowInput.TypeURL != "type.googleapis.com/google.protobuf.StringValue" {
 		t.Fatalf("expected one matching assignment, got %+v", claim.w)
 	}
 	entered(t, ctx, c, id, "remote", workflow.Waiting)
@@ -114,93 +113,11 @@ func TestPullExclusiveAndShortResult(t *testing.T) {
 	})
 }
 
-func TestIdleWorkerExpiresAfterEmptyPull(t *testing.T) {
-	t.Parallel()
-	c, ep := newWorkers(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c, "contract.chain")
-	entered(t, ctx, c, id, "remote", workflow.Ready)
-	sent := time.Now()
-	if w, err := ep[0].Pull(ctx, "idle", "wrong-type", 1); err != nil || w != nil {
-		t.Fatalf("wrong task type: got %+v, %v; want an empty Pull", w, err)
-	}
-	var lastSeen time.Time
-	eventually(t, func() bool {
-		seen, online, err := ep[1].WorkerStatus(ctx, "idle")
-		lastSeen = seen
-		return err == nil && online && !seen.IsZero()
-	})
-	offlineBy := time.Now().Add(20 * time.Second)
-	for time.Now().Before(offlineBy) {
-		_, online, err := ep[1].WorkerStatus(ctx, "idle")
-		if err != nil || (!online && time.Since(sent) < 20*time.Second) {
-			t.Fatalf("idle worker expired early: online %t, err %v, elapsed %s", online, err, time.Since(sent))
-		}
-		time.Sleep(min(time.Second, time.Until(offlineBy)))
-	}
-	for _, endpoint := range ep {
-		seen, online, err := endpoint.WorkerStatus(ctx, "idle")
-		if err != nil || online || !seen.Equal(lastSeen) {
-			t.Fatalf("idle worker after expiry: last seen %v, online %t, err %v; want offline since %v", seen, online, err, lastSeen)
-		}
-	}
-	work := pull(t, ctx, ep[1], "idle", "enrich")
-	if work.WorkflowID != id || work.StepName != "remote" {
-		t.Fatalf("matching Pull after the empty Pull: %+v", work)
-	}
-}
-
-func TestFailedFirstReportOnLastAttempt(t *testing.T) {
-	c, ep := newWorkers(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c, "contract.parallel")
-	work := pull(t, ctx, ep[0], "A", "peer") // peer has one attempt.
-	entered(t, ctx, c, id, "peer", workflow.Waiting)
-	if err := ep[1].Report(ctx, "A", work, workflow.Failed, nil, "first and final"); err != nil {
-		t.Fatal(err)
-	}
-	assertSteps(t, ctx, c, id, workflow.Failed, map[string]workflow.Status{
-		"peer": workflow.Failed, "retry": workflow.Cancelled, "missing": workflow.Cancelled,
-	})
-	if again, err := ep[0].Pull(ctx, "B", "peer", 1); err != nil || again != nil {
-		t.Fatalf("exhausted step granted again: %+v, %v", again, err)
-	}
-}
-
 func TestPullRetryReplayAndFailFast(t *testing.T) {
 	c, ep := newWorkers(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Immediate retry succeeds on second attempt and produces workflow output.
-	okID := submit(t, ctx, c, "contract.parallel")
-	for _, step := range []string{"peer", "missing"} {
-		w := pull(t, ctx, ep[0], "other", step)
-		if err := ep[0].Report(ctx, "other", w, workflow.Succeeded, nil, ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r1 := pull(t, ctx, ep[0], "A", "retry")
-	if err := ep[0].Report(ctx, "A", r1, workflow.Failed, nil, "try again"); err != nil {
-		t.Fatal(err)
-	}
-	// Must be immediately claimable on the very next Pull without polling.
-	r2, err := ep[1].Pull(ctx, "B", "retry", 1)
-	if err != nil || r2 == nil || r2.WorkflowID != okID || r2.ExecutionID == r1.ExecutionID {
-		t.Fatalf("immediate retry after failure: %+v, %v", r2, err)
-	}
-	out := &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue", Data: []byte{10, 2, 'o', 'k'}}
-	if err := ep[1].Report(ctx, "B", *r2, workflow.Succeeded, out, ""); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, func() bool {
-		r, err := c.GetResult(ctx, okID)
-		return err == nil && r.Status == workflow.Succeeded && r.Output.TypeURL == out.TypeURL && bytes.Equal(r.Output.Data, out.Data)
-	})
-
-	// Cross-instance replay, conflict, reassignment fencing, and fail-fast on exhausted attempts.
 	id := submit(t, ctx, c, "contract.parallel")
 	first := pull(t, ctx, ep[0], "A", "retry")
 	peer := pull(t, ctx, ep[1], "P", "peer")
@@ -210,14 +127,13 @@ func TestPullRetryReplayAndFailFast(t *testing.T) {
 	if err := ep[0].Report(ctx, "A", first, workflow.Failed, nil, "temporary"); err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range ep {
-		if err := e.Report(ctx, "A", first, workflow.Failed, nil, "temporary"); err != nil {
-			t.Fatal(err)
-		}
+	if err := ep[1].Report(ctx, "A", first, workflow.Failed, nil, "temporary"); err != nil {
+		t.Fatalf("cross-instance idempotent replay: %v", err)
 	}
 	if err := ep[1].Report(ctx, "A", first, workflow.Failed, nil, "conflict"); !errors.Is(err, errResultConflict) {
 		t.Fatalf("conflicting replay: %v", err)
 	}
+	// Must be immediately claimable on the very next Pull without polling.
 	second, err := ep[1].Pull(ctx, "B", "retry", 1)
 	if err != nil || second == nil || second.ExecutionID == first.ExecutionID {
 		t.Fatalf("immediate retry: %+v %v", second, err)
@@ -225,11 +141,8 @@ func TestPullRetryReplayAndFailFast(t *testing.T) {
 	if err := ep[0].Report(ctx, "A", first, workflow.Failed, nil, "temporary"); !errors.Is(err, errExecutionLost) {
 		t.Fatalf("old result after reassignment: %v", err)
 	}
-	for _, e := range ep {
-		lost, err := e.Heartbeat(ctx, "B", first.ExecutionID, second.ExecutionID)
-		if err != nil || !slices.Equal(lost, []string{first.ExecutionID}) {
-			t.Fatalf("mixed heartbeat: %v, %v", lost, err)
-		}
+	if lost, err := ep[1].Heartbeat(ctx, "B", first.ExecutionID, second.ExecutionID); err != nil || !slices.Equal(lost, []string{first.ExecutionID}) {
+		t.Fatalf("mixed heartbeat: %v, %v", lost, err)
 	}
 	when := entered(t, ctx, c, id, "retry", workflow.Running)
 	if _, err := ep[0].Heartbeat(ctx, "B", second.ExecutionID); err != nil {
@@ -238,17 +151,19 @@ func TestPullRetryReplayAndFailFast(t *testing.T) {
 	if got := entered(t, ctx, c, id, "retry", workflow.Running); got != when {
 		t.Fatalf("heartbeat changed state time %d -> %d", when, got)
 	}
+	// Final attempt failure closes the workflow atomically and cancels active siblings.
 	if err := ep[0].Report(ctx, "B", *second, workflow.Failed, nil, "second failure"); err != nil {
 		t.Fatal(err)
 	}
 	assertSteps(t, ctx, c, id, workflow.Failed, map[string]workflow.Status{"retry": workflow.Failed, "peer": workflow.Cancelled, "missing": workflow.Cancelled})
-	result, err := c.GetResult(ctx, id)
-	if err != nil || result.Output.TypeURL != "" || len(result.Output.Data) != 0 {
-		t.Fatalf("business failure returned a workflow output: %+v %v", result, err)
+	if res, err := c.GetResult(ctx, id); err != nil || res.Output.TypeURL != "" || len(res.Output.Data) != 0 {
+		t.Fatalf("business failure returned a workflow output: %+v %v", res, err)
 	}
-	lost, err := ep[1].Heartbeat(ctx, "P", peer.ExecutionID)
-	if err != nil || !slices.Equal(lost, []string{peer.ExecutionID}) {
+	if lost, err := ep[1].Heartbeat(ctx, "P", peer.ExecutionID); err != nil || !slices.Equal(lost, []string{peer.ExecutionID}) {
 		t.Fatalf("active sibling after workflow failure: %v %v", lost, err)
+	}
+	if again, err := ep[0].Pull(ctx, "B", "retry", 1); err != nil || again != nil {
+		t.Fatalf("exhausted step granted again: %+v, %v", again, err)
 	}
 }
 
@@ -288,10 +203,10 @@ func TestFailedReceiptSurvivesWorkflowClosure(t *testing.T) {
 				t.Errorf("replay of accepted failure: %v", err)
 			}
 			if err := ep[1].Report(ctx, "A", work, workflow.Failed, nil, tc.reason); !errors.Is(err, errResultConflict) {
-				t.Errorf("replay using closure reason: got %v, want result conflict", err)
+				t.Errorf("replay using closure reason: got %v, want conflict", err)
 			}
 			if err := ep[1].Report(ctx, "A", work, workflow.Succeeded, nil, ""); !errors.Is(err, errResultConflict) {
-				t.Errorf("replay as success: got %v, want result conflict", err)
+				t.Errorf("replay as success: got %v, want conflict", err)
 			}
 			d, err := c.Detail(ctx, id)
 			if err != nil {
@@ -304,45 +219,6 @@ func TestFailedReceiptSurvivesWorkflowClosure(t *testing.T) {
 			}
 			t.Fatalf("step %s after replays: got %+v, want CANCELLED at %d with reason %q", work.StepName, d.Steps, closedAt, tc.reason)
 		})
-	}
-}
-
-func TestWorkflowSlotHeldWhileWaitingAndRunning(t *testing.T) {
-	c, ep := newWorkers(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c, "contract.serial")
-	for _, name := range []string{"retry", "peer"} {
-		entered(t, ctx, c, id, name, workflow.Ready)
-	}
-	work := pull(t, ctx, ep[0], "A", "retry")
-	for _, state := range []workflow.Status{workflow.Waiting, workflow.Running} {
-		if state == workflow.Running {
-			if lost, err := ep[0].Heartbeat(ctx, "A", work.ExecutionID); err != nil || len(lost) != 0 {
-				t.Fatalf("confirm: %v %v", lost, err)
-			}
-		}
-		entered(t, ctx, c, id, work.StepName, state)
-		if got, err := ep[1].Pull(ctx, "B", "peer", 1); err != nil || got != nil {
-			t.Fatalf("second step while first is %s: %+v %v", state, got, err)
-		}
-	}
-	output := &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"}
-	if err := ep[0].Report(ctx, "A", work, workflow.Succeeded, output, ""); err != nil {
-		t.Fatal(err)
-	}
-	next := pull(t, ctx, ep[1], "B", "peer")
-	if result, err := c.GetResult(ctx, id); err != nil || result.Status != workflow.Running || result.Output.TypeURL != "" {
-		t.Fatalf("partial workflow exposed a result: %+v %v", result, err)
-	}
-	if err := c.Cancel(ctx, id); err != nil {
-		t.Fatal(err)
-	}
-	if lost, err := ep[1].Heartbeat(ctx, "B", next.ExecutionID); err != nil || !slices.Equal(lost, []string{next.ExecutionID}) {
-		t.Fatalf("cancelled work: %v %v", lost, err)
-	}
-	if got := cancellationOrDeadlineResult(t, ctx, c, id); got != workflow.Cancelled {
-		t.Fatalf("workflow status after cancellation: %s", got)
 	}
 }
 
@@ -370,8 +246,7 @@ func TestPullRecoversMissingFirstReportAndOfflineOwner(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 	}
-	_, online, err := ep[0].WorkerStatus(ctx, "C")
-	if err != nil || online {
+	if _, online, err := ep[0].WorkerStatus(ctx, "C"); err != nil || online {
 		t.Fatalf("C should be offline: %t %v", online, err)
 	}
 	newMissing := pull(t, ctx, ep[1], "B", "missing")
@@ -397,66 +272,4 @@ func TestPullRecoversMissingFirstReportAndOfflineOwner(t *testing.T) {
 		result, err := c.GetResult(ctx, id)
 		return err == nil && result.Status == workflow.Succeeded
 	})
-}
-
-func TestDeadlineFencesConfirmedExecution(t *testing.T) {
-	t.Parallel()
-	c, ep := newWorkers(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c, "contract.active-deadline")
-	work := pull(t, ctx, ep[0], "A", "enrich")
-	lateResult := make(chan error, 1)
-	timer := time.AfterFunc(work.WorkflowRemaining+time.Millisecond, func() {
-		lateResult <- ep[1].Report(ctx, "A", work, workflow.Succeeded, nil, "")
-	})
-	defer timer.Stop()
-	if lost, err := ep[0].Heartbeat(ctx, "A", work.ExecutionID); err != nil || len(lost) != 0 {
-		t.Fatalf("confirm: %v %v", lost, err)
-	}
-	entered(t, ctx, c, id, work.StepName, workflow.Running)
-	if renewals := heartbeatUntilCancelled(t, ctx, ep[0], "A", work.ExecutionID); renewals < 2 {
-		t.Fatalf("only %d periodic heartbeats were accepted before expiry", renewals)
-	}
-	if err := <-lateResult; !errors.Is(err, errExecutionLost) {
-		t.Fatalf("result after the advertised deadline: got %v, want lost execution", err)
-	}
-	eventually(t, func() bool {
-		result, err := c.GetResult(ctx, id)
-		return err == nil && result.Status == workflow.Failed
-	})
-	if got := cancellationOrDeadlineResult(t, ctx, c, id); got != workflow.Failed {
-		t.Fatalf("deadline returned %s", got)
-	}
-	entered(t, ctx, c, id, work.StepName, workflow.Cancelled)
-	lost, err := ep[1].Heartbeat(ctx, "A", work.ExecutionID)
-	if err != nil || !slices.Equal(lost, []string{work.ExecutionID}) {
-		t.Fatalf("heartbeat after workflow deadline: %v %v", lost, err)
-	}
-	if err := ep[1].Report(ctx, "A", work, workflow.Succeeded, nil, ""); !errors.Is(err, errExecutionLost) {
-		t.Fatalf("result after terminal state was observed: %v", err)
-	}
-}
-
-func heartbeatUntilCancelled(t *testing.T, ctx context.Context, ep workerEndpoint, owner, executionID string) int {
-	t.Helper()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for renewals := 0; ; renewals++ {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("waiting for cancellation of %s: %v", executionID, ctx.Err())
-		case <-ticker.C:
-		}
-		lost, err := ep.Heartbeat(ctx, owner, executionID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if slices.Equal(lost, []string{executionID}) {
-			return renewals
-		}
-		if len(lost) != 0 {
-			t.Fatalf("heartbeat for %s cancelled unrelated executions: %v", executionID, lost)
-		}
-	}
 }

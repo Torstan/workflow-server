@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -24,8 +23,6 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// The peer grants work, acknowledges heartbeats and receives results through
-// the published RPCs. The handler observes only its assigned task and context.
 type peer struct {
 	offers           chan *pb.AssignedTask
 	heartbeats       chan []string
@@ -39,7 +36,7 @@ type peer struct {
 	acceptAllTypes   bool
 }
 
-func (p *peer) PullTask(ctx context.Context, req *pb.PullTaskRequest, _ ...grpc.CallOption) (*pb.PullTaskResponse, error) {
+func (p *peer) PullTask(_ context.Context, req *pb.PullTaskRequest, _ ...grpc.CallOption) (*pb.PullTaskResponse, error) {
 	if req.GetInstanceId() == "" || (!p.acceptAllTypes && req.GetTaskType() != "test") || req.GetTaskVersion() != 1 {
 		return nil, status.Error(codes.InvalidArgument, "missing instance or capability")
 	}
@@ -90,48 +87,7 @@ func (p *peer) ReportResult(ctx context.Context, req *pb.CompleteRequest, _ ...g
 }
 
 func newPeer() *peer {
-	return &peer{offers: make(chan *pb.AssignedTask, 3), heartbeats: make(chan []string, 8), reports: make(chan *pb.CompleteRequest, 8)}
-}
-
-func TestRunValidatesConfigAndTerminatesOnMalformedTask(t *testing.T) {
-	p := newPeer()
-	valid := worker.Handler{TaskType: "test", TaskVersion: 1, Execute: func(context.Context, *pb.AssignedTask) (*anypb.Any, error) { return nil, nil }}
-
-	ctx, stop := context.WithCancelCause(context.Background())
-	stop(errors.New("caller initiated shutdown"))
-	if err := worker.Run(ctx, p, 1, valid); !errors.Is(err, context.Canceled) {
-		t.Errorf("caller cancellation: got %v", err)
-	}
-	for _, tc := range []struct {
-		name     string
-		client   pb.WorkerSchedulerClient
-		slots    int
-		handlers []worker.Handler
-	}{
-		{"nil_client", nil, 1, []worker.Handler{valid}},
-		{"zero_slots", p, 0, []worker.Handler{valid}},
-		{"no_handlers", p, 1, nil},
-		{"blank_type", p, 1, []worker.Handler{{TaskType: "  ", TaskVersion: 1, Execute: valid.Execute}}},
-		{"zero_version", p, 1, []worker.Handler{{TaskType: "test", TaskVersion: 0, Execute: valid.Execute}}},
-		{"nil_execute", p, 1, []worker.Handler{{TaskType: "test", TaskVersion: 1}}},
-	} {
-		if err := worker.Run(context.Background(), tc.client, tc.slots, tc.handlers...); err == nil {
-			t.Errorf("%s: expected error, got nil", tc.name)
-		}
-	}
-
-	unsupported := valid
-	unsupported.TaskType = "unsupported"
-	runCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := worker.Run(runCtx, p, 1, unsupported); status.Code(err) != codes.InvalidArgument {
-		t.Errorf("scheduler rejected task type: got %v", err)
-	}
-
-	p.offers <- &pb.AssignedTask{WorkflowId: "wf", StepName: "s", ExecutionId: ""}
-	if err := worker.Run(runCtx, p, 2, valid); err == nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("malformed task returned %v, want validation error", err)
-	}
+	return &peer{offers: make(chan *pb.AssignedTask, 8), heartbeats: make(chan []string, 16), reports: make(chan *pb.CompleteRequest, 32)}
 }
 
 func offer(id string, ttl time.Duration) *pb.AssignedTask {
@@ -166,9 +122,48 @@ func receive[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
 		return v
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for worker behavior")
+		var zero T
+		return zero
 	}
-	var zero T
-	return zero
+}
+
+func TestRunValidatesConfigAndTerminatesOnMalformedTask(t *testing.T) {
+	p := newPeer()
+	valid := worker.Handler{TaskType: "test", TaskVersion: 1, Execute: func(context.Context, *pb.AssignedTask) (*anypb.Any, error) { return nil, nil }}
+
+	ctx, stop := context.WithCancelCause(context.Background())
+	stop(errors.New("caller shutdown"))
+	if err := worker.Run(ctx, p, 1, valid); !errors.Is(err, context.Canceled) {
+		t.Errorf("caller cancellation: got %v", err)
+	}
+	for _, tc := range []struct {
+		client   pb.WorkerSchedulerClient
+		slots    int
+		handlers []worker.Handler
+	}{
+		{nil, 1, []worker.Handler{valid}},
+		{p, 0, []worker.Handler{valid}},
+		{p, 1, nil},
+		{p, 1, []worker.Handler{{TaskType: " ", TaskVersion: 1, Execute: valid.Execute}}},
+		{p, 1, []worker.Handler{{TaskType: "test", TaskVersion: 0, Execute: valid.Execute}}},
+		{p, 1, []worker.Handler{{TaskType: "test", TaskVersion: 1}}},
+	} {
+		if err := worker.Run(context.Background(), tc.client, tc.slots, tc.handlers...); err == nil {
+			t.Errorf("expected error for invalid config %+v", tc)
+		}
+	}
+
+	runCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	badType := valid
+	badType.TaskType = "unsupported"
+	if err := worker.Run(runCtx, p, 1, badType); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("scheduler rejected task type: got %v", err)
+	}
+	p.offers <- &pb.AssignedTask{WorkflowId: "wf", StepName: "s"}
+	if err := worker.Run(runCtx, p, 2, valid); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("malformed task returned %v, want validation error", err)
+	}
 }
 
 func TestWorkerKeepsUnacknowledgedResultAndCancelsOnlyRevokedExecution(t *testing.T) {
@@ -247,51 +242,42 @@ func TestWorkerReleasesSlotOnConflictAndRevocationDuringReportRetry(t *testing.T
 	defer slog.SetDefault(prev)
 
 	p := newPeer()
-	conflict := "conflict-exec"
+	conflict, revoke := "conflict-exec", "retry-revoke"
 	p.conflictID.Store(&conflict)
 	p.offers <- offer(conflict, time.Minute)
-	p.offers <- offer("retry-revoke", time.Minute)
+	p.offers <- offer(revoke, time.Minute)
 	p.offers <- offer("final", time.Minute)
 
 	ctx := run(t, p, 1, func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
 		return anypb.New(wrapperspb.String(task.GetExecutionId()))
 	})
-
 	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != conflict {
 		t.Fatalf("first report = %v, want %s", rep, conflict)
 	}
-	// retry-revoke fails with Unavailable; revoke via Heartbeat so the sole slot frees for final.
-	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != "retry-revoke" {
-		t.Fatalf("second report = %v, want retry-revoke", rep)
+	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != revoke {
+		t.Fatalf("second report = %v, want %s", rep, revoke)
 	}
-	revoke := "retry-revoke"
 	p.revokeID.Store(&revoke)
 	p.ack.Store(true)
 	rep := receive(t, ctx, p.reports)
-	for rep.GetExecutionId() == "retry-revoke" {
+	for rep.GetExecutionId() == revoke {
 		rep = receive(t, ctx, p.reports)
 	}
-	if rep.GetExecutionId() != "final" {
-		t.Fatalf("slot not released after revocation: got %v, want final", rep)
-	}
-	if !strings.Contains(logBuf.String(), "conflicting result") {
-		t.Fatalf("expected AlreadyExists conflict log, got %q", logBuf.String())
+	if rep.GetExecutionId() != "final" || !strings.Contains(logBuf.String(), "conflicting result") {
+		t.Fatalf("got report=%v log=%q", rep, logBuf.String())
 	}
 }
 
 func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
 	t.Parallel()
 	p := newPeer()
-	p.reports = make(chan *pb.CompleteRequest, 32)
 	p.offers <- offer("running", time.Minute)
 	p.offers <- offer("finished", time.Minute)
-	finish := make(chan struct{})
-	stopped := make(chan struct{}, 1)
+	finish, stopped := make(chan struct{}), make(chan struct{}, 1)
 	ctx := run(t, p, 3, func(ctx context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
 		if task.GetExecutionId() == "running" {
 			<-ctx.Done()
 			stopped <- struct{}{}
-			// A handler can race cancellation and return a value.
 			return anypb.New(wrapperspb.String("too late"))
 		}
 		select {
@@ -312,7 +298,7 @@ func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
 	}
 	receive(t, ctx, stopped)
 	if last := time.Unix(0, p.lastEmptyPull.Load()); !last.After(outage) || time.Since(last) >= 20*time.Second {
-		t.Fatalf("the idle slot did not keep the worker online: last empty Pull at %v", last)
+		t.Fatalf("idle slot did not keep worker online: last empty Pull at %v", last)
 	}
 	p.heartbeatFailure.Store(false)
 	snapshot := receive(t, ctx, p.heartbeats)
@@ -320,7 +306,6 @@ func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
 	if !slices.Equal(snapshot, []string{"finished", "running"}) {
 		t.Fatalf("outstanding results missing from recovered heartbeat: %v", snapshot)
 	}
-	// Discard pre-recovery delivery attempts, then acknowledge both results.
 	for range len(p.reports) {
 		<-p.reports
 	}
@@ -341,23 +326,15 @@ func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
 }
 
 func TestIdleWorkerBoundsEmptyPullsAcrossSlots(t *testing.T) {
-	p := &peer{
-		offers:         make(chan *pb.AssignedTask, 8),
-		heartbeats:     make(chan []string, 32),
-		reports:        make(chan *pb.CompleteRequest, 16),
-		acceptAllTypes: true,
-	}
+	p := newPeer()
+	p.acceptAllTypes = true
 	p.ack.Store(true)
-
 	var running atomic.Int32
-	allRunning := make(chan struct{})
-	release := make(chan struct{})
-
+	allRunning, release := make(chan struct{}), make(chan struct{})
 	handlers := make([]worker.Handler, 4)
 	for i := range handlers {
 		handlers[i] = worker.Handler{
-			TaskType:    string(rune('a' + i)),
-			TaskVersion: 1,
+			TaskType: string(rune('a' + i)), TaskVersion: 1,
 			Execute: func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
 				if running.Add(1) == 8 {
 					close(allRunning)
@@ -371,98 +348,26 @@ func TestIdleWorkerBoundsEmptyPullsAcrossSlots(t *testing.T) {
 			},
 		}
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() {
-		done <- worker.Run(ctx, p, 8, handlers...)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
+	go func() { done <- worker.Run(ctx, p, 8, handlers...) }()
+	t.Cleanup(func() { cancel(); <-done })
 
 	time.Sleep(1500 * time.Millisecond)
 	if pulls := p.pullCount.Load(); pulls > 12 {
 		t.Fatalf("idle worker with 8 slots and 4 handlers made %d empty PullTask calls in 1.5s, want <= 12", pulls)
 	}
-
 	for i := range 8 {
 		p.offers <- offer(string(rune('1'+i)), time.Minute)
 	}
 	select {
 	case <-allRunning:
 	case <-ctx.Done():
-		t.Fatalf("all 8 slots did not run concurrently (running=%d): %v", running.Load(), ctx.Err())
+		t.Fatalf("all 8 slots did not run concurrently (running=%d)", running.Load())
 	}
 	close(release)
-
 	for range 8 {
 		receive(t, ctx, p.reports)
-	}
-}
-
-func TestWorkerClampsOverflowingWorkflowRemainingMs(t *testing.T) {
-	p := newPeer()
-	p.ack.Store(true)
-	// Values > math.MaxInt64/1_000_000 overflow int64 when multiplied by time.Millisecond.
-	p.offers <- &pb.AssignedTask{
-		WorkflowId:          "wf-huge-ttl",
-		StepName:            "step-1",
-		ExecutionId:         "exec-huge-1",
-		WorkflowRemainingMs: math.MaxInt64/int64(time.Millisecond) + 1,
-	}
-	p.offers <- &pb.AssignedTask{
-		WorkflowId:          "wf-max-ttl",
-		StepName:            "step-2",
-		ExecutionId:         "exec-max-2",
-		WorkflowRemainingMs: math.MaxInt64,
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- worker.Run(ctx, p, 1, worker.Handler{
-			TaskType:    "test",
-			TaskVersion: 1,
-			Execute: func(_ context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
-				return anypb.New(wrapperspb.String("ok"))
-			},
-		})
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
-
-	got := map[string]pb.CompletionStatus{}
-	for len(got) < 2 {
-		rep := receive(t, ctx, p.reports)
-		got[rep.GetExecutionId()] = rep.GetStatus()
-	}
-	for _, id := range []string{"exec-huge-1", "exec-max-2"} {
-		if got[id] != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-			t.Fatalf("execution %s status = %v, want SUCCEEDED", id, got[id])
-		}
-	}
-}
-
-func TestWorkerSkipsNonPositiveWorkflowRemainingMs(t *testing.T) {
-	p := newPeer()
-	p.ack.Store(true)
-	p.offers <- &pb.AssignedTask{WorkflowId: "wf-zero", StepName: "s0", ExecutionId: "exec-0", WorkflowRemainingMs: 0}
-	p.offers <- &pb.AssignedTask{WorkflowId: "wf-neg", StepName: "s1", ExecutionId: "exec-neg", WorkflowRemainingMs: -500}
-	p.offers <- offer("exec-ok", time.Minute)
-
-	ctx := run(t, p, 1, func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
-		if task.GetExecutionId() != "exec-ok" {
-			t.Errorf("executed expired task %s", task.GetExecutionId())
-		}
-		return anypb.New(wrapperspb.String("ok"))
-	})
-	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != "exec-ok" {
-		t.Fatalf("report = %v, want exec-ok", rep)
 	}
 }

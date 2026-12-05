@@ -58,7 +58,7 @@
 | `workflow/internal` | 引擎私有模型。 |
 | `proto`、`gen` | 协议声明及生成代码。修改 `.proto` 后运行 `make proto`。 |
 | `tests/contract_postgres` | 真实 PostgreSQL 双实例工作流与 Pull 行为契约、故障边界及随机状态机属性测试。[跨实例查询验证](README.md#跨实例查询验证) · [D022](DECISIONS.md#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证) |
-| `tests/pgtest`、`tests/internal`、`tests/scripts` | 共享测试 schema 建池（`pgtest`）、PG 调度器驱动与 Docker 测试运行脚本。 |
+| `tests/pgtest`、`tests/scripts` | 共享测试 schema 建池（`pgtest`）与 Docker 测试运行脚本。 |
 | `schema.sql` | 首次建库的运行时数据库结构。 |
 
 ## 必须遵守的设计契约
@@ -74,7 +74,7 @@
 
 - 提交代码前，在仓库根目录执行 `make test`。
 - 测试依赖 contract，验证可观察行为，不复制生产算法，不以私有字段、SQL 布局或内部调用顺序固定实现。
-- 行为契约测试集中在 `tests/contract_postgres`，通过公开 `workflow` API 与生成 protobuf gRPC 客户端驱动双实例 PostgreSQL Scheduler；夹具接线与存储不变量校验放在 `implementation_fixture_test.go` 与 `tests/internal/` 中。[D022](DECISIONS.md#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证)
+- 行为契约测试集中在 `tests/contract_postgres`，通过公开 `workflow` API 与生成 protobuf gRPC 客户端驱动双实例 PostgreSQL Scheduler；夹具接线与存储不变量校验放在 `implementation_fixture_test.go` 中。[D022](DECISIONS.md#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证)
 - 契约变更先定义测试；修复缺陷优先验证用例在修复前失败、修复后通过。只有公开契约有意调整时，才相应修改测试预期。
 - 普通包级测试遵循已有位置；跨模块、协议和集成测试遵循上述目录。纯文档或无行为修改不补机械测试。
 - Go 修改执行 `gofmt` 和相关包测试；共享协议或跨包影响扩大验证范围，并发改动按风险运行 race。使用真实边界测试验证网络和数据库行为，不以 mock 通过替代。
