@@ -10,4 +10,8 @@ export TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_
 if [ "$#" -eq 0 ]; then
   set -- ./tests/contract_postgres
 fi
-go test -race -count=1 -vet=all -v "$@"
+if [ "${GO_TEST_RACE:-1}" = "0" ]; then
+  go test -count=1 -vet=all -v "$@"
+else
+  go test -race -count=1 -vet=all -v "$@"
+fi

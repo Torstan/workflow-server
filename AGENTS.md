@@ -58,6 +58,7 @@
 | `workflow/internal` | 引擎私有模型。 |
 | `proto`、`gen` | 协议声明及生成代码。修改 `.proto` 后运行 `make proto`。 |
 | `tests/contract_postgres` | 真实 PostgreSQL 双实例工作流与 Pull 行为契约、故障边界及随机状态机属性测试。[跨实例查询验证](README.md#跨实例查询验证) · [D022](DECISIONS.md#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证) |
+| `tests/e2e` | 仅依赖公开契约（HTTP / `workflow.Service` / gRPC / 多进程真实 `worker.Run`）的黑盒端到端套件，覆盖复杂 DAG 通用性、并行效率与压测（`make e2e-perf`）及边界防 Panic 与节点故障接管；唯一实现适配层收口在 `sut_postgres_test.go`。 |
 | `tests/pgtest`、`tests/scripts` | 共享测试 schema 建池（`pgtest`）与 Docker 测试运行脚本。 |
 | `schema.sql` | 首次建库的运行时数据库结构。 |
 
@@ -75,6 +76,10 @@
 - 提交代码前，在仓库根目录执行 `make test`。
 - 测试依赖 contract，验证可观察行为，不复制生产算法，不以私有字段、SQL 布局或内部调用顺序固定实现。
 - 行为契约测试集中在 `tests/contract_postgres`，通过公开 `workflow` API 与生成 protobuf gRPC 客户端驱动双实例 PostgreSQL Scheduler；夹具接线与存储不变量校验放在 `implementation_fixture_test.go` 中。[D022](DECISIONS.md#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证)
+- 按风险选测试层级：纯函数、入口参数校验和错误映射用对应包的表驱动单测覆盖，不为此启动 PostgreSQL schema、子进程或完整 `worker.Run`；事务、锁竞争、跨实例回收和状态守恒由 `tests/contract_postgres` 与 `TestStatefulPBT` 覆盖。
+- 复用既有测试夹具：需要临时测试 schema 时统一使用 `tests/pgtest`，不在各包复制建库与清库逻辑；包内单测复用同包 helper/stub，避免在多个子用例重复搭建相同测试服务。
+- 同步退场过时测试：架构收敛、功能移除或新增更强不变量覆盖时，同步删除或合并已被替代的旧单点场景与孤立夹具，避免测试只增不减。
+- 控制验证手段维护税：不引入无持续运行机制的 Fuzz、脆弱的 `EXPLAIN` 文本断言、生成代码逐字段反射、内存假引擎镜像或演示程序编译测试；确需引入新验证工具链须先有明确的风险覆盖缺口证据。
 - 契约变更先定义测试；修复缺陷优先验证用例在修复前失败、修复后通过。只有公开契约有意调整时，才相应修改测试预期。
 - 普通包级测试遵循已有位置；跨模块、协议和集成测试遵循上述目录。纯文档或无行为修改不补机械测试。
 - Go 修改执行 `gofmt` 和相关包测试；共享协议或跨包影响扩大验证范围，并发改动按风险运行 race。使用真实边界测试验证网络和数据库行为，不以 mock 通过替代。

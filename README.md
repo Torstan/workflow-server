@@ -184,6 +184,18 @@ TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?ss
 
 如需对双 Scheduler 与真实 PostgreSQL 执行大规模随机化状态机压力探索，可运行 `make pbt`（默认 50 轮，可通过 `WORKFLOW_PBT_ROUNDS` 调整轮数或用 `WORKFLOW_PBT_SEED` 精确复现单组种子）。
 
+### 黑盒契约 E2E 与实时性压测
+
+`tests/e2e` 仅通过公开契约（`workflow.Service`、业务 HTTP `/v1/submit` & `/v1/workflows/{id}`、`WorkerScheduler` gRPC 及独立 OS 进程运行的真实 `workflow/worker.Run`）验证复杂 DAG 通用性（串行、宽并行、`MaxConcurrency`、`ALL_SUCCEEDED`/`ALL_SETTLED`、多版本路由与回调闭环）、常态并发加速比与优先级效率，以及稳定性（三端边界防 Panic、错误重试与兄弟实时 `ctx` 取消、真实 20s 窗口下的 Worker `SIGKILL`/handler `panic`/`SIGSTOP` 脑裂恢复与双活 Scheduler 切换）。常规用例随 `make test` 自动执行（`-race` + 0 `ERROR` 日志门禁）。
+
+如需在无 `-race` 失真条件下量化批量菱形 DAG 吞吐（`tasks/s`）与调度服务端步骤推进/RPC 延迟分位数（P50/P95/P99，与 `workflow/worker` 默认 1 秒空轮询休眠区分测量），可运行：
+
+```bash
+make e2e-perf
+```
+
+支持按需通过环境变量调整规模与阈值：`E2E_PERF_WORKFLOWS`（默认 80）、`E2E_PERF_WORKERS`（默认 4）、`E2E_PERF_MIN_TPS`（默认 40）、`E2E_PERF_MAX_HANDOFF_P95_MS`（默认 150）。
+
 ## Protobuf 代码生成
 
 修改 `.proto` 后运行 `make proto`。仓库使用 `protoc-gen-go v1.36.11` 和 `protoc-gen-go-grpc v1.6.2` 生成 `gen/` 下的代码。新字段使用新编号。
