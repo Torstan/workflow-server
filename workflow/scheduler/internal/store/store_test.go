@@ -233,3 +233,73 @@ func TestPruneExpiredWorkerSessionsAndReturningWorker(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentReturningFinishPullAndPruneWithRunningTask(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool := newStoreTestPool(t, nil)
+	s := &Postgres{DB: pool}
+
+	// Race empty FinishPull (returning=true), Heartbeat, ReclaimExpiredTasks, and PruneExpiredWorkerSessions
+	// on a 25-hour-old worker that still owns a RUNNING task: zero deadlocks, task must be reclaimed, worker ends online.
+	for i := range 15 {
+		wid := fmt.Sprintf("wf-prune-race-%d", i)
+		tid := fmt.Sprintf("task-prune-race-%d", i)
+		owner := fmt.Sprintf("prune-owner-%d", i)
+		execID := fmt.Sprintf("exec-prune-race-%d", i)
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: wid, Type: "prune-race", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Minute, []NewTask{{
+			ID: tid, Key: "s0", Type: "tp-prune", Version: 1,
+			JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PromoteDependencies(ctx); err != nil {
+			t.Fatal(err)
+		}
+		assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-prune", TaskVersion: 1}, execID)
+		if err != nil || assigned == nil {
+			t.Fatalf("ClaimTask: %v, %v", assigned, err)
+		}
+		if _, err := s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: owner, ActiveExecutionIds: []string{execID}}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE worker_session SET last_heartbeat_at=clock_timestamp()-interval '25 hours' WHERE instance_id=$1`, owner); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		var errs [4]error
+		var cancelled []string
+		wg.Add(4)
+		go func() { defer wg.Done(); errs[0] = s.FinishPull(ctx, owner, "", time.Now(), time.Now()) }()
+		go func() { defer wg.Done(); errs[1] = s.PruneExpiredWorkerSessions(ctx, 24*time.Hour) }()
+		go func() { defer wg.Done(); errs[2] = s.ReclaimExpiredTasks(ctx) }()
+		go func() {
+			defer wg.Done()
+			cancelled, errs[3] = s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: owner, ActiveExecutionIds: []string{execID}}, time.Now())
+		}()
+		wg.Wait()
+		for idx, err := range errs {
+			if err != nil {
+				t.Fatalf("iter %d goroutine %d failed: %v", i, idx, err)
+			}
+		}
+		if len(cancelled) != 1 || cancelled[0] != execID {
+			t.Fatalf("iter %d returning Heartbeat cancelled = %v, want [%s]", i, cancelled, execID)
+		}
+		var status string
+		var runningTasks int
+		if err := pool.QueryRow(ctx, `SELECT t.status,w.running_tasks FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE t.id=$1`, tid).Scan(&status, &runningTasks); err != nil {
+			t.Fatal(err)
+		}
+		if status != string(model.Ready) || runningTasks != 0 {
+			t.Fatalf("iter %d task status=%s running_tasks=%d, want READY/0", i, status, runningTasks)
+		}
+		if _, online, err := s.GetWorkerStatus(ctx, owner); err != nil || !online {
+			t.Fatalf("iter %d returning worker online=%t err=%v, want true", i, online, err)
+		}
+	}
+}

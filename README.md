@@ -192,7 +192,9 @@ TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?ss
   go test -race -count=1 ./tests/contract_postgres
 ```
 
-未设置 `TEST_DATABASE_URL` 时，Go 会跳过 PostgreSQL 用例。也可运行 `bash tests/scripts/test-postgres-contract.sh`，由脚本以 Docker Compose 在本机端口 54329 启动 PostgreSQL 17、加载表结构并清理测试环境。[工作流契约](tests/contract/workflow_contract_test.go) · [Pull 契约](tests/contract/pull_contract_test.go) · [发送边界](tests/contract_postgres/pull_send_contract_test.go) · [跨实例查询](tests/contract_postgres/workflow_query_test.go) · [公开协议断言](tests/worker/surface_test.go)
+未设置 `TEST_DATABASE_URL` 时，Go 会跳过 PostgreSQL 用例。也可运行 `bash tests/scripts/test-postgres-contract.sh`，由脚本以 Docker Compose 在本机端口 54329 启动 PostgreSQL 17、加载表结构并清理测试环境。[工作流契约](tests/contract/workflow_contract_test.go) · [Pull 契约](tests/contract/pull_contract_test.go) · [发送边界](tests/contract_postgres/pull_send_contract_test.go) · [随机状态机属性测试](tests/contract_postgres/stateful_pbt_test.go) · [跨实例查询](tests/contract_postgres/workflow_query_test.go) · [公开协议断言](tests/worker/surface_test.go)
+
+如需对双 Scheduler 与真实 PostgreSQL 执行大规模随机化状态机压力探索，可运行 `make pbt`（默认 50 轮，可通过 `WORKFLOW_PBT_ROUNDS` 调整轮数或用 `WORKFLOW_PBT_SEED` 精确复现单组种子）。
 
 ## Protobuf 代码生成
 

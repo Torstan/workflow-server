@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"sync"
 
 	"workflowmvp/workflow"
@@ -75,11 +76,20 @@ func validateCallback(cb CallbackSpec) error {
 	switch cb.Kind {
 	case CallbackHTTP:
 		u, err := url.ParseRequestURI(cb.Target)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return fmt.Errorf("%w: invalid http callback url", ErrInvalidRequest)
+		}
+		if port := u.Port(); port != "" {
+			n, err := strconv.Atoi(port)
+			if err != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("%w: invalid http callback url", ErrInvalidRequest)
+			}
 		}
 		return nil
 	case CallbackGRPC:
+		if !cb.Insecure {
+			return fmt.Errorf("%w: MVP callback grpc requires insecure=true", ErrInvalidRequest)
+		}
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported callback kind %q", ErrInvalidRequest, cb.Kind)

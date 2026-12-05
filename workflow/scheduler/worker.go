@@ -163,8 +163,10 @@ func workerRPCError(ctx context.Context, err error) error {
 		return status.Error(codes.FailedPrecondition, store.ErrLeaseLost.Error())
 	case errors.Is(err, store.ErrResultConflict):
 		return status.Error(codes.AlreadyExists, store.ErrResultConflict.Error())
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return status.FromContextError(err).Err()
+	case onlyContextError(ctx, err, context.Canceled):
+		return status.FromContextError(context.Canceled).Err()
+	case onlyContextError(ctx, err, context.DeadlineExceeded):
+		return status.FromContextError(context.DeadlineExceeded).Err()
 	default:
 		slog.ErrorContext(ctx, "worker request failed", "err", err)
 		return status.Error(codes.Unavailable, "scheduler storage unavailable")

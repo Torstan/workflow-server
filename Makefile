@@ -29,9 +29,12 @@ demo-help:
 	@echo "4. go run ./cmd/demo/pull-worker -scheduler 127.0.0.1:9090 -slots 2"
 	@echo "5. go run ./cmd/demo/async-client"
 
-.PHONY: contract-test
+.PHONY: contract-test pbt
 contract-test:
 	go test ./tests/contract -v
+
+pbt:
+	WORKFLOW_PBT_ROUNDS=$${WORKFLOW_PBT_ROUNDS:-50} bash tests/scripts/test-postgres-contract.sh ./tests/contract_postgres -run '^TestStatefulPBT'
 
 .PHONY: verify-formal
 verify-formal:

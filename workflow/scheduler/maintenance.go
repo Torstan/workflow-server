@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"time"
 )
 
@@ -54,26 +55,36 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 }
 
 func logMaintenanceError(log *slog.Logger, ctx context.Context, operation string, err error) {
-	if ctx.Err() == context.Canceled && onlyCancellation(err) {
+	if ctx.Err() == context.Canceled && onlyContextError(ctx, err, context.Canceled) {
 		log.Info(operation, "err", err)
 		return
 	}
 	log.Error(operation, "err", err)
 }
 
-// pgx can join errors from several connection attempts. A cancellation in one
-// attempt must not hide a database failure in another.
-func onlyCancellation(err error) bool {
-	if !errors.Is(err, context.Canceled) {
+// onlyContextError reports whether every leaf cause in err matches target (or
+// os.ErrDeadlineExceeded when ctx ended with target, covering pgx/pgconn
+// aborting an in-flight socket write via SetDeadline without wrapping ctx.Err()).
+// A cancellation in one connection attempt never hides a database failure in another.
+func onlyContextError(ctx context.Context, err, target error) bool {
+	if err == nil {
 		return false
 	}
 	var group interface{ Unwrap() []error }
 	if errors.As(err, &group) {
-		for _, cause := range group.Unwrap() {
-			if !onlyCancellation(cause) {
-				return false
+		if causes := group.Unwrap(); len(causes) > 0 {
+			for _, cause := range causes {
+				if !onlyContextError(ctx, cause, target) {
+					return false
+				}
 			}
+			return true
 		}
 	}
-	return true
+	if errors.Is(err, target) {
+		return true
+	}
+	return ctx.Err() == target &&
+		errors.Is(err, os.ErrDeadlineExceeded) &&
+		!errors.Is(err, context.DeadlineExceeded)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 
@@ -52,7 +53,19 @@ func (s *HTTPServer) Handler() http.Handler {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes)
 		var q httpSubmit
-		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+		dec := json.NewDecoder(r.Body)
+		err := dec.Decode(&q)
+		if err == nil {
+			var trailing any
+			if tailErr := dec.Decode(&trailing); !errors.Is(tailErr, io.EOF) {
+				if tailErr != nil {
+					err = tailErr
+				} else {
+					err = errors.New("unexpected trailing data in request body")
+				}
+			}
+		}
+		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)

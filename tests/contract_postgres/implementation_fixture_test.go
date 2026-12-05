@@ -560,10 +560,11 @@ func newPool(t *testing.T) *pgxpool.Pool {
 // instance status through the other scheduler.
 type transportFixture struct {
 	api.Client
-	a, b         pb.WorkerSchedulerClient
-	drainA       func()
-	workerStatus func(context.Context, string) (time.Time, bool, error)
-	now          func(context.Context) (time.Time, error)
+	a, b            pb.WorkerSchedulerClient
+	drainA          func()
+	workerStatus    func(context.Context, string) (time.Time, bool, error)
+	now             func(context.Context) (time.Time, error)
+	checkInvariants func(context.Context) error
 }
 
 func transportClients(t *testing.T, options ...grpc.ServerOption) transportFixture {
@@ -577,7 +578,12 @@ func transportClients(t *testing.T, options ...grpc.ServerOption) transportFixtu
 		err := pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&ts)
 		return ts, err
 	}
-	return transportFixture{Client: d, a: a, b: b, drainA: drain, workerStatus: d.Schedulers[1].GetWorkerStatus, now: now}
+	return transportFixture{
+		Client: d, a: a, b: b, drainA: drain,
+		workerStatus:    d.Schedulers[1].GetWorkerStatus,
+		now:             now,
+		checkInvariants: (&pbtFixture{pool: pool}).checkStorageInvariants,
+	}
 }
 
 func crashSurvivor(t *testing.T) (api.Client, api.WorkerEndpoint, string) {
@@ -816,4 +822,106 @@ func (c workflowServiceClient) GetResult(ctx context.Context, id string) (api.Wo
 func (c workflowServiceClient) Cancel(ctx context.Context, id string) error {
 	_, err := c.svc.Cancel(ctx, id)
 	return err
+}
+
+type pbtStepSpec struct {
+	Key, Type                 string
+	Version, Priority, MaxAtt int
+	DependsOn                 []string
+	AllSettled                bool
+}
+
+type pbtDAGSpec struct {
+	Priority, MaxConcurrency int
+	Timeout                  time.Duration
+	Input, Fallback          api.ProtoEnvelope
+	ResultTaskKey            string
+	Steps                    []pbtStepSpec
+}
+
+type pbtFixture struct {
+	pool      *pgxpool.Pool
+	clients   [2]api.Client
+	endpoints [2]api.WorkerEndpoint
+	wf        [2]workflow.Service
+}
+
+func newPBTFixture(t *testing.T) *pbtFixture {
+	t.Helper()
+	pool := newPool(t)
+	d := clientForPool(t, pool)
+	wf0, wf1 := workflow.NewService(d.Schedulers[0]), workflow.NewService(d.Schedulers[1])
+	return &pbtFixture{pool: pool, clients: [2]api.Client{workflowServiceClient{wf0}, workflowServiceClient{wf1}},
+		endpoints: workerEndpoints(t, d), wf: [2]workflow.Service{wf0, wf1}}
+}
+
+func (f *pbtFixture) createDAG(t *testing.T, ctx context.Context, schedIdx int, sp pbtDAGSpec) string {
+	t.Helper()
+	tasks := make([]workflow.TaskDefinition, len(sp.Steps))
+	for i, s := range sp.Steps {
+		p := workflow.JoinPolicyAllSucceeded
+		if s.AllSettled {
+			p = workflow.JoinPolicyAllSettled
+		}
+		tasks[i] = workflow.TaskDefinition{Key: s.Key, Type: s.Type, Version: s.Version, DependsOn: s.DependsOn,
+			JoinPolicy: p, Priority: s.Priority, MaxAttempts: s.MaxAtt}
+	}
+	id, err := f.wf[schedIdx%2].Create(ctx, workflow.CreateRequest{
+		Type: "pbt.random", Version: 1, Priority: sp.Priority, MaxConcurrency: sp.MaxConcurrency,
+		Timeout: sp.Timeout, ResultTaskKey: sp.ResultTaskKey, Tasks: tasks,
+		Input:    workflow.ProtoEnvelope{TypeURL: sp.Input.TypeURL, Data: sp.Input.Data},
+		Fallback: workflow.ProtoEnvelope{TypeURL: sp.Fallback.TypeURL, Data: sp.Fallback.Data},
+	})
+	if err != nil {
+		t.Fatalf("pbt createDAG: %v", err)
+	}
+	return id
+}
+
+// ageWorkerPrefix ages matching worker_session heartbeats and pending leases in global lock order.
+func (f *pbtFixture) ageWorkerPrefix(ctx context.Context, ownerLike string, delta time.Duration) error {
+	return pgx.BeginTxFunc(ctx, f.pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		us := delta.Microseconds()
+		if _, err := tx.Exec(ctx, `UPDATE worker_session SET last_heartbeat_at=last_heartbeat_at-($2::bigint*interval '1 microsecond') WHERE instance_id LIKE $1`, ownerLike, us); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT id FROM workflow WHERE status='RUNNING' ORDER BY id FOR UPDATE`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE task SET lease_expires_at=lease_expires_at-($2::bigint*interval '1 microsecond'),updated_at=updated_at-($2::bigint*interval '1 microsecond')
+			WHERE lease_expires_at IS NOT NULL AND isfinite(lease_expires_at) AND lease_owner LIKE $1`, ownerLike, us)
+		return err
+	})
+}
+
+// checkStorageInvariants verifies 10 PostgreSQL conservation and DAG/D018 invariants in one REPEATABLE READ snapshot.
+func (f *pbtFixture) checkStorageInvariants(ctx context.Context) error {
+	checks := [][2]string{
+		{"running_tasks_bounds", `SELECT count(*) FROM workflow WHERE running_tasks<0 OR running_tasks>max_concurrency`},
+		{"running_tasks_conservation", `SELECT count(*) FROM (SELECT w.id FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
+			GROUP BY w.id,w.running_tasks HAVING w.running_tasks<>count(t.id) FILTER (
+			WHERE (t.status IN ('READY','WAITING') AND t.lease_expires_at IS NOT NULL) OR t.status='RUNNING')) b`},
+		{"attempt_bounds", `SELECT count(*) FROM task WHERE attempt<0 OR attempt>max_attempts`},
+		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status NOT IN ('READY','WAITING') OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
+		{"waiting_finite_lease", `SELECT count(*) FROM task WHERE status='WAITING' AND (lease_expires_at IS NULL OR NOT isfinite(lease_expires_at))`},
+		{"running_lease_and_attempt", `SELECT count(*) FROM task WHERE status='RUNNING' AND (lease_expires_at IS NOT NULL OR attempt<1 OR lease_owner IS NULL OR execution_id IS NULL)`},
+		{"terminal_wf_clean", `SELECT count(*) FROM workflow w WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')))`},
+		{"reporting_or_succeeded_settled", `SELECT count(*) FROM workflow w WHERE w.status IN ('REPORTING','SUCCEEDED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED')))`},
+		{"dag_join_policy", `SELECT count(*) FROM task t JOIN task_dependency d ON d.task_id=t.id JOIN task p ON p.id=d.depends_on_task_id
+			WHERE t.status IN ('READY','WAITING','RUNNING','SUCCEEDED','FAILED') AND ((t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED') OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED')))`},
+		{"d018_failed_step_all_settled", `SELECT count(*) FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE w.status IN ('RUNNING','REPORTING','SUCCEEDED') AND t.status='FAILED'
+			AND (NOT EXISTS (SELECT 1 FROM task_dependency d WHERE d.depends_on_task_id=t.id) OR EXISTS (SELECT 1 FROM task_dependency d JOIN task c ON c.id=d.task_id WHERE d.depends_on_task_id=t.id AND c.join_policy<>'ALL_SETTLED'))`},
+	}
+	return pgx.BeginTxFunc(ctx, f.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		for _, c := range checks {
+			var bad int
+			if err := tx.QueryRow(ctx, c[1]).Scan(&bad); err != nil {
+				return fmt.Errorf("invariant %s: %w", c[0], err)
+			}
+			if bad != 0 {
+				return fmt.Errorf("storage invariant %q violated (%d rows)", c[0], bad)
+			}
+		}
+		return nil
+	})
 }
