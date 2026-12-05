@@ -87,7 +87,7 @@ go run ./cmd/demo/async-client
 | `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID，包括等待结果回执的任务。调度器只返回该批中应取消的 ID。 |
 | `/workflow.worker.WorkerScheduler/ReportResult` | 提交本轮成功输出或失败原因。回执丢失可重报同一内容，下一次授予后旧执行失效。 |
 
-创建工作流时要求至少包含一个步骤，每个步骤的业务类型非空且版本在 1 至 2147483647 之间，与 worker 的 `PullTask` 一致。任一步骤越界或为空，创建会返回错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。工作流期限、心跳判活和状态时间戳统一以 PostgreSQL `clock_timestamp()` 为单一时钟源，嵌入运行维护循环时需同时配置正的 `PollInterval` 与 `ClaimBatch`。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [时钟与边界决策 D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界)
+创建工作流时要求至少包含一个步骤，每个步骤的业务类型非空且版本在 1 至 2147483647 之间（与 worker 的 `PullTask` 一致），同时工作流版本/优先级、步骤优先级、`max_concurrency` 与 `max_attempts` 均落在 PostgreSQL `int32` 合法范围内。任一字段越界或为空，创建会返回错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。工作流期限、心跳判活和状态时间戳统一以 PostgreSQL `clock_timestamp()` 为单一时钟源，嵌入运行维护循环时需同时配置正的 `PollInterval` 与 `ClaimBatch`。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [时钟与边界决策 D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [形式化验证边界 D021](DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷)
 
 首次领取先在数据库独占任务和工作流名额。非空响应进入 gRPC 本机发送队列且 RPC 成功结束时记 `WAITING`。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。
 
@@ -161,16 +161,17 @@ go vet ./...
 make verify-formal
 ```
 
-### 步骤结算的形式化验证
+### 纯决策核的形式化验证
 
-`make verify-formal` 用 Gobra 直接验证 Scheduler 调用的 `settleAttempt`。需要能运行 `linux/amd64` 容器的 Docker。首次运行会拉取固定摘要的官方镜像，其中包含 Gobra `f9a0259` 和 Z3 `4.16.0`。验证器按 32 位 `int` 检查整数溢出。证明通过时输出 `Gobra found 0 errors`，失败时命令返回非零退出码。[生产函数及契约](workflow/scheduler/internal/store/settlement.go) · [验证命令](Makefile)
+`make verify-formal` 用 Gobra 在单个容器内验证带有 `// +gobra` 标记的 3 个生产直调纯函数，并启用 `--overflow --int32 --checkConsistency --onlyFilesWithHeader`。需要能运行 `linux/amd64` 容器的 Docker；首次运行会拉取固定摘要的官方镜像（Gobra `f9a0259` + Z3 `4.16.0`）。证明通过时输出 `Gobra found 0 errors across all verified packages`，失败时返回非零退出码。[验证命令](Makefile) · [形式化验证边界决策 D021](DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷)
 
-尝试上限取 PostgreSQL `integer` 的正数范围（1 至 2147483647）。结算前，已用次数在零与上限之间，尚待首报的执行仍有余额，成功结果来自 worker 上报。
+当前纳入 Gobra 证明的生产函数包括：
 
-- 结果作首报时次数加一。已有心跳确认的执行和超时回收都保留原次数。结算后的次数仍在零与上限之间。
-- 成功结果总是进入 `SUCCEEDED`，包括最后一次尝试。业务失败或超时回收时，有余额进入 `READY`，耗尽进入 `FAILED`。
+- **步骤尝试结算**（[settlement.go](workflow/scheduler/internal/store/settlement.go)）：`settleAttempt`，证明尝试次数在 `0..maxAttempts`（`int32` 正数范围）内无溢出、首报即结果计次与超时回收不计次、以及成功/重试/最终失败的终态转换。
+- **回调指数退避**（[backoff.go](business/app/backoff.go)）：`notifyBackoffNanos`，以纯数学递归规约与归纳引理证明循环终止、无 `int64` 溢出、结果严格落在 `[min(base, max), max]` 且对尝试次数单调不减。
+- **Worker 剩余时长换算**（[duration.go](workflow/worker/duration.go)）：`remainingDurationNanos`，证明毫秒转纳秒对任意 `int64` 输入无乘法溢出，非正值归零、超大正值饱和截断至 `math.MaxInt64`。
 
-数据库中的首个心跳计次、结算写入、旧执行隔离和回执重放由真实 PostgreSQL 契约测试覆盖。[Pull 契约](tests/contract_postgres/pull_contract_test.go) · [跨实例回执](tests/contract_postgres/pull_receipt_test.go)
+数据库事务隔离、锁顺序、旧执行隔离和回执持久化由真实 PostgreSQL 契约测试覆盖。[Pull 契约](tests/contract_postgres/pull_contract_test.go) · [跨实例回执](tests/contract_postgres/pull_receipt_test.go)
 
 ### 跨实例查询验证
 

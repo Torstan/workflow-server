@@ -284,7 +284,7 @@
         </g>
       </svg>
     </div>
-    <figcaption><span class="fig">图 2</span>Scheduler 先验证非空步骤列表、非空步骤类型、所有步骤的版本在 1 至 2147483647 之间且 <code>JoinPolicy</code> 合法，工作流总期限按数据库 <code>clock_timestamp()</code> 锚定。创建事务写入 <code>RUNNING</code> 的 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>，按提交的依赖图完成拓扑检查后一起提交。遇到依赖环则回滚。 <a href="DECISIONS.md#d017-创建事务中按提交图校验依赖环">建图决策 D017</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a> · <a href="workflow/scheduler/internal/store/postgres.go">创建事务</a></figcaption>
+    <figcaption><span class="fig">图 2</span>Scheduler 先验证非空步骤列表、非空步骤类型、所有步骤的版本（1 至 2147483647）及 <code>max_concurrency</code>、<code>max_attempts</code> 与整数版本/优先级均落在 PostgreSQL <code>int32</code> 合法范围内且 <code>JoinPolicy</code> 合法，工作流总期限按数据库 <code>clock_timestamp()</code> 锚定。创建事务写入 <code>RUNNING</code> 的 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>，按提交的依赖图完成拓扑检查后一起提交。遇到依赖环则回滚。 <a href="DECISIONS.md#d017-创建事务中按提交图校验依赖环">建图决策 D017</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a> · <a href="DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷">D021</a> · <a href="workflow/scheduler/internal/store/postgres.go">创建事务</a></figcaption>
   </figure>
   <figure id="query-after-restart" tabindex="-1">
     <div class="stage" tabindex="0" aria-label="后端重启后的查询时序，可横向滚动">

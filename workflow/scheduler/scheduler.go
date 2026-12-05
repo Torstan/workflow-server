@@ -50,8 +50,17 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 	if c.MaxConcurrency <= 0 {
 		return "", errors.New("max_concurrency must be > 0")
 	}
+	if c.MaxConcurrency > math.MaxInt32 {
+		return "", fmt.Errorf("max_concurrency %d exceeds %d", c.MaxConcurrency, math.MaxInt32)
+	}
 	if len(c.Tasks) == 0 {
 		return "", errors.New("workflow requires at least one task")
+	}
+	if c.Version < math.MinInt32 || c.Version > math.MaxInt32 {
+		return "", fmt.Errorf("workflow version %d out of int32 range", c.Version)
+	}
+	if c.Priority < math.MinInt32 || c.Priority > math.MaxInt32 {
+		return "", fmt.Errorf("workflow priority %d out of int32 range", c.Priority)
 	}
 	id := newID()
 	ts := make([]store.NewTask, 0, len(c.Tasks))
@@ -61,6 +70,12 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 		}
 		if t.Version < 1 || t.Version > math.MaxInt32 {
 			return "", fmt.Errorf("step %q has version %d, want 1..%d", t.Key, t.Version, math.MaxInt32)
+		}
+		if t.Priority < math.MinInt32 || t.Priority > math.MaxInt32 {
+			return "", fmt.Errorf("step %q has priority %d out of int32 range", t.Key, t.Priority)
+		}
+		if t.MaxAttempts > math.MaxInt32 {
+			return "", fmt.Errorf("step %q has max_attempts %d, want <= %d", t.Key, t.MaxAttempts, math.MaxInt32)
 		}
 		if t.MaxAttempts <= 0 {
 			t.MaxAttempts = 3

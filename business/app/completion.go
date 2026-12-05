@@ -232,21 +232,7 @@ func (w *CompletionWatcher) recordFailure(id string, err error) {
 }
 
 func (w *CompletionWatcher) backoffDelay(attempt int) time.Duration {
-	base := w.Interval
-	if base <= 0 {
-		base = time.Second
-	}
-	delay := base
-	for range attempt - 1 {
-		if delay >= maxNotifyBackoff/2 {
-			return maxNotifyBackoff
-		}
-		delay *= 2
-	}
-	if delay > maxNotifyBackoff {
-		return maxNotifyBackoff
-	}
-	return delay
+	return time.Duration(notifyBackoffNanos(int64(w.Interval), int64(time.Second), int64(maxNotifyBackoff), attempt))
 }
 
 func isPermanentCallbackError(err error) bool {

@@ -153,7 +153,7 @@ func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, 
 	if task.GetExecutionId() == "" || task.GetWorkflowId() == "" || task.GetStepName() == "" {
 		return errors.New("scheduler returned task without workflow, step or execution ID")
 	}
-	deadline := start.Add(time.Duration(task.GetWorkflowRemainingMs()) * time.Millisecond)
+	deadline := start.Add(time.Duration(remainingDurationNanos(task.GetWorkflowRemainingMs())))
 	reportCtx, revoke := context.WithDeadline(ctx, deadline)
 	defer revoke()
 	workCtx, stopWork := context.WithCancel(reportCtx)

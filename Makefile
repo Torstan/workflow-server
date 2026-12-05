@@ -37,4 +37,8 @@ contract-test:
 verify-formal:
 	docker run --rm --platform linux/amd64 -v "$(CURDIR):/src:ro" \
 		ghcr.io/viperproject/gobra@sha256:11876e2d20efe71560db6fa963ed4d537b0c0e7ca277e9416a17e2b4d0aa1910 \
-		--overflow --int32 --module workflowmvp -I /src -i /src/workflow/scheduler/internal/store/settlement.go
+		--overflow --int32 --checkConsistency --onlyFilesWithHeader \
+		--module workflowmvp -I /src \
+		-p /src/workflow/scheduler/internal/store \
+		   /src/business/app \
+		   /src/workflow/worker

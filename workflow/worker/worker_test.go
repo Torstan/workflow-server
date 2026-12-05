@@ -3,6 +3,7 @@ package worker_test
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -338,5 +339,51 @@ func TestIdleWorkerBoundsEmptyPullsAcrossSlots(t *testing.T) {
 
 	for range 8 {
 		receive(t, ctx, p.reports)
+	}
+}
+
+func TestWorkerClampsOverflowingWorkflowRemainingMs(t *testing.T) {
+	p := newPeer()
+	p.ack.Store(true)
+	// Values > math.MaxInt64/1_000_000 overflow int64 when multiplied by time.Millisecond.
+	p.offers <- &pb.AssignedTask{
+		WorkflowId:          "wf-huge-ttl",
+		StepName:            "step-1",
+		ExecutionId:         "exec-huge-1",
+		WorkflowRemainingMs: math.MaxInt64/int64(time.Millisecond) + 1,
+	}
+	p.offers <- &pb.AssignedTask{
+		WorkflowId:          "wf-max-ttl",
+		StepName:            "step-2",
+		ExecutionId:         "exec-max-2",
+		WorkflowRemainingMs: math.MaxInt64,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.Run(ctx, p, 1, worker.Handler{
+			TaskType:    "test",
+			TaskVersion: 1,
+			Execute: func(_ context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+				return anypb.New(wrapperspb.String("ok"))
+			},
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	got := map[string]pb.CompletionStatus{}
+	for len(got) < 2 {
+		rep := receive(t, ctx, p.reports)
+		got[rep.GetExecutionId()] = rep.GetStatus()
+	}
+	for _, id := range []string{"exec-huge-1", "exec-max-2"} {
+		if got[id] != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
+			t.Fatalf("execution %s status = %v, want SUCCEEDED", id, got[id])
+		}
 	}
 }
