@@ -11,8 +11,16 @@ import (
 )
 
 func TestRunRejectsInvalidPollInterval(t *testing.T) {
-	if err := (&Scheduler{}).Run(context.Background(), RunConfig{}); err == nil {
+	if err := (&Scheduler{}).Run(context.Background(), RunConfig{ClaimBatch: 1}); err == nil {
 		t.Fatal("Run accepted a zero poll interval")
+	}
+}
+
+func TestRunRejectsInvalidClaimBatch(t *testing.T) {
+	for _, batch := range []int{0, -1} {
+		if err := (&Scheduler{}).Run(context.Background(), RunConfig{PollInterval: 1, ClaimBatch: batch}); err == nil {
+			t.Fatalf("Run accepted claim batch %d", batch)
+		}
 	}
 }
 

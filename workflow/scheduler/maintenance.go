@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const workerSessionRetention = 24 * time.Hour
+
 // RunConfig controls periodic DAG maintenance.
 type RunConfig struct {
 	PollInterval time.Duration
@@ -17,6 +19,9 @@ type RunConfig struct {
 func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 	if c.PollInterval <= 0 {
 		return errors.New("scheduler poll interval must be positive")
+	}
+	if c.ClaimBatch <= 0 {
+		return errors.New("scheduler claim batch must be positive")
 	}
 	log := slog.Default()
 	maint := time.NewTicker(c.PollInterval)
@@ -40,6 +45,9 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 			}
 			if x := s.repo.CompleteReportingWorkflows(ctx, c.ClaimBatch); x != nil {
 				logMaintenanceError(log, ctx, "complete reporting workflows", x)
+			}
+			if x := s.repo.PruneExpiredWorkerSessions(ctx, workerSessionRetention); x != nil {
+				logMaintenanceError(log, ctx, "prune worker sessions", x)
 			}
 		}
 	}

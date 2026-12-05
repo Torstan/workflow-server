@@ -29,12 +29,15 @@ type peer struct {
 	ack              atomic.Bool
 	heartbeatFailure atomic.Bool
 	lastEmptyPull    atomic.Int64
+	pullCount        atomic.Int32
+	acceptAllTypes   bool
 }
 
 func (p *peer) PullTask(ctx context.Context, req *pb.PullTaskRequest, _ ...grpc.CallOption) (*pb.PullTaskResponse, error) {
-	if req.GetInstanceId() == "" || req.GetTaskType() != "test" || req.GetTaskVersion() != 1 {
+	if req.GetInstanceId() == "" || (!p.acceptAllTypes && req.GetTaskType() != "test") || req.GetTaskVersion() != 1 {
 		return nil, status.Error(codes.InvalidArgument, "missing instance or capability")
 	}
+	p.pullCount.Add(1)
 	select {
 	case task := <-p.offers:
 		return &pb.PullTaskResponse{Task: task}, nil
@@ -272,5 +275,68 @@ func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
 		t.Fatalf("execution stopped after heartbeat loss must report failure: %v", req)
 	}
 	for len(receive(t, ctx, p.heartbeats)) != 0 {
+	}
+}
+
+func TestIdleWorkerBoundsEmptyPullsAcrossSlots(t *testing.T) {
+	p := &peer{
+		offers:         make(chan *pb.AssignedTask, 8),
+		heartbeats:     make(chan []string, 32),
+		reports:        make(chan *pb.CompleteRequest, 16),
+		acceptAllTypes: true,
+	}
+	p.ack.Store(true)
+
+	var running atomic.Int32
+	allRunning := make(chan struct{})
+	release := make(chan struct{})
+
+	handlers := make([]worker.Handler, 4)
+	for i := range handlers {
+		handlers[i] = worker.Handler{
+			TaskType:    string(rune('a' + i)),
+			TaskVersion: 1,
+			Execute: func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+				if running.Add(1) == 8 {
+					close(allRunning)
+				}
+				select {
+				case <-release:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.Run(ctx, p, 8, handlers...)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	time.Sleep(1500 * time.Millisecond)
+	if pulls := p.pullCount.Load(); pulls > 12 {
+		t.Fatalf("idle worker with 8 slots and 4 handlers made %d empty PullTask calls in 1.5s, want <= 12", pulls)
+	}
+
+	for i := range 8 {
+		p.offers <- offer(string(rune('1'+i)), time.Minute)
+	}
+	select {
+	case <-allRunning:
+	case <-ctx.Done():
+		t.Fatalf("all 8 slots did not run concurrently (running=%d): %v", running.Load(), ctx.Err())
+	}
+	close(release)
+
+	for range 8 {
+		receive(t, ctx, p.reports)
 	}
 }

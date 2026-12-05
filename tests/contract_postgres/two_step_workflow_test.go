@@ -63,7 +63,11 @@ func TestSingleSchedulerTwoSteps(t *testing.T) {
 				} else {
 					assertDependency(t, work.Dependencies, "first", api.StepSucceeded, wantDep, "")
 				}
-				heartbeatStarted := time.Now().UnixMicro()
+				heartbeatStartedTS, err := f.now(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				heartbeatStarted := heartbeatStartedTS.UnixMicro()
 				if lost, err := f.worker.Heartbeat(ctx, r.owner, work.ExecutionID); err != nil || len(lost) != 0 {
 					t.Fatalf("heartbeat for %s: cancelled=%v err=%v", step.Key, lost, err)
 				}
@@ -162,6 +166,30 @@ func TestCreateRejectsUnpullableStepVersion(t *testing.T) {
 	})
 }
 
+func TestCreateRejectsEmptyTasksAndTaskType(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	service, _ := newSingleScheduler(t, ctx)
+
+	for _, tc := range []struct {
+		name     string
+		taskType *string
+	}{
+		{"no_tasks", nil},
+		{"empty_task_type", new(string)},
+		{"blank_task_type", strPtr("   ")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := createInvalidStepSpecWorkflow(ctx, service, tc.taskType)
+			if id != "" || err == nil {
+				t.Fatalf("%s: got id=%q err=%v, want empty ID and error", tc.name, id, err)
+			}
+		})
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
 func (f twoStepFixture) checkStepStates(t *testing.T, ctx context.Context, status api.WorkflowStatus, first, second api.StepStatus) map[string]api.StepInfo {
 	t.Helper()
 	d, err := f.service.Detail(ctx, f.id)
@@ -177,4 +205,23 @@ func (f twoStepFixture) checkStepStates(t *testing.T, ctx context.Context, statu
 		t.Fatalf("workflow detail = %+v, want %s with first=%s and second=%s", d, status, first, second)
 	}
 	return steps
+}
+
+func TestUnknownWorkflowReturnsNotFoundWithoutDriverError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	service, _ := newSingleScheduler(t, ctx)
+
+	if _, err := service.Get(ctx, "missing-workflow-id"); !isWorkflowNotFound(err) || isDriverNoRows(err) {
+		t.Fatalf("Get error = %v, want ErrWorkflowNotFound without pgx.ErrNoRows", err)
+	}
+	if _, err := service.GetResult(ctx, "missing-workflow-id"); !isWorkflowNotFound(err) || isDriverNoRows(err) {
+		t.Fatalf("GetResult error = %v, want ErrWorkflowNotFound without pgx.ErrNoRows", err)
+	}
+	if _, err := service.Detail(ctx, "missing-workflow-id"); !isWorkflowNotFound(err) || isDriverNoRows(err) {
+		t.Fatalf("Detail error = %v, want ErrWorkflowNotFound without pgx.ErrNoRows", err)
+	}
+	if cancelled, err := service.Cancel(ctx, "missing-workflow-id"); cancelled || !isWorkflowNotFound(err) || isDriverNoRows(err) {
+		t.Fatalf("Cancel = (%t, %v), want (false, ErrWorkflowNotFound without pgx.ErrNoRows)", cancelled, err)
+	}
 }

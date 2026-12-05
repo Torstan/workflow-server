@@ -7,7 +7,7 @@ import (
 	"workflowmvp/workflow/scheduler"
 )
 
-// ErrWorkflowNotFound is returned by Get and GetResult for an unknown workflow ID.
+// ErrWorkflowNotFound is returned by Get, GetResult, Detail, and Cancel for an unknown workflow ID.
 var ErrWorkflowNotFound = scheduler.ErrWorkflowNotFound
 
 type CreateRequest struct {

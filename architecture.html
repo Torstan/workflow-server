@@ -284,7 +284,7 @@
         </g>
       </svg>
     </div>
-    <figcaption><span class="fig">图 2</span>Scheduler 先验证所有步骤的版本在 1 至 2147483647 之间且 <code>JoinPolicy</code> 合法。创建事务写入 <code>RUNNING</code> 的 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>，按提交的依赖图完成拓扑检查后一起提交。遇到依赖环则回滚。 <a href="DECISIONS.md#d017-创建事务中按提交图校验依赖环">建图决策 D017</a> · <a href="workflow/scheduler/internal/store/postgres.go">创建事务</a></figcaption>
+    <figcaption><span class="fig">图 2</span>Scheduler 先验证非空步骤列表、非空步骤类型、所有步骤的版本在 1 至 2147483647 之间且 <code>JoinPolicy</code> 合法，工作流总期限按数据库 <code>clock_timestamp()</code> 锚定。创建事务写入 <code>RUNNING</code> 的 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>，按提交的依赖图完成拓扑检查后一起提交。遇到依赖环则回滚。 <a href="DECISIONS.md#d017-创建事务中按提交图校验依赖环">建图决策 D017</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a> · <a href="workflow/scheduler/internal/store/postgres.go">创建事务</a></figcaption>
   </figure>
   <figure id="query-after-restart" tabindex="-1">
     <div class="stage" tabindex="0" aria-label="后端重启后的查询时序，可横向滚动">
@@ -384,7 +384,7 @@
   <div class="notes">
     <div><h3>依赖推进与透传</h3><p>维护循环按 <code>join_policy</code> 批量推进 <code>BLOCKED</code> 步骤：<code>ALL_SUCCEEDED</code> 等待全部前置成功，<code>ALL_SETTLED</code> 等待全部前置进入 <code>SUCCEEDED</code> 或 <code>FAILED</code> 终态。Scheduler 不解码业务 protobuf，领取时直接向 worker 透传 <code>workflow_input</code> 和所有直接前置步骤的终态、输出与错误消息。 <a href="DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚">汇聚与透传决策 D018</a> · <a href="workflow/scheduler/internal/store/pull.go">领取与结算事务</a></p></div>
     <div><h3>工作流期限与取消</h3><p>先锁工作流，再关闭未完成步骤。关闭事务撤销在途执行，保留尚未再次领取的失败回执。步骤详情显示关闭原因，原 worker 仍可原样重报。到期时写入创建时配置的 fallback。</p></div>
-    <div><h3>汇总终态</h3><p>所有步骤进入终态（成功或由 <code>ALL_SETTLED</code> 下游接管的失败）后，Scheduler 先提交处于 <code>SUCCEEDED</code> 的结果步骤输出和 <code>REPORTING</code>。任一实例可在 PostgreSQL 将仍未到期的工作流结算为 <code>SUCCEEDED</code>。业务层在终态后投递通知。<a href="DECISIONS.md#d010-scheduler-在数据库内结束-reporting">收尾决策 D010</a></p></div>
+    <div><h3>汇总终态</h3><p>所有步骤进入终态（成功或由 <code>ALL_SETTLED</code> 下游接管的失败）后，Scheduler 按 <code>workflow.id</code> 有界批处理并跳过已锁行提交处于 <code>SUCCEEDED</code> 的结果步骤输出和 <code>REPORTING</code>。任一实例可在 PostgreSQL 将仍未到期的工作流结算为 <code>SUCCEEDED</code>。业务层在终态后投递通知。<a href="DECISIONS.md#d010-scheduler-在数据库内结束-reporting">收尾决策 D010</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a></p></div>
   </div>
   <div class="table-wrap">
     <table>
@@ -392,7 +392,7 @@
       <tbody>
         <tr><td><code>workflow</code></td><td>输入、终态、结果、fallback、总期限和工作流并发计数。</td></tr>
         <tr><td><code>task</code></td><td>业务定义、汇聚策略（<code>join_policy</code>）、当前状态与 Unix 微秒、当前执行 ID、领取者、首报截止、已确认尝试数与结果。</td></tr>
-        <tr><td><code>worker_session</code></td><td>每个进程一行，保存最后一次有效 Pull 或 Heartbeat 的接收时间，所有 Scheduler 可查询。</td></tr>
+        <tr><td><code>worker_session</code></td><td>每个活跃进程一行，保存最后一次有效 Pull 或 Heartbeat 的接收时间；离线超过 24 小时且无 <code>RUNNING</code> 任务后由维护循环清理。</td></tr>
         <tr><td><code>task_dependency</code></td><td>工作流内部的依赖边，供调度推进读取。</td></tr>
       </tbody>
     </table>
@@ -421,7 +421,7 @@
     </svg></div>
     <figcaption>未首报的任务单独计时，已确认的任务共用实例心跳。两种回收门槛均为 20 秒。全局回收由维护循环触发，接管还需下一次匹配的 Pull。新领取生成新执行 ID，迟到的旧心跳收到定向取消。</figcaption>
   </figure>
-  <p>先预留再发送，响应进入本机 gRPC 发送队列且 RPC 成功结束时记录 WAITING。本地心跳回执超时会停止 handler 并保留待结算的执行。已发送的结果原样重报，直到获得确定答复或工作流到期。若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
+  <p>先预留再发送，在预留提交前读取前置依赖，响应进入本机 gRPC 发送队列且 RPC 成功结束时记录 WAITING（时间均以 PostgreSQL 数据库时钟为准），若批量写失败则立即释放未发预留。Worker 空闲槽位共享单探测令牌抑制空轮询放大。本地心跳回执超时会停止 handler 并保留待结算的执行。已发送的结果原样重报，直到获得确定答复或工作流到期。若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
   <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 发送与接收</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
 </section>
 
@@ -500,10 +500,10 @@
         </g>
       </svg>
     </div>
-    <figcaption><span class="fig">图 5</span>扫描读到 <code>SUCCEEDED</code>、<code>FAILED</code> 或 <code>CANCELLED</code> 后才投递。HTTP 请求携带二进制 <code>Any</code>、<code>X-Workflow-ID</code> 和 <code>X-Workflow-Status</code>。投递失败时保留登记，留待后续扫描重试。后端重启会丢失内存中的待通知登记。</figcaption>
+    <figcaption><span class="fig">图 5</span>扫描每轮将全部到期且未在途的工作流入队，由有界并发 worker 池（默认上限 8）派发，读到 <code>SUCCEEDED</code>、<code>FAILED</code> 或 <code>CANCELLED</code> 后投递。HTTP 请求携带二进制 <code>Any</code>、<code>X-Workflow-ID</code> 和 <code>X-Workflow-Status</code>，并排空有界响应体复用连接。工作流不存在或永久 4xx 立即清除；其余失败指数退避并在达到上限（默认 10 次）后放弃。后端重启会丢失内存中的待通知登记。</figcaption>
   </figure>
   <p class="lead">嵌入 Go 业务服务时，可通过进程内 <code>CallbackSpec</code> 选择兼容用的 gRPC 回调，要求 <code>Insecure=true</code>。默认方法 <code>/workflow.worker.Callback/Report</code> 已在 proto 中标为弃用。<a href="proto/workflow/worker/worker.proto">业务结果通知 RPC</a></p>
-  <p class="refs"><a href="business/app/http.go">提交路由</a><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.scan</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/app/callback.go">CallbackSpec</a><a href="DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知">通知归属决策 D013</a></p>
+  <p class="refs"><a href="business/app/http.go">提交路由</a><a href="business/app/service.go">Service 回调记录</a><a href="business/app/completion.go">CompletionWatcher.dispatch</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="business/app/notifier.go">Notifier.Send</a><a href="business/app/callback.go">CallbackSpec</a><a href="DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知">通知归属决策 D013</a><a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">时钟与边界决策 D020</a></p>
 </section>
 
 <section id="sources" tabindex="-1">

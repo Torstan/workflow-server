@@ -4,14 +4,26 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"workflowmvp/workflow"
 )
 
+const maxSubmitBodyBytes = 4 << 20
+
 type HTTPServer struct {
 	App *Service
+	Log *slog.Logger
 }
+
+func (s *HTTPServer) logger() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
+
 type httpSubmit struct {
 	Type        string `json:"type"`
 	TypeURL     string `json:"type_url"`
@@ -38,9 +50,15 @@ func (s *HTTPServer) Handler() http.Handler {
 			http.Error(w, "POST only", 405)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes)
 		var q httpSubmit
 		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
-			http.Error(w, err.Error(), 400)
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		a, err := s.App.Submit(r.Context(), Request{
@@ -49,7 +67,12 @@ func (s *HTTPServer) Handler() http.Handler {
 			Callback: CallbackSpec{Kind: CallbackHTTP, Target: q.CallbackURL},
 		})
 		if err != nil {
-			http.Error(w, err.Error(), 400)
+			if errors.Is(err, ErrInvalidRequest) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			s.logger().ErrorContext(r.Context(), "submit workflow", "err", err)
+			http.Error(w, "workflow submission failed", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

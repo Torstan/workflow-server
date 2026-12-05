@@ -24,15 +24,21 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		log.Fatal("DATABASE_URL required")
+		return errors.New("DATABASE_URL required")
 	}
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer pool.Close()
 	sched := scheduler.NewPostgres(pool)
@@ -49,23 +55,25 @@ func main() {
 	defer notifier.Close()
 	watcher := app.NewCompletionWatcher(business, notifier)
 	httpAPI := &app.HTTPServer{App: business}
-	srv := &http.Server{Addr: getenv("HTTP_ADDR", ":8080"), Handler: httpAPI.Handler()}
+	srv := newHTTPServer(getenv("HTTP_ADDR", ":8080"), httpAPI.Handler())
 	listener, workerOptions, err := listenWorker(getenv("WORKER_GRPC_ADDR", "127.0.0.1:9090"), workertls.Files{
 		Cert: os.Getenv("WORKER_GRPC_TLS_CERT"),
 		Key:  os.Getenv("WORKER_GRPC_TLS_KEY"),
 		CA:   os.Getenv("WORKER_GRPC_CLIENT_CA"),
 	})
 	if err != nil {
-		log.Fatalf("worker gRPC listener: %v", err)
+		return err
 	}
 	workerServer := scheduler.NewWorkerServer(sched, workerOptions...)
 
+	errCh := make(chan error, 3)
 	var serving sync.WaitGroup
 	serving.Add(4)
 	go func() {
 		defer serving.Done()
 		if err := sched.Run(ctx, runCfg); err != nil {
 			log.Printf("scheduler: %v", err)
+			errCh <- err
 			stop()
 		}
 	}()
@@ -75,15 +83,17 @@ func main() {
 	}()
 	go func() {
 		defer serving.Done()
-		if err := workerServer.Serve(listener); err != nil {
+		if err := workerServer.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			log.Printf("worker gRPC server: %v", err)
+			errCh <- err
 			stop()
 		}
 	}()
 	go func() {
 		defer serving.Done()
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("http server: %v", err)
+			errCh <- err
 			stop()
 		}
 	}()
@@ -97,6 +107,23 @@ func main() {
 	forceStop.Stop()
 	_ = srv.Shutdown(sctx)
 	serving.Wait()
+
+	select {
+	case err := <-errCh:
+		return err
+	default:
+		return nil
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 }
 
 func listenWorker(address string, files workertls.Files) (net.Listener, []grpc.ServerOption, error) {

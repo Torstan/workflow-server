@@ -37,6 +37,7 @@
 原方案还允许配置 runtime `Reporter`，由调度器在汇报成功后标记 `SUCCEEDED`，当时的默认后端未启用该选项。当前业务回调在 2xx 后清理内存记录，失败在后续扫描重试。后端重启会丢失这些记录。若要求跨重启或跨实例恢复投递，需决定投递状态的持久化归属、与终态提交的关系，以及重复通知的确认方式。[调度运行时](workflow/scheduler/runtime/engine.go) · [当前实现边界](README.md#当前实现边界)
 
 2026-12-04 更新回调登记入口和 watcher 归属，见 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知)。
+2026-12-05 补充，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 为回调投递增加有界并发、指数退避、永久失败与上限淘汰策略。
 
 ## D005 分两步替换步骤执行机制
 
@@ -76,6 +77,7 @@ worker 的业务执行和结果回执各有明确的结束条件。失去心跳�
 独立复核由未参与实现的审查者 `pull_independent_review` 完成，结论为通过。复核覆盖发送内容与 WAITING 匹配、提交前后暂停、双实例锁竞争、失败详情的一致快照，以及 worker 完全或部分断联后的结算和旧轮隔离。
 
 Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连接使用双向-tls)。
+2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将心跳与创建期限统一为 PostgreSQL `clock_timestamp()` 单一权威时钟源。
 
 **2026-12-03 补充，已实施。** 旧版在关闭工作流时会清除已接受的可重试失败回执。关闭事务现在保留该轮执行 ID、实例和失败原文，用可空的 `task.receipt_error_message` 区分原文与步骤详情的关闭原因。空字符串也是有效原文。仍在执行的步骤撤销授予。新领取继续覆盖旧轮回执。数据库先加列，所有重报接收端支持读取原文后再启用新的关闭写入。已被旧版清除的回执无法回填。[升级和回退顺序](README.md#升级失败回执存储)
 
@@ -147,6 +149,8 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 在真实 PostgreSQL 的 race 回归中，直接 Go 提交用例由等待回调超时转为收到对应工作流的回调并清除登记。HTTP 用例验证了 202 前登记、失败后重试以及每次投递只读取一次结果。默认和自定义 gRPC 回调仍收到原始 `Any`。[通知回归](tests/contract_postgres/workflow_notification_test.go)
 
+2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将 `CompletionWatcher` 串行扫描调整为单轮有界并发与失败退避淘汰，并增加回调 URL 入口校验与连接生命周期上限。
+
 ## D014 退役未接线的 workflow.api 协议与 Reporter 配置
 
 **已采纳并实施，2026-12-04。** `workflow.api.WorkflowService` 在当前后端没有注册，仓内生成包只用于旧步骤声明的描述符断言。移除该 proto、生成包和生成入口。按 [D010](#d010-scheduler-在数据库内结束-reporting) 已退役的 Reporter 同时移除 `RunConfig.Owner`、`LeaseDuration` 和 `ReportRetry`。现有调用通过公开 Go 工作流 API、业务 HTTP 和 worker gRPC 完成。[后端组装](cmd/app/main.go) · [维护配置](workflow/scheduler/runtime/engine.go)
@@ -202,6 +206,8 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 
 协议契约用例 `TestAssignedTaskAndStepOutcomeFields` 在修改 `.proto` 前按预期失败，重新生成协议并完成实现后通过。真实 PostgreSQL 契约测试验证了未注册业务 Protobuf 类型的完整合并（`ALL_SUCCEEDED`）、失败快速终止、`ALL_SETTLED` 降级合并（失败不取消兄弟步骤、并发名额归还、失败回执幂等与冲突重报、双分支全失败终止工作流、混合下游 fail-fast）及非法 `JoinPolicy` 拒绝。全仓 `make test`（Gobra 0 errors、Go race/vet、真实 PostgreSQL 契约测试及 0 ERROR 日志门禁）通过；独立只读复核针对 `ClaimTask` 依赖读取合并进同批 `pgx.Batch` 与失败释放预留提出修复建议并已完成复核。[协议断言](tests/worker/surface_test.go) · [汇聚与降级契约](tests/contract_postgres/merge_and_settled_test.go)
 
+2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将 `ClaimTask` 依赖读取移入预留提交前事务以收窄提交后持锁窗口，并在 `SendBatch` 出错时无条件释放未发送预留。
+
 ## D019 收敛历史残留包、死字段与跨层重复类型
 
 **已采纳并实施，2026-12-05。** [D010](#d010-scheduler-在数据库内结束-reporting)、[D012](#d012-业务层复用工作流载荷与结果)、[D014](#d014-退役未接线的-workflowapi-协议与-reporter-配置)、[D015](#d015-在字段绑定和服务入口报告可恢复错误) 与 [D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 陆续收敛引擎后，仓内仍残留若干仅剩单一薄封装的包、跨层重复定义及无运行时消费的历史字段。系统尚未上线，为降低认知与同步维护成本：
@@ -214,3 +220,14 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 - **回退成本与重审条件**：改动只涉及 Go 源码包路径/类型与未上线的演示 proto 及 `schema.sql` 约束，上线前可通过版本控制回退。若未来出现以下需求，再重新引入对应边界：(1) 业务接入需要幂等键（重新设计持久化 `request_id` 唯一约束与冲突语义）；(2) 多状态创建流或独立回调契约包被多业务域共享；(3) `scheduler.API` 确认无多实现需求时再评估收口。
 
 `CompletionWatcher` 空 logger 回归用例先确认修复前 panic、修复后通过。`make proto` 仅更新 `gen/demo/demo.pb.go`；`tests/contract` 与 `tests/contract_postgres` 的三份共享契约文件逐字一致；全仓 `make test`（Gobra `0 errors`、`go vet`、全仓 `go test -race -count=1`、Docker PostgreSQL 17 契约测试及 0 `ERROR` 日志门禁）通过；`architecture.html` 经本地静态服务与浏览器核验全部 SVG 与链接渲染无重叠。独立只读审查（`76fa2e99-377e-4f4f-993a-72653860483a`）核对了改动边界、依赖方向、契约一致性与 `workflowQuery` 窄化安全性，未发现 P0–P3 缺陷。[Protobuf 入口](workflow/protobuf.go) · [维护循环](workflow/scheduler/maintenance.go) · [回调配置](business/app/callback.go)
+
+## D020 统一数据库时钟源、修复领取依赖一致性与调度/回调边界
+
+**已采纳，2026-12-05。** 针对多实例部署与真实 PostgreSQL 压测暴露的跨时钟域偏移、领取批处理竞态、热路径扫描、回调队头阻塞与边界校验缺口，确立以下决策：
+
+- **单一数据库时钟源**：所有调度期限、租约判活与步骤状态时间统一以 PostgreSQL 数据库时钟为准（部分修订 [D006](#d006-worker-通过-grpc-独占领取步骤)）。`CreateWorkflow` 传递正 `Timeout` 并在 SQL 内以 `clock_timestamp()` 计算 `deadline_at`；`Heartbeat` 与 `FinishPull` 在获取数据库连接后用 Go 单调时钟计算年龄 `max(0, time.Since(...))`，在 SQL 内相对事务起始时间 `now()` 计算 `now() - age` 写入 `worker_session.last_heartbeat_at` 与 `WAITING` 的 `state_changed_at_us`（租约与期限判活仍用 `clock_timestamp()`），既消除跨主机墙钟偏移引起的误回收、心跳忽略和状态时间戳倒置，又避免连接池或行锁等待将接收/发送时刻向后推移。替代方案是强制外部 NTP 监控或 DB 往返采样时钟，但会增加外部运维假设或额外延迟。
+- **领取依赖读收窄与未发释放**：在 `pgx.SendBatch` 单 `Sync` 管线下第 3/4 条共享隐式事务；将 `ClaimTask` 读取直接前置依赖的 `SELECT` 移入 `batch` 中 `COMMIT` 之前（补充 [D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚)），把提交后的 `observed.at` 窗口收窄为仅写入有限 `lease_expires_at`，避免依赖载荷读取拉长提交后持锁时间并兼容非管线模式；一旦发出 `SendBatch` 失败，无论 `assigned` 是否已扫描，一律调用幂等 `ReleaseUnsent` 避免预留与并发名额卡死 20 秒。
+- **索引对齐与有界批处理收尾**：将 `idx_workflow_schedule` 对齐为 `(priority DESC, last_scheduled_at ASC NULLS FIRST, created_at, id) WHERE status='RUNNING'`，补充 `idx_workflow_running_id`、`idx_task_blocked`、`idx_task_open_workflow` 与 `idx_task_dependency_upstream` 索引，并将 `ReconcileWorkflows` 改为与 [D010](#d010-scheduler-在数据库内结束-reporting) 一致的按 `workflow.id` 排序的 `LIMIT 100 FOR UPDATE OF w SKIP LOCKED` 批处理，消除历史全表扫描及单行锁阻塞整轮维护的问题。既有库升级需使用 `CREATE INDEX CONCURRENTLY` 补齐索引。
+- **回调有界并发、指数退避淘汰与入口边界**：在保留 [D004](#d004-业务层按终态投递最终结果) 与 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知) 内存登记语义的前提下，`Service.Submit` 校验 HTTP 回调地址合法性；`CompletionWatcher` 每轮将全部到期且未在途的工作流入队，由跨 tick 共享的有界 worker 池（默认最大并发 `8`）投递消除队头阻塞与活跃任务饿死，对 `ErrWorkflowNotFound` 与永久性 HTTP 4xx（非 408/429）立即 `Forget`，对 5xx/网络/408/429/gRPC 失败按基数 `Interval`、上限 `30s` 指数退避并在默认连续 `10` 次失败后放弃并清理；`Notifier` 排空有界 HTTP 响应体复用连接并对 gRPC 连接缓存限制容量（上限 `64`）与关闭后拒绝复用。`Scheduler.Run` 校验 `ClaimBatch > 0`，`Scheduler.Create` 校验非空 `Tasks` 与非空 `TaskDefinition.Type`，Worker SDK 以单探测令牌协调多槽位空闲轮询，`POST /v1/submit` 区分参数错误（400）与存储故障（500），`cmd/app` 在异常退出时返回非零退出码。
+- **P3 边界与长期生命周期补充（2026-12-05）**：`CreateWorkflow` 改为预校验后通过单次 `pgx.Batch` 写入工作流、步骤与依赖边（维持 [D017](#d017-创建事务中按提交图校验依赖环) 错误顺序）；新增 `idx_worker_session_heartbeat(last_heartbeat_at, instance_id)` 并由维护循环每轮以 `LIMIT 100 FOR UPDATE OF s SKIP LOCKED` 清理离线超过 `24h` 且无 `RUNNING` 任务的旧会话，同时将 `observeWorker` 改为单句原子 upsert 加锁防恢复竞态；`Scheduler.Get`/`Detail`/`Cancel` 统一将 `pgx.ErrNoRows` 映射为纯 `ErrWorkflowNotFound`；业务 HTTP 为 `POST /v1/submit` 设置 `4 MiB` 请求体上限（超限返回 `413`），`cmd/app` 为 `http.Server` 配置 `ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`IdleTimeout=60s`。
+- **回退与重审条件**：上述改动均可在上线前通过版本控制回退；若未来要求失败回调永不放弃并跨进程持久重试，或单轮百级以上慢回调场景需要动态扩缩并发，再重新评估持久化回调队列表与独立投递池。

@@ -64,13 +64,18 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 	if instanceIDErr != nil {
 		return fmt.Errorf("create worker instance ID: %w", instanceIDErr)
 	}
-	r := runner{client: client, active: make(map[string]*execution)}
+	r := runner{
+		client: client,
+		active: make(map[string]*execution),
+		probe:  make(chan struct{}, 1),
+	}
+	r.probe <- struct{}{}
 	ctx, stop := context.WithCancel(ctx)
 	stopped := make(chan error)
 	go func() { stopped <- r.heartbeat(ctx) }()
-	for slot := range slots {
+	for range slots {
 		go func() {
-			stopped <- r.pull(ctx, handlers, slot%len(handlers))
+			stopped <- r.pull(ctx, handlers)
 		}()
 	}
 	err := <-stopped
@@ -83,6 +88,8 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 
 type runner struct {
 	client pb.WorkerSchedulerClient
+	probe  chan struct{}
+	next   int // guarded by probe token
 	mu     sync.Mutex
 	active map[string]*execution
 }
@@ -95,32 +102,51 @@ type execution struct {
 }
 
 // A slot stays with the same goroutine through Pull, Execute and result receipt.
-func (r *runner) pull(ctx context.Context, handlers []Handler, next int) error {
-	empty := 0
+// Idle slots share one probe token so empty polling stays O(handlers) rather than O(slots*handlers).
+func (r *runner) pull(ctx context.Context, handlers []Handler) error {
 	for ctx.Err() == nil {
-		h := handlers[next]
-		next = (next + 1) % len(handlers)
+		select {
+		case <-r.probe:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		task, handler, start, err := r.probeOnce(ctx, handlers)
+		if err != nil {
+			r.probe <- struct{}{}
+			return err
+		}
+		if task == nil {
+			pause(ctx)
+			r.probe <- struct{}{}
+			continue
+		}
+		r.probe <- struct{}{}
+		if err := r.execute(ctx, handler, task, start); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (r *runner) probeOnce(ctx context.Context, handlers []Handler) (*pb.AssignedTask, Handler, time.Time, error) {
+	for range handlers {
+		if err := ctx.Err(); err != nil {
+			return nil, Handler{}, time.Time{}, err
+		}
+		h := handlers[r.next]
+		r.next = (r.next + 1) % len(handlers)
 		start := time.Now()
 		call, cancel := context.WithTimeout(ctx, lossTimeout)
 		reply, err := r.client.PullTask(call, &pb.PullTaskRequest{InstanceId: instanceID, TaskType: h.TaskType, TaskVersion: h.TaskVersion})
 		cancel()
 		if err != nil && !transient(err) {
-			return fmt.Errorf("pull %s: %w", h.TaskType, err)
+			return nil, Handler{}, time.Time{}, fmt.Errorf("pull %s: %w", h.TaskType, err)
 		}
 		if err == nil && reply.GetTask() != nil {
-			if err := r.execute(ctx, h, reply.GetTask(), start); err != nil {
-				return err
-			}
-			empty = 0
-			continue
-		}
-		empty++
-		if empty == len(handlers) {
-			pause(ctx)
-			empty = 0
+			return reply.GetTask(), h, start, nil
 		}
 	}
-	return ctx.Err()
+	return nil, Handler{}, time.Time{}, nil
 }
 
 func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, start time.Time) error {

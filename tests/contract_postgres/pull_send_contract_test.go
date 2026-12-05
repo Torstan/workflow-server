@@ -55,7 +55,10 @@ func TestPullResponseControlsWaiting(t *testing.T) {
 			call := func(client pb.WorkerSchedulerClient, owner string) (*pb.PullTaskResponse, error) {
 				return client.PullTask(ctx, &pb.PullTaskRequest{InstanceId: owner, TaskType: "enrich", TaskVersion: 1})
 			}
-			beginPull := time.Now()
+			beginPull, err := c.now(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
 			done := make(chan error, 1)
 			go func() { _, err := call(c.a, "A"); done <- err }()
 			var first *pb.AssignedTask
@@ -73,10 +76,18 @@ func TestPullResponseControlsWaiting(t *testing.T) {
 			if resp, err := call(c.b, "B"); err != nil || resp.GetTask() != nil {
 				t.Fatalf("a reserved step was offered again: %v, %v", resp, err)
 			}
-			earliestSend := time.Now().UnixMicro()
+			earliestSendTS, err := c.now(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			earliestSend := earliestSendTS.UnixMicro()
 			close(send)
-			err := <-done
+			err = <-done
 			c.drainA()
+			afterSendTS, nowErr := c.now(ctx)
+			if nowErr != nil {
+				t.Fatal(nowErr)
+			}
 			seen, online, lookupErr := c.workerStatus(ctx, "A")
 			if lookupErr != nil {
 				t.Fatal(lookupErr)
@@ -90,7 +101,7 @@ func TestPullResponseControlsWaiting(t *testing.T) {
 			}
 			if outcome == "sent" {
 				when := entered(t, ctx, c, id, "remote", api.StepWaiting)
-				if when < earliestSend || when > time.Now().UnixMicro() {
+				if when < earliestSend || when > afterSendTS.UnixMicro() {
 					t.Fatalf("WAITING entered at %d, response released at %d", when, earliestSend)
 				}
 				return

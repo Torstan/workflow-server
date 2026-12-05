@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,20 +22,18 @@ type NewTask struct {
 	Priority, MaxAttempts int
 }
 
-func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks []NewTask) error {
-	tx, e := s.DB.Begin(ctx)
-	if e != nil {
-		return e
+func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout time.Duration, tasks []NewTask) error {
+	if timeout <= 0 {
+		return errors.New("workflow timeout must be > 0")
 	}
-	defer tx.Rollback(ctx)
-	if w.DeadlineAt.IsZero() {
-		return errors.New("workflow deadline required")
+	timeoutUS := timeout.Microseconds()
+	if timeoutUS <= 0 {
+		timeoutUS = 1
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO workflow(id,workflow_type,workflow_version,priority,max_concurrency,status,input_type_url,input_data,fallback_type_url,fallback_data,deadline_at,result_task_key) VALUES($1,$2,$3,$4,$5,'RUNNING',$6,COALESCE($7,''::bytea),$8,$9,$10,$11)`, w.ID, w.Type, w.Version, w.Priority, w.MaxConcurrency, w.Input.TypeURL, w.Input.Data, nullstr(w.Fallback.TypeURL), nullbytes(w.Fallback.Data), w.DeadlineAt, nullstr(w.ResultTaskKey))
-	if e != nil {
-		return e
-	}
-	ids := map[string]string{}
+	batch := &pgx.Batch{}
+	batch.Queue(`INSERT INTO workflow(id,workflow_type,workflow_version,priority,max_concurrency,status,input_type_url,input_data,fallback_type_url,fallback_data,deadline_at,result_task_key) VALUES($1,$2,$3,$4,$5,'RUNNING',$6,COALESCE($7,''::bytea),$8,$9,clock_timestamp()+($10::bigint*interval '1 microsecond'),$11)`,
+		w.ID, w.Type, w.Version, w.Priority, w.MaxConcurrency, w.Input.TypeURL, w.Input.Data, nullstr(w.Fallback.TypeURL), nullbytes(w.Fallback.Data), timeoutUS, nullstr(w.ResultTaskKey))
+	ids := make(map[string]string, len(tasks))
 	for _, t := range tasks {
 		if t.Key == "" {
 			return errors.New("task key required")
@@ -43,13 +42,10 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks [
 			return fmt.Errorf("duplicate task key %s", t.Key)
 		}
 		ids[t.Key] = t.ID
-		_, e = tx.Exec(ctx, `INSERT INTO task(
+		batch.Queue(`INSERT INTO task(
 			id,workflow_id,task_key,task_type,task_version,status,join_policy,priority,max_attempts
 		) VALUES($1,$2,$3,$4,$5,'BLOCKED',$6,$7,$8)`,
 			t.ID, w.ID, t.Key, t.Type, t.Version, t.JoinPolicy, t.Priority, t.MaxAttempts)
-		if e != nil {
-			return e
-		}
 	}
 	for _, t := range tasks {
 		for _, p := range t.DependsOn {
@@ -57,10 +53,16 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, tasks [
 			if !ok {
 				return fmt.Errorf("unknown dependency %s", p)
 			}
-			if _, e = tx.Exec(ctx, `INSERT INTO task_dependency(task_id,depends_on_task_id) VALUES($1,$2)`, t.ID, pid); e != nil {
-				return e
-			}
+			batch.Queue(`INSERT INTO task_dependency(task_id,depends_on_task_id) VALUES($1,$2)`, t.ID, pid)
 		}
+	}
+	tx, e := s.DB.Begin(ctx)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback(ctx)
+	if e = tx.SendBatch(ctx, batch).Close(); e != nil {
+		return e
 	}
 	if e = validateAcyclic(tasks); e != nil {
 		return e
@@ -108,9 +110,8 @@ func validateAcyclic(tasks []NewTask) error {
 	return nil
 }
 
-func (s *Postgres) PromoteDependencies(ctx context.Context) error {
-	_, err := s.DB.Exec(ctx, `WITH eligible AS (
-		SELECT t.id FROM workflow w JOIN task t ON t.workflow_id=w.id
+const (
+	promoteEligibleTasksSQL = `SELECT t.id FROM workflow w JOIN task t ON t.workflow_id=w.id
 		WHERE t.status='BLOCKED' AND w.status='RUNNING' AND w.deadline_at>clock_timestamp()
 		AND NOT EXISTS (
 			SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id
@@ -119,8 +120,17 @@ func (s *Postgres) PromoteDependencies(ctx context.Context) error {
 				OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED'))
 			)
 		)
-		ORDER BY w.id,t.created_at,t.id LIMIT 100 FOR UPDATE OF w,t SKIP LOCKED
-	) UPDATE task SET status='READY',state_changed_at_us=`+stateTimeSQL+`
+		ORDER BY w.id,t.created_at,t.id LIMIT 100 FOR UPDATE OF w,t SKIP LOCKED`
+
+	reconcileReadyWorkflowsSQL = `SELECT w.id FROM workflow w
+		WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
+		AND EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id)
+		AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','FAILED'))
+		ORDER BY w.id LIMIT 100 FOR UPDATE OF w SKIP LOCKED`
+)
+
+func (s *Postgres) PromoteDependencies(ctx context.Context) error {
+	_, err := s.DB.Exec(ctx, `WITH eligible AS (`+promoteEligibleTasksSQL+`) UPDATE task SET status='READY',state_changed_at_us=`+stateTimeSQL+`
 		FROM eligible WHERE task.id=eligible.id`)
 	return err
 }
@@ -175,14 +185,12 @@ func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
 }
 
 func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
-	_, e := s.DB.Exec(ctx, `UPDATE workflow w SET status='REPORTING',
+	_, e := s.DB.Exec(ctx, `WITH ready AS (`+reconcileReadyWorkflowsSQL+`) UPDATE workflow w SET status='REPORTING',
 		(result_type_url,result_data)=(
 			SELECT result_type_url,result_data FROM task
 			WHERE workflow_id=w.id AND task_key=w.result_task_key AND status='SUCCEEDED'
 		)
-		WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
-		AND EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id)
-		AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','FAILED'))`)
+		FROM ready WHERE w.id=ready.id`)
 	return e
 }
 

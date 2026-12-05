@@ -67,7 +67,7 @@ curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"
 
 业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。
 
-提交时可以附带 `callback_url`。后端返回 202 前登记待通知 ID，工作流达到终态后向该地址发送 POST。请求头包含 `X-Workflow-ID`、`X-Workflow-Status` 和 `Content-Type: application/x-protobuf`，正文是二进制 `google.protobuf.Any`。HTTP 2xx 表示接收成功。投递失败时业务层保留记录，在后续扫描重试。进程内配置也支持向外部 gRPC 接收器调用 `/workflow.worker.Callback/Report`。[通知实现](business/app/notifier.go)
+提交时可以附带合法的 `http`/`https` `callback_url`（格式或协议无效以及提交载荷校验失败返回 400，底层存储故障返回通用 500）。后端返回 202 前登记待通知 ID，工作流达到终态后向该地址发送 POST。请求头包含 `X-Workflow-ID`、`X-Workflow-Status` 和 `Content-Type: application/x-protobuf`，正文是二进制 `google.protobuf.Any`。HTTP 2xx 表示接收成功；遇到 `ErrWorkflowNotFound` 或永久性 HTTP 4xx（非 408/429）时立即清除登记，5xx/网络/408/429/gRPC 失败按指数退避（上限 30 秒）在默认最多 10 次后放弃并清理，单轮并发上限为 8。进程内配置也支持向外部 gRPC 接收器调用 `/workflow.worker.Callback/Report`。[通知实现](business/app/notifier.go)
 
 嵌入 Go 业务服务时，为每个 `app.Service` 启动一个 `CompletionWatcher`。`Service.Submit` 在回调地址非空时自动登记，升级现有接线时可移除 `Track` 调用和 `HTTPServer.Watcher` 初始化。[通知归属决策 D013](DECISIONS.md#d013-每个业务服务由一个-completionwatcher-投递通知)
 
@@ -87,7 +87,7 @@ go run ./cmd/demo/async-client
 | `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID，包括等待结果回执的任务。调度器只返回该批中应取消的 ID。 |
 | `/workflow.worker.WorkerScheduler/ReportResult` | 提交本轮成功输出或失败原因。回执丢失可重报同一内容，下一次授予后旧执行失效。 |
 
-创建工作流时，每个步骤的版本都必须在 1 至 2147483647 之间，与 worker 的 `PullTask` 一致。任一步骤越界，创建会返回包含步骤名和版本的错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环)
+创建工作流时要求至少包含一个步骤，每个步骤的业务类型非空且版本在 1 至 2147483647 之间，与 worker 的 `PullTask` 一致。任一步骤越界或为空，创建会返回错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。工作流期限、心跳判活和状态时间戳统一以 PostgreSQL `clock_timestamp()` 为单一时钟源，嵌入运行维护循环时需同时配置正的 `PollInterval` 与 `ClaimBatch`。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [时钟与边界决策 D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界)
 
 首次领取先在数据库独占任务和工作流名额。非空响应进入 gRPC 本机发送队列且 RPC 成功结束时记 `WAITING`。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。
 
@@ -97,7 +97,7 @@ go run ./cmd/demo/async-client
 
 全局回收由 Scheduler 的维护循环执行，后端默认每秒运行一轮。每个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。通过全局回收接管时，到达 20 秒门槛后，还需等待维护循环处理和下一次匹配的 Pull。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
 
-worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 秒未收到覆盖该执行的心跳确认时，本地停止 handler。若任务仍归该实例，worker 会结算此次中断，已发送的结果继续原样重报。明确撤销或工作流到期后结束跟踪。涉及外部写入时按稳定的工作流 ID、步骤名和业务操作标识去重。任一 Scheduler 的 `GetWorkerStatus` 可以查询空闲和忙碌实例的最后接收时间及在线状态。实例 ID 包含主机名、进程启动 Unix 微秒和随机数。[协议](proto/workflow/worker/worker.proto) · [worker SDK](workflow/worker) · [D006](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤)
+worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 秒未收到覆盖该执行的心跳确认时，本地停止 handler。若任务仍归该实例，worker 会结算此次中断，已发送的结果继续原样重报。明确撤销或工作流到期后结束跟踪。涉及外部写入时按稳定的工作流 ID、步骤名和业务操作标识去重。任意 Scheduler 的 `GetWorkerStatus` 可以查询空闲和忙碌实例的最后接收时间及在线状态；维护循环定期清理离线超过 24 小时且无 `RUNNING` 任务的 `worker_session` 行（清理后查询返回未知离线状态）。实例 ID 包含主机名、进程启动 Unix 微秒和随机数。[协议](proto/workflow/worker/worker.proto) · [worker SDK](workflow/worker) · [D006](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤)
 
 ## 工作流状态
 
@@ -133,6 +133,22 @@ ALTER TABLE workflow
   DROP COLUMN IF EXISTS report_error,
   DROP COLUMN IF EXISTS report_lease_owner,
   DROP COLUMN IF EXISTS report_lease_expires_at;
+```
+
+### 升级调度与汇聚索引
+
+已有数据库升级至当前版本时，按以下顺序在线创建新索引并重建对齐 `NULLS FIRST` 的调度排序索引，避免阻塞读写：[D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界)
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_schedule_v2
+  ON workflow(priority DESC, last_scheduled_at ASC NULLS FIRST, created_at, id) WHERE status='RUNNING';
+DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_schedule;
+ALTER INDEX idx_workflow_schedule_v2 RENAME TO idx_workflow_schedule;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_running_id ON workflow(id) WHERE status='RUNNING';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_blocked ON task(workflow_id, created_at, id) WHERE status='BLOCKED';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_open_workflow ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_dependency_upstream ON task_dependency(depends_on_task_id, task_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_session_heartbeat ON worker_session(last_heartbeat_at, instance_id);
 ```
 
 ## 验证

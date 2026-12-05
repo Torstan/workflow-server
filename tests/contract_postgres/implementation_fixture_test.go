@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -59,9 +60,16 @@ type twoStepFixture struct {
 	worker  api.WorkerEndpoint
 	request workflow.CreateRequest
 	id      string
+	now     func(context.Context) (time.Time, error)
 }
 
 func newSingleScheduler(t *testing.T, ctx context.Context) (workflow.Service, api.WorkerEndpoint) {
+	t.Helper()
+	service, endpoint, _ := newSingleSchedulerWithClock(t, ctx)
+	return service, endpoint
+}
+
+func newSingleSchedulerWithClock(t *testing.T, ctx context.Context) (workflow.Service, api.WorkerEndpoint, func(context.Context) (time.Time, error)) {
 	t.Helper()
 	pool := newPool(t)
 	s := scheduler.NewPostgres(pool)
@@ -75,7 +83,12 @@ func newSingleScheduler(t *testing.T, ctx context.Context) (workflow.Service, ap
 		}
 	})
 	rpc, _ := connectWorker(t, s)
-	return workflow.NewService(s), workerEndpoint{rpc: rpc, scheduler: s}
+	now := func(ctx context.Context) (time.Time, error) {
+		var ts time.Time
+		err := pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&ts)
+		return ts, err
+	}
+	return workflow.NewService(s), workerEndpoint{rpc: rpc, scheduler: s}, now
 }
 
 func twoStepRequest(serial bool) workflow.CreateRequest {
@@ -98,13 +111,13 @@ func twoStepRequest(serial bool) workflow.CreateRequest {
 
 func newTwoStepWorkflow(t *testing.T, ctx context.Context, serial bool) twoStepFixture {
 	t.Helper()
-	service, worker := newSingleScheduler(t, ctx)
+	service, worker, now := newSingleSchedulerWithClock(t, ctx)
 	request := twoStepRequest(serial)
 	id, err := service.Create(ctx, request)
 	if err != nil || id == "" {
 		t.Fatalf("create two-step workflow: id=%q err=%v", id, err)
 	}
-	return twoStepFixture{service: service, worker: worker, request: request, id: id}
+	return twoStepFixture{service: service, worker: worker, request: request, id: id, now: now}
 }
 
 func workerEndpoints(t *testing.T, d *pg.Driver) [2]api.WorkerEndpoint {
@@ -192,6 +205,20 @@ func createDependencyGraph(t *testing.T, ctx context.Context, dependencies [][]i
 
 func isWorkflowNotFound(err error) bool {
 	return errors.Is(err, workflow.ErrWorkflowNotFound)
+}
+
+func isDriverNoRows(err error) bool {
+	return errors.Is(err, pgx.ErrNoRows)
+}
+
+func createInvalidStepSpecWorkflow(ctx context.Context, service workflow.Service, taskType *string) (string, error) {
+	req := twoStepRequest(false)
+	if taskType == nil {
+		req.Tasks = nil
+	} else {
+		req.Tasks = []workflow.TaskDefinition{{Key: "first", Type: *taskType, Version: 1}}
+	}
+	return service.Create(ctx, req)
 }
 
 func terminalFailureWorkflow(t *testing.T, ctx context.Context) (api.Client, [2]api.WorkerEndpoint, string) {
@@ -536,14 +563,21 @@ type transportFixture struct {
 	a, b         pb.WorkerSchedulerClient
 	drainA       func()
 	workerStatus func(context.Context, string) (time.Time, bool, error)
+	now          func(context.Context) (time.Time, error)
 }
 
 func transportClients(t *testing.T, options ...grpc.ServerOption) transportFixture {
 	t.Helper()
-	d := newClient(t)
+	pool := newPool(t)
+	d := clientForPool(t, pool)
 	a, drain := connectWorker(t, d.Schedulers[0], options...)
 	b, _ := connectWorker(t, d.Schedulers[1])
-	return transportFixture{Client: d, a: a, b: b, drainA: drain, workerStatus: d.Schedulers[1].GetWorkerStatus}
+	now := func(ctx context.Context) (time.Time, error) {
+		var ts time.Time
+		err := pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&ts)
+		return ts, err
+	}
+	return transportFixture{Client: d, a: a, b: b, drainA: drain, workerStatus: d.Schedulers[1].GetWorkerStatus, now: now}
 }
 
 func crashSurvivor(t *testing.T) (api.Client, api.WorkerEndpoint, string) {
@@ -571,4 +605,215 @@ func serveCrashScheduler(t *testing.T, listener net.Listener, schema string, opt
 	if err := scheduler.NewWorkerServer(driver.Schedulers[0], option).Serve(listener); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type claimRaceFixture struct {
+	schedPool       *pgxpool.Pool
+	adminPool       *pgxpool.Pool
+	client          api.Client
+	worker          api.WorkerEndpoint
+	stopMaintenance func()
+	id              string
+}
+
+func newClaimRaceFixture(t *testing.T, ctx context.Context) claimRaceFixture {
+	t.Helper()
+	adminPool := newPool(t)
+	schema := adminPool.Config().ConnConfig.RuntimeParams["search_path"]
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	schedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(schedPool.Close)
+
+	d := pg.New(schedPool)
+	stopOnce := sync.OnceFunc(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(stopOnce)
+	id, err := workflow.NewService(d.Schedulers[0]).Create(ctx, workflow.CreateRequest{
+		Type: "claim-race", Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
+		Input:         workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.Input", Data: []byte("seed")},
+		ResultTaskKey: "C",
+		Tasks: []workflow.TaskDefinition{
+			{Key: "A", Type: "fetch_a", Version: 1, MaxAttempts: 1},
+			{Key: "C", Type: "merge", Version: 1, DependsOn: []string{"A"}, MaxAttempts: 1},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpc, _ := connectWorker(t, d.Schedulers[0])
+	return claimRaceFixture{
+		schedPool:       schedPool,
+		adminPool:       adminPool,
+		client:          d,
+		worker:          workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]},
+		stopMaintenance: stopOnce,
+		id:              id,
+	}
+}
+
+func (f claimRaceFixture) blockLeaseActivation(t *testing.T, ctx context.Context) func() {
+	t.Helper()
+	conn, err := f.adminPool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+		CREATE FUNCTION block_finite_lease() RETURNS trigger AS $$
+		BEGIN
+			PERFORM pg_advisory_xact_lock(999);
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER test_block_finite_lease
+		BEFORE UPDATE OF lease_expires_at ON task
+		FOR EACH ROW
+		WHEN (OLD.lease_expires_at = 'infinity' AND NEW.lease_expires_at IS NOT NULL AND isfinite(NEW.lease_expires_at))
+		EXECUTE FUNCTION block_finite_lease();
+		SELECT pg_advisory_lock(999);
+	`); err != nil {
+		conn.Release()
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock(999)")
+			conn.Release()
+		}
+	}
+	t.Cleanup(release)
+	return release
+}
+
+func (f claimRaceFixture) waitLockWaiterCount(t *testing.T, ctx context.Context, want int) {
+	t.Helper()
+	eventually(t, func() bool {
+		var count int
+		err := f.adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname=current_database() AND state='active' AND wait_event_type='Lock' AND wait_event='advisory'`).Scan(&count)
+		return err == nil && count >= want
+	})
+}
+
+type reconcileRaceFixture struct {
+	client     api.Client
+	worker     api.WorkerEndpoint
+	w1, w2     string
+	lockW1     func() func()
+	startMaint func()
+}
+
+func newReconcileRaceFixture(t *testing.T, ctx context.Context) reconcileRaceFixture {
+	t.Helper()
+	pool := newPool(t)
+	s := scheduler.NewPostgres(pool)
+	wf := workflow.NewService(s)
+	createOne := func() string {
+		id, err := wf.Create(ctx, workflow.CreateRequest{
+			Type: "reconcile-race", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
+			Input:         workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.Input"},
+			ResultTaskKey: "step",
+			Tasks:         []workflow.TaskDefinition{{Key: "step", Type: "work", Version: 1, MaxAttempts: 1}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	w1, w2 := createOne(), createOne()
+	// Promote initial steps once before stopping maintenance so we can lock w1 before ReconcileWorkflows runs.
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(runCtx, scheduler.RunConfig{PollInterval: 5 * time.Millisecond, ClaimBatch: 10}) }()
+	stopped := false
+	stopMaint := func() {
+		if !stopped {
+			stopped = true
+			stop()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		}
+	}
+	t.Cleanup(stopMaint)
+
+	rpc, _ := connectWorker(t, s)
+	endpoint := workerEndpoint{rpc: rpc, scheduler: s}
+	client := workflowServiceClient{svc: wf}
+
+	for _, id := range []string{w1, w2} {
+		entered(t, ctx, client, id, "step", api.StepReady)
+	}
+	stopMaint()
+
+	lockW1 := func() func() {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, "SELECT id FROM workflow WHERE id=$1 FOR UPDATE", w1); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				_ = tx.Rollback(context.Background())
+			}
+		}
+		t.Cleanup(release)
+		return release
+	}
+	startMaint := func() {
+		mCtx, mCancel := context.WithCancel(ctx)
+		mDone := make(chan error, 1)
+		go func() { mDone <- s.Run(mCtx, scheduler.RunConfig{PollInterval: 5 * time.Millisecond, ClaimBatch: 10}) }()
+		t.Cleanup(func() {
+			mCancel()
+			if err := <-mDone; err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		})
+	}
+	return reconcileRaceFixture{client: client, worker: endpoint, w1: w1, w2: w2, lockW1: lockW1, startMaint: startMaint}
+}
+
+type workflowServiceClient struct{ svc workflow.Service }
+
+func (c workflowServiceClient) Submit(context.Context, api.SubmitRequest) (api.SubmitResponse, error) {
+	return api.SubmitResponse{}, errors.New("unsupported")
+}
+func (c workflowServiceClient) GetWorkflow(ctx context.Context, id string) (api.WorkflowDetail, error) {
+	d, err := c.svc.Detail(ctx, id)
+	if err != nil {
+		return api.WorkflowDetail{}, err
+	}
+	out := api.WorkflowDetail{ID: d.Info.ID, Status: api.WorkflowStatus(d.Info.Status), ErrorMessage: d.Info.ErrorMessage}
+	for _, s := range d.Steps {
+		out.Steps = append(out.Steps, api.StepInfo{
+			Name: s.Name, Status: api.StepStatus(s.Status), Message: s.Message, StateChangedAtUnixMicro: s.StateChangedAtUnixMicro,
+		})
+	}
+	return out, nil
+}
+func (c workflowServiceClient) GetResult(ctx context.Context, id string) (api.WorkflowResult, error) {
+	r, err := c.svc.GetResult(ctx, id)
+	return api.WorkflowResult{Status: api.WorkflowStatus(r.Status), Output: api.ProtoEnvelope{TypeURL: r.Output.TypeURL, Data: r.Output.Data}, ErrorMessage: r.ErrorMessage}, err
+}
+func (c workflowServiceClient) Cancel(ctx context.Context, id string) error {
+	_, err := c.svc.Cancel(ctx, id)
+	return err
 }

@@ -3,10 +3,15 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"sync"
 
 	"workflowmvp/workflow"
 )
+
+// ErrInvalidRequest marks caller input or callback configuration errors mapped to HTTP 400.
+var ErrInvalidRequest = errors.New("invalid request")
 
 // Service creates workflows from registered business request types.
 type Service struct {
@@ -38,15 +43,18 @@ func (s *Service) Register(requestType string, b Builder) {
 	s.builders[requestType] = b
 }
 func (s *Service) Submit(ctx context.Context, r Request) (Accepted, error) {
+	if err := validateCallback(r.Callback); err != nil {
+		return Accepted{}, err
+	}
 	s.mu.RLock()
 	b := s.builders[r.Type]
 	s.mu.RUnlock()
 	if b == nil {
-		return Accepted{}, errors.New("unsupported request type")
+		return Accepted{}, fmt.Errorf("%w: unsupported request type", ErrInvalidRequest)
 	}
 	def, err := b.Build(ctx, r)
 	if err != nil {
-		return Accepted{}, err
+		return Accepted{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	id, err := s.Workflow.Create(ctx, def)
 	if err != nil {
@@ -58,6 +66,24 @@ func (s *Service) Submit(ctx context.Context, r Request) (Accepted, error) {
 		s.mu.Unlock()
 	}
 	return Accepted{WorkflowID: id, Status: "SUBMITTED"}, nil
+}
+
+func validateCallback(cb CallbackSpec) error {
+	if cb.Target == "" {
+		return nil
+	}
+	switch cb.Kind {
+	case CallbackHTTP:
+		u, err := url.ParseRequestURI(cb.Target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("%w: invalid http callback url", ErrInvalidRequest)
+		}
+		return nil
+	case CallbackGRPC:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported callback kind %q", ErrInvalidRequest, cb.Kind)
+	}
 }
 
 // Submission returns the callback configuration registered for the workflow.

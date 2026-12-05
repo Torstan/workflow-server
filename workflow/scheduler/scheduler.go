@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -49,9 +50,15 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 	if c.MaxConcurrency <= 0 {
 		return "", errors.New("max_concurrency must be > 0")
 	}
+	if len(c.Tasks) == 0 {
+		return "", errors.New("workflow requires at least one task")
+	}
 	id := newID()
 	ts := make([]store.NewTask, 0, len(c.Tasks))
 	for _, t := range c.Tasks {
+		if strings.TrimSpace(t.Type) == "" {
+			return "", fmt.Errorf("step %q requires a non-empty task type", t.Key)
+		}
 		if t.Version < 1 || t.Version > math.MaxInt32 {
 			return "", fmt.Errorf("step %q has version %d, want 1..%d", t.Key, t.Version, math.MaxInt32)
 		}
@@ -69,25 +76,29 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 			DependsOn: t.DependsOn, JoinPolicy: joinPolicy, Priority: t.Priority, MaxAttempts: t.MaxAttempts})
 	}
 	err := s.repo.CreateWorkflow(ctx, model.Workflow{ID: id, Type: c.Type, Version: c.Version, Priority: c.Priority, MaxConcurrency: c.MaxConcurrency,
-		Input: c.Input, Fallback: c.Fallback, DeadlineAt: time.Now().Add(c.Timeout), ResultTaskKey: c.ResultTaskKey}, ts)
+		Input: c.Input, Fallback: c.Fallback, ResultTaskKey: c.ResultTaskKey}, c.Timeout, ts)
 	return id, err
 }
 func (s *Scheduler) Get(ctx context.Context, id string) (model.Workflow, error) {
 	w, err := s.repo.GetWorkflow(ctx, id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = errors.Join(ErrWorkflowNotFound, err)
-	}
-	return w, err
+	return w, mapNotFound(err)
 }
 func (s *Scheduler) Detail(ctx context.Context, id string) (Detail, error) {
 	w, vs, e := s.repo.WorkflowDetail(ctx, id)
 	if e != nil {
-		return Detail{}, e
+		return Detail{}, mapNotFound(e)
 	}
 	return Detail{Workflow: w, Steps: vs}, nil
 }
 func (s *Scheduler) Cancel(ctx context.Context, id string) (bool, error) {
-	return s.repo.CancelWorkflow(ctx, id)
+	ok, err := s.repo.CancelWorkflow(ctx, id)
+	return ok, mapNotFound(err)
+}
+func mapNotFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrWorkflowNotFound
+	}
+	return err
 }
 func newID() string {
 	var b [16]byte
