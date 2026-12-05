@@ -153,25 +153,13 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_session_heartbeat ON worker_s
 
 ## 验证
 
-`make test` 先执行 Gobra，再对全仓 Go 测试启用 vet 和 race 检测，包含真实 PostgreSQL 契约测试。任一命令失败，或标准输出、标准错误中出现独立的大写 `ERROR` 标记，`make test` 返回 `2`。全部通过且无此标记时返回 `0`。
+`make test` 启动 Docker PostgreSQL 17 并对全仓 Go 测试启用 vet 和 race 检测（包含真实 PostgreSQL 契约测试与状态机属性测试）。任一命令失败，或标准输出、标准错误中出现独立的大写 `ERROR` 标记，`make test` 返回非零退出码；全部通过且无此标记时返回 `0`。[测试体系收敛决策 D022](DECISIONS.md#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证)
 
 ```bash
 go test -race -count=1 ./...
 go vet ./...
-make verify-formal
+make test
 ```
-
-### 纯决策核的形式化验证
-
-`make verify-formal` 用 Gobra 在单个容器内验证带有 `// +gobra` 标记的 3 个生产直调纯函数，并启用 `--overflow --int32 --checkConsistency --onlyFilesWithHeader`。需要能运行 `linux/amd64` 容器的 Docker；首次运行会拉取固定摘要的官方镜像（Gobra `f9a0259` + Z3 `4.16.0`）。证明通过时输出 `Gobra found 0 errors across all verified packages`，失败时返回非零退出码。[验证命令](Makefile) · [形式化验证边界决策 D021](DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷)
-
-当前纳入 Gobra 证明的生产函数包括：
-
-- **步骤尝试结算**（[settlement.go](workflow/scheduler/internal/store/settlement.go)）：`settleAttempt`，证明尝试次数在 `0..maxAttempts`（`int32` 正数范围）内无溢出、首报即结果计次与超时回收不计次、以及成功/重试/最终失败的终态转换。
-- **回调指数退避**（[backoff.go](business/app/backoff.go)）：`notifyBackoffNanos`，以纯数学递归规约与归纳引理证明循环终止、无 `int64` 溢出、结果严格落在 `[min(base, max), max]` 且对尝试次数单调不减。
-- **Worker 剩余时长换算**（[duration.go](workflow/worker/duration.go)）：`remainingDurationNanos`，证明毫秒转纳秒对任意 `int64` 输入无乘法溢出，非正值归零、超大正值饱和截断至 `math.MaxInt64`。
-
-数据库事务隔离、锁顺序、旧执行隔离和回执持久化由真实 PostgreSQL 契约测试覆盖。[Pull 契约](tests/contract_postgres/pull_contract_test.go) · [跨实例回执](tests/contract_postgres/pull_receipt_test.go)
 
 ### 跨实例查询验证
 
@@ -185,14 +173,14 @@ go test -race -count=1 ./tests/contract_postgres -run '^TestWorkflowQueryAfterHT
 
 ### 真实 PostgreSQL 调度器测试
 
-`tests/contract` 和 `tests/contract_postgres` 运行相同的公开行为断言。前者使用内存参考实现，后者运行两个真实 Scheduler，对每个测试创建独立 schema。测试账号需要在指定测试库内创建和删除 schema 的权限。
+`tests/contract_postgres` 运行两个真实 Scheduler，对每个测试创建独立 schema。测试账号需要在指定测试库内创建和删除 schema 的权限。
 
 ```bash
 TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?sslmode=disable' \
   go test -race -count=1 ./tests/contract_postgres
 ```
 
-未设置 `TEST_DATABASE_URL` 时，Go 会跳过 PostgreSQL 用例。也可运行 `bash tests/scripts/test-postgres-contract.sh`，由脚本以 Docker Compose 在本机端口 54329 启动 PostgreSQL 17、加载表结构并清理测试环境。[工作流契约](tests/contract/workflow_contract_test.go) · [Pull 契约](tests/contract/pull_contract_test.go) · [发送边界](tests/contract_postgres/pull_send_contract_test.go) · [随机状态机属性测试](tests/contract_postgres/stateful_pbt_test.go) · [跨实例查询](tests/contract_postgres/workflow_query_test.go) · [公开协议断言](tests/worker/surface_test.go)
+未设置 `TEST_DATABASE_URL` 时，Go 会跳过 PostgreSQL 用例。也可运行 `bash tests/scripts/test-postgres-contract.sh`，由脚本以 Docker Compose 在本机端口 54329 启动 PostgreSQL 17、加载表结构并清理测试环境。[工作流契约](tests/contract_postgres/workflow_contract_test.go) · [Pull 契约](tests/contract_postgres/pull_contract_test.go) · [发送边界](tests/contract_postgres/pull_send_contract_test.go) · [随机状态机属性测试](tests/contract_postgres/stateful_pbt_test.go) · [跨实例查询](tests/contract_postgres/workflow_query_test.go)
 
 如需对双 Scheduler 与真实 PostgreSQL 执行大规模随机化状态机压力探索，可运行 `make pbt`（默认 50 轮，可通过 `WORKFLOW_PBT_ROUNDS` 调整轮数或用 `WORKFLOW_PBT_SEED` 精确复现单组种子）。
 

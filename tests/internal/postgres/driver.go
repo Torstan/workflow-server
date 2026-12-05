@@ -1,4 +1,4 @@
-// Package postgres connects the independent workflow contract to PostgreSQL.
+// Package postgres runs live PostgreSQL Scheduler instances for integration tests.
 package postgres
 
 import (
@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	api "workflowmvp/tests/contract"
 	"workflowmvp/workflow"
 	"workflowmvp/workflow/scheduler"
 )
@@ -17,7 +16,7 @@ const schedulerCount = 2
 
 type Driver struct {
 	Schedulers [schedulerCount]*scheduler.Scheduler
-	wf         workflow.Service
+	Workflow   workflow.Service
 	cancel     context.CancelFunc
 	stopped    chan error
 }
@@ -35,7 +34,7 @@ func New(pool *pgxpool.Pool) *Driver {
 			})
 		}()
 	}
-	d.wf = workflow.NewService(d.Schedulers[0])
+	d.Workflow = workflow.NewService(d.Schedulers[0])
 	return d
 }
 
@@ -48,13 +47,13 @@ func (d *Driver) Close() error {
 	return err
 }
 
-func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitResponse, error) {
+func (d *Driver) Submit(ctx context.Context, kind string, payload workflow.ProtoEnvelope) (string, error) {
 	def := workflow.CreateRequest{
-		Type: q.RequestType, Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
-		Input:    workflow.ProtoEnvelope{TypeURL: q.Payload.TypeURL, Data: q.Payload.Data},
+		Type: kind, Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
+		Input:    payload,
 		Fallback: workflow.ProtoEnvelope{TypeURL: "fallback", Data: []byte("fallback")},
 	}
-	switch q.RequestType {
+	switch kind {
 	case "contract.chain":
 		def.ResultTaskKey = "after"
 		def.Tasks = []workflow.TaskDefinition{
@@ -63,14 +62,14 @@ func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitRes
 		}
 	case "contract.timeout", "contract.active-deadline":
 		def.Timeout = 40 * time.Millisecond
-		if q.RequestType == "contract.active-deadline" {
+		if kind == "contract.active-deadline" {
 			def.Timeout = 4 * time.Second
 		}
 		def.ResultTaskKey = "slow"
 		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1}}
 	case "contract.parallel", "contract.serial":
 		def.MaxConcurrency = 3
-		if q.RequestType == "contract.serial" {
+		if kind == "contract.serial" {
 			def.MaxConcurrency = 1
 		}
 		def.ResultTaskKey = "retry"
@@ -80,42 +79,28 @@ func (d *Driver) Submit(ctx context.Context, q api.SubmitRequest) (api.SubmitRes
 			{Key: "missing", Type: "missing", Version: 1, MaxAttempts: 1},
 		}
 	default:
-		return api.SubmitResponse{}, fmt.Errorf("unsupported fixture request type %q", q.RequestType)
+		return "", fmt.Errorf("unsupported fixture request type %q", kind)
 	}
-	id, err := d.wf.Create(ctx, def)
-	if err != nil {
-		return api.SubmitResponse{}, err
-	}
-	return api.SubmitResponse{WorkflowID: id, Status: api.WorkflowSubmitted}, nil
+	return d.Workflow.Create(ctx, def)
 }
 
-func (d *Driver) GetWorkflow(ctx context.Context, id string) (api.WorkflowDetail, error) {
-	detail, err := d.wf.Detail(ctx, id)
-	if err != nil {
-		return api.WorkflowDetail{}, err
+func (d *Driver) Detail(ctx context.Context, id string) (workflow.Detail, error) {
+	detail, err := d.Workflow.Detail(ctx, id)
+	if detail.Info.Status == workflow.Reporting {
+		detail.Info.Status = workflow.Running
 	}
-	out := api.WorkflowDetail{ID: detail.Info.ID, Status: status(detail.Info.Status), ErrorMessage: detail.Info.ErrorMessage}
-	for _, step := range detail.Steps {
-		out.Steps = append(out.Steps, api.StepInfo{
-			Name: step.Name, Status: api.StepStatus(step.Status), Message: step.Message, StateChangedAtUnixMicro: step.StateChangedAtUnixMicro,
-		})
-	}
-	return out, nil
+	return detail, err
 }
 
-func (d *Driver) GetResult(ctx context.Context, id string) (api.WorkflowResult, error) {
-	r, err := d.wf.GetResult(ctx, id)
-	return api.WorkflowResult{Status: status(r.Status), Output: api.ProtoEnvelope{TypeURL: r.Output.TypeURL, Data: r.Output.Data}, ErrorMessage: r.ErrorMessage}, err
+func (d *Driver) GetResult(ctx context.Context, id string) (workflow.Result, error) {
+	r, err := d.Workflow.GetResult(ctx, id)
+	if r.Status == workflow.Reporting {
+		r.Status = workflow.Running
+	}
+	return r, err
 }
 
 func (d *Driver) Cancel(ctx context.Context, id string) error {
-	_, err := d.wf.Cancel(ctx, id)
+	_, err := d.Workflow.Cancel(ctx, id)
 	return err
-}
-
-func status(s workflow.Status) api.WorkflowStatus {
-	if s == workflow.Reporting {
-		return api.WorkflowRunning
-	}
-	return api.WorkflowStatus(s)
 }

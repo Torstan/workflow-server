@@ -24,49 +24,46 @@ func (s createFuncWorkflowService) Create(ctx context.Context, req workflow.Crea
 	return s.create(ctx, req)
 }
 
+func newTestSubmitHandler(createErr error, logOut io.Writer) (*Service, http.Handler, *atomic.Int32) {
+	var createCalls atomic.Int32
+	svc := New(createFuncWorkflowService{
+		create: func(context.Context, workflow.CreateRequest) (string, error) {
+			createCalls.Add(1)
+			if createErr != nil {
+				return "", createErr
+			}
+			return "wf-1", nil
+		},
+	})
+	svc.Register("test", stubBuilder{})
+	if logOut == nil {
+		logOut = io.Discard
+	}
+	return svc, (&HTTPServer{App: svc, Log: slog.New(slog.NewTextHandler(logOut, nil))}).Handler(), &createCalls
+}
+
 func TestHTTPSubmitMapsValidationVsStorageErrors(t *testing.T) {
 	t.Run("rejects_invalid_callback_urls", func(t *testing.T) {
-		var createCalls atomic.Int32
-		svc := New(createFuncWorkflowService{
-			create: func(context.Context, workflow.CreateRequest) (string, error) {
-				createCalls.Add(1)
-				return "wf-1", nil
-			},
-		})
-		svc.Register("test", stubBuilder{})
-		handler := (&HTTPServer{App: svc}).Handler()
-
+		_, handler, calls := newTestSubmitHandler(nil, nil)
 		for _, badURL := range []string{
-			"://bad",
-			"ftp://example.com/cb",
-			"/relative/path",
-			"http:///missing-host",
-			"http://:8080/cb",
-			"http://example.com:0/cb",
-			"http://example.com:99999/cb",
+			"://bad", "ftp://example.com/cb", "/relative/path", "http:///missing-host",
+			"http://:8080/cb", "http://example.com:0/cb", "http://example.com:99999/cb",
 		} {
-			body := `{"type":"test","callback_url":` + `"` + badURL + `"` + `}`
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(body)))
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit",
+				strings.NewReader(`{"type":"test","callback_url":"`+badURL+`"}`)))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("callback_url %q returned HTTP %d, want 400: %s", badURL, rec.Code, rec.Body.String())
 			}
 		}
-		if createCalls.Load() != 0 {
-			t.Fatalf("invalid callback_url triggered %d Create calls, want 0", createCalls.Load())
+		if calls.Load() != 0 {
+			t.Fatalf("invalid callback_url triggered %d Create calls, want 0", calls.Load())
 		}
 	})
 
 	t.Run("hides_internal_storage_errors_as_500", func(t *testing.T) {
 		var logs bytes.Buffer
-		svc := New(createFuncWorkflowService{
-			create: func(context.Context, workflow.CreateRequest) (string, error) {
-				return "", errors.New("pgx: dial tcp 10.0.0.5:5432: connection refused")
-			},
-		})
-		svc.Register("test", stubBuilder{})
-		handler := (&HTTPServer{App: svc, Log: slog.New(slog.NewTextHandler(&logs, nil))}).Handler()
-
+		_, handler, _ := newTestSubmitHandler(errors.New("pgx: dial tcp 10.0.0.5:5432: connection refused"), &logs)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(`{"type":"test"}`)))
 		if rec.Code != http.StatusInternalServerError {
@@ -80,84 +77,36 @@ func TestHTTPSubmitMapsValidationVsStorageErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("builder_or_type_errors_remain_400", func(t *testing.T) {
-		svc := New(stubWorkflowService{})
-		handler := (&HTTPServer{App: svc, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}).Handler()
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(`{"type":"unknown"}`)))
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("unknown type returned HTTP %d, want 400", rec.Code)
+	t.Run("rejects_unknown_type_trailing_json_and_oversized_bodies", func(t *testing.T) {
+		_, handler, calls := newTestSubmitHandler(nil, nil)
+		for _, tc := range []struct {
+			name string
+			body string
+			want int
+		}{
+			{"unknown_type", `{"type":"unknown"}`, http.StatusBadRequest},
+			{"trailing_json", `{"type":"test"}{"trailing":true}`, http.StatusBadRequest},
+			{"oversized_payload", `{"type":"test","payload":"` + strings.Repeat("a", (4<<20)+1) + `"}`, http.StatusRequestEntityTooLarge},
+			{"oversized_padding", `{"type":"test"}` + strings.Repeat(" ", (4<<20)+1), http.StatusRequestEntityTooLarge},
+		} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(tc.body)))
+			if rec.Code != tc.want {
+				t.Fatalf("%s returned HTTP %d, want %d: %s", tc.name, rec.Code, tc.want, rec.Body.String())
+			}
 		}
-	})
-
-	t.Run("rejects_oversized_body", func(t *testing.T) {
-		var createCalls atomic.Int32
-		svc := New(createFuncWorkflowService{
-			create: func(context.Context, workflow.CreateRequest) (string, error) {
-				createCalls.Add(1)
-				return "wf-1", nil
-			},
-		})
-		svc.Register("test", stubBuilder{})
-		handler := (&HTTPServer{App: svc, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}).Handler()
-
-		oversized := `{"type":"test","payload":"` + strings.Repeat("a", (4<<20)+1) + `"}`
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(oversized)))
-		if rec.Code != http.StatusRequestEntityTooLarge {
-			t.Fatalf("oversized submit body returned HTTP %d, want 413: %s", rec.Code, rec.Body.String())
-		}
-		if createCalls.Load() != 0 {
-			t.Fatalf("oversized submit triggered %d Create calls, want 0", createCalls.Load())
-		}
-	})
-
-	t.Run("rejects_trailing_json_and_oversized_trailing_padding", func(t *testing.T) {
-		var createCalls atomic.Int32
-		svc := New(createFuncWorkflowService{
-			create: func(context.Context, workflow.CreateRequest) (string, error) {
-				createCalls.Add(1)
-				return "wf-1", nil
-			},
-		})
-		svc.Register("test", stubBuilder{})
-		handler := (&HTTPServer{App: svc, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}).Handler()
-
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(`{"type":"test"}{"trailing":true}`)))
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("trailing JSON returned HTTP %d, want 400: %s", rec.Code, rec.Body.String())
-		}
-
-		padded := `{"type":"test"}` + strings.Repeat(" ", (4<<20)+1)
-		rec = httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(padded)))
-		if rec.Code != http.StatusRequestEntityTooLarge {
-			t.Fatalf("oversized trailing padding returned HTTP %d, want 413: %s", rec.Code, rec.Body.String())
-		}
-		if createCalls.Load() != 0 {
-			t.Fatalf("invalid/oversized trailing bodies triggered %d Create calls, want 0", createCalls.Load())
+		if calls.Load() != 0 {
+			t.Fatalf("rejected submits triggered %d Create calls, want 0", calls.Load())
 		}
 	})
 
 	t.Run("rejects_secure_grpc_callback_at_submit_boundary", func(t *testing.T) {
-		var createCalls atomic.Int32
-		svc := New(createFuncWorkflowService{
-			create: func(context.Context, workflow.CreateRequest) (string, error) {
-				createCalls.Add(1)
-				return "wf-1", nil
-			},
-		})
-		svc.Register("test", stubBuilder{})
+		svc, _, calls := newTestSubmitHandler(nil, nil)
 		_, err := svc.Submit(context.Background(), Request{
-			Type:     "test",
-			Callback: CallbackSpec{Kind: CallbackGRPC, Target: "127.0.0.1:9091", Insecure: false},
+			Type: "test", Callback: CallbackSpec{Kind: CallbackGRPC, Target: "127.0.0.1:9091", Insecure: false},
 		})
-		if !errors.Is(err, ErrInvalidRequest) {
-			t.Fatalf("Submit with Insecure=false gRPC callback returned %v, want ErrInvalidRequest", err)
-		}
-		if createCalls.Load() != 0 {
-			t.Fatalf("rejected gRPC callback triggered %d Create calls, want 0", createCalls.Load())
+		if !errors.Is(err, ErrInvalidRequest) || calls.Load() != 0 {
+			t.Fatalf("Submit(Insecure=false gRPC) = %v (calls=%d), want ErrInvalidRequest/0", err, calls.Load())
 		}
 	})
 }

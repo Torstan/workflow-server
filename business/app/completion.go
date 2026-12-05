@@ -235,6 +235,24 @@ func (w *CompletionWatcher) backoffDelay(attempt int) time.Duration {
 	return time.Duration(notifyBackoffNanos(int64(w.Interval), int64(time.Second), int64(maxNotifyBackoff), attempt))
 }
 
+func notifyBackoffNanos(baseNanos, defaultBaseNanos, maxBackoffNanos int64, attempt int) int64 {
+	effBase := baseNanos
+	if effBase <= 0 {
+		effBase = defaultBaseNanos
+	}
+	if effBase >= maxBackoffNanos {
+		return maxBackoffNanos
+	}
+	delay := effBase
+	for step := 1; step < attempt; step++ {
+		if delay >= maxBackoffNanos-delay {
+			return maxBackoffNanos
+		}
+		delay += delay
+	}
+	return delay
+}
+
 func isPermanentCallbackError(err error) bool {
 	var statusErr *HTTPStatusError
 	if !errors.As(err, &statusErr) {

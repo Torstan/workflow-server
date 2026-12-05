@@ -2,10 +2,7 @@ package scheduler
 
 import (
 	"context"
-	"crypto/rand"
-	"fmt"
 	"net"
-	"os"
 	"testing"
 	"time"
 
@@ -14,65 +11,20 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	pb "workflowmvp/gen/workflow/worker"
+	"workflowmvp/tests/pgtest"
 	"workflowmvp/workflow/internal/model"
 )
 
 func newSchedulerTestPools(t *testing.T, schedMaxConns int32) (*pgxpool.Pool, *pgxpool.Pool) {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL required")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	admin, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(admin.Close)
-
-	var token [8]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		t.Fatal(err)
-	}
-	schema := fmt.Sprintf("workflow_sched_clock_%x", token)
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer dropCancel()
-		if _, err := admin.Exec(dropCtx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
-			t.Error(err)
+	adminPool := pgtest.NewPool(t, "workflow_sched_clock", "../../schema.sql", func(cfg *pgxpool.Config) {
+		cfg.MaxConns = 4
+	})
+	schedPool := pgtest.NewPoolInSchema(t, pgtest.SchemaOf(adminPool), func(cfg *pgxpool.Config) {
+		if schedMaxConns > 0 {
+			cfg.MaxConns = schedMaxConns
 		}
 	})
-
-	newSchemaPool := func(maxConns int32) *pgxpool.Pool {
-		cfg, err := pgxpool.ParseConfig(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg.ConnConfig.RuntimeParams["search_path"] = schema
-		if maxConns > 0 {
-			cfg.MaxConns = maxConns
-		}
-		pool, err := pgxpool.NewWithConfig(ctx, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(pool.Close)
-		return pool
-	}
-
-	adminPool := newSchemaPool(4)
-	ddl, err := os.ReadFile("../../schema.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := adminPool.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
-	}
-	schedPool := newSchemaPool(schedMaxConns)
 	return schedPool, adminPool
 }
 

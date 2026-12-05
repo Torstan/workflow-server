@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	api "workflowmvp/tests/contract"
+	"workflowmvp/workflow"
 )
 
 func TestReconcileWorkflowsSkipsLockedRow(t *testing.T) {
@@ -15,7 +15,7 @@ func TestReconcileWorkflowsSkipsLockedRow(t *testing.T) {
 	f := newReconcileRaceFixture(t, ctx)
 	for _, wantID := range []string{f.w1, f.w2} {
 		work := pull(t, ctx, f.worker, "worker-1", "work")
-		if err := f.worker.Report(ctx, "worker-1", work, api.StepSucceeded, nil, ""); err != nil {
+		if err := f.worker.Report(ctx, "worker-1", work, workflow.Succeeded, nil, ""); err != nil {
 			t.Fatalf("report %s: %v", wantID, err)
 		}
 	}
@@ -26,6 +26,6 @@ func TestReconcileWorkflowsSkipsLockedRow(t *testing.T) {
 
 	eventually(t, func() bool {
 		res, err := f.client.GetResult(ctx, f.w2)
-		return err == nil && res.Status == api.WorkflowSucceeded
+		return err == nil && res.Status == workflow.Succeeded
 	})
 }

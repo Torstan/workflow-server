@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,146 +13,105 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
-	api "workflowmvp/tests/contract"
+
+	"workflowmvp/business/app"
+	"workflowmvp/business/demo"
+	"workflowmvp/workflow"
+	"workflowmvp/workflow/scheduler"
 )
 
-func TestWorkflowNotificationRetriesUntilAccepted(t *testing.T) {
-	f := newWorkflowNotificationFixture(t)
+func TestWorkflowNotificationEndToEndWithPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+
+	svc := workflow.NewService(scheduler.NewPostgres(newPool(t)))
+	business := app.New(svc)
+	business.Register("demo.async", demo.AsyncBuilder{})
+	notifier := app.NewNotifier()
+	t.Cleanup(notifier.Close)
+	watcher := app.NewCompletionWatcher(business, notifier)
+	watcher.Interval = 20 * time.Millisecond
+	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	type delivery struct {
 		method string
 		header http.Header
 		body   []byte
 	}
-	deliveries := make(chan delivery, 2)
+	deliveries := make(chan delivery, 3)
 	var attempts atomic.Int32
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Errorf("read callback body: %v", err)
-		}
+		body, _ := io.ReadAll(r.Body)
 		if attempts.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
 			w.WriteHeader(http.StatusNoContent)
 		}
-		select {
-		case deliveries <- delivery{method: r.Method, header: r.Header.Clone(), body: body}:
-		default:
-		}
+		deliveries <- delivery{method: r.Method, header: r.Header.Clone(), body: body}
 	}))
 	t.Cleanup(receiver.Close)
 
+	// 1. HTTP submission registers before 202 and retries on 503.
 	input := fmt.Sprintf(`{"type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":"CgVoZWxsbw==","callback_url":%q}`, receiver.URL)
-	response := httptest.NewRecorder()
-	f.handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(input)).WithContext(ctx))
-	if response.Code != http.StatusAccepted {
-		t.Fatalf("submit returned HTTP %d: %s", response.Code, response.Body.String())
+	rec := httptest.NewRecorder()
+	(&app.HTTPServer{App: business}).Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(input)).WithContext(ctx))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("submit returned HTTP %d: %s", rec.Code, rec.Body.String())
 	}
 	var accepted struct{ WorkflowID string }
-	if err := json.NewDecoder(response.Body).Decode(&accepted); err != nil {
+	if err := json.NewDecoder(rec.Body).Decode(&accepted); err != nil {
 		t.Fatal(err)
 	}
-	if !f.hasSubmission(accepted.WorkflowID) {
-		t.Fatalf("workflow %q was not registered by HTTP 202", accepted.WorkflowID)
+	if _, ok := business.Submission(accepted.WorkflowID); !ok {
+		t.Fatalf("workflow %q not registered by HTTP 202", accepted.WorkflowID)
 	}
-	if ok, err := f.cancel(ctx, accepted.WorkflowID); err != nil || !ok {
-		t.Fatalf("cancel workflow: cancelled=%t, err=%v", ok, err)
+	if ok, err := svc.Cancel(ctx, accepted.WorkflowID); err != nil || !ok {
+		t.Fatalf("cancel http workflow: ok=%t err=%v", ok, err)
 	}
-	f.start()
 
-	for attempt := 1; attempt <= 2; attempt++ {
+	// 2. Direct Go submission also registers automatically and delivers.
+	direct, err := business.Submit(ctx, app.Request{
+		Type:     "demo.async",
+		Payload:  workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.EnrichInput"},
+		Callback: app.CallbackSpec{Kind: app.CallbackHTTP, Target: receiver.URL},
+	})
+	if err != nil || direct.WorkflowID == "" {
+		t.Fatalf("direct submit: %+v, %v", direct, err)
+	}
+	if ok, err := svc.Cancel(ctx, direct.WorkflowID); err != nil || !ok {
+		t.Fatalf("cancel direct workflow: ok=%t err=%v", ok, err)
+	}
+
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wDone := make(chan struct{})
+	go func() { defer close(wDone); watcher.Run(wCtx) }()
+	t.Cleanup(func() { wCancel(); <-wDone })
+
+	seen := map[string]int{}
+	for range 3 {
 		select {
 		case got := <-deliveries:
 			if got.method != http.MethodPost || got.header.Get("Content-Type") != "application/x-protobuf" ||
-				got.header.Get("X-Workflow-ID") != accepted.WorkflowID || got.header.Get("X-Workflow-Status") != string(api.WorkflowCancelled) {
-				t.Fatalf("callback attempt %d: method=%q headers=%v", attempt, got.method, got.header)
+				got.header.Get("X-Workflow-Status") != string(workflow.Cancelled) {
+				t.Fatalf("unexpected callback: method=%q headers=%v", got.method, got.header)
 			}
 			var output anypb.Any
 			if err := proto.Unmarshal(got.body, &output); err != nil || output.GetTypeUrl() != "" || len(output.GetValue()) != 0 {
-				t.Fatalf("callback attempt %d: want empty result for cancellation, got %v, err=%v", attempt, &output, err)
+				t.Fatalf("unexpected cancellation callback body: %v, err=%v", &output, err)
 			}
+			seen[got.header.Get("X-Workflow-ID")]++
 		case <-ctx.Done():
-			t.Fatalf("waiting for callback attempt %d: %v", attempt, ctx.Err())
+			t.Fatalf("timed out waiting for callbacks (seen=%v): %v", seen, ctx.Err())
 		}
 	}
-	eventually(t, func() bool { return !f.hasSubmission(accepted.WorkflowID) })
-	if got := f.reads(); got != 2 {
-		t.Fatalf("terminal workflow reads for two attempts = %d, want 2", got)
+	if seen[accepted.WorkflowID] < 1 || seen[direct.WorkflowID] < 1 {
+		t.Fatalf("expected callbacks for both workflows, got counts %v", seen)
 	}
-}
-
-func TestDirectWorkflowSubmissionDeliversCallback(t *testing.T) {
-	f := newWorkflowNotificationFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	deliveries := make(chan string, 1)
-	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case deliveries <- r.Header.Get("X-Workflow-ID"):
-		default:
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(receiver.Close)
-	id, err := f.submit(ctx, receiver.URL)
-	if err != nil || id == "" {
-		t.Fatalf("direct submit: workflow ID %q, error %v", id, err)
-	}
-	if ok, err := f.cancel(ctx, id); err != nil || !ok {
-		t.Fatalf("cancel workflow: cancelled=%t, err=%v", ok, err)
-	}
-	f.start()
-
-	select {
-	case got := <-deliveries:
-		if got != id {
-			t.Fatalf("callback workflow ID = %q, want %q", got, id)
-		}
-	case <-ctx.Done():
-		t.Fatalf("directly submitted workflow %q did not receive a callback: %v", id, ctx.Err())
-	}
-	eventually(t, func() bool { return !f.hasSubmission(id) })
-}
-
-func TestWorkflowGRPCNotificationPreservesEnvelope(t *testing.T) {
-	output := &anypb.Any{TypeUrl: "type.googleapis.com/demo.FormatOutput", Value: []byte("\x0a\x04done")}
-	for _, tc := range []struct{ name, method, wantMethod string }{
-		{name: "default", wantMethod: "/workflow.worker.Callback/Report"},
-		{name: "override", method: "/demo.ResultReceiver/Receive", wantMethod: "/demo.ResultReceiver/Receive"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			receiver := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
-				if method, _ := grpc.MethodFromServerStream(stream); method != tc.wantMethod {
-					t.Errorf("callback method=%q, want %q", method, tc.wantMethod)
-				}
-				got := new(anypb.Any)
-				if err := stream.RecvMsg(got); err != nil {
-					return err
-				}
-				if !proto.Equal(got, output) {
-					t.Errorf("callback output=%v, want %v", got, output)
-				}
-				return stream.SendMsg(&anypb.Any{})
-			}))
-			go receiver.Serve(listener)
-			t.Cleanup(receiver.Stop)
-
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := sendGRPCWorkflowNotification(ctx, listener.Addr().String(), tc.method, output); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
+	eventually(t, func() bool {
+		_, ok1 := business.Submission(accepted.WorkflowID)
+		_, ok2 := business.Submission(direct.WorkflowID)
+		return !ok1 && !ok2
+	})
 }

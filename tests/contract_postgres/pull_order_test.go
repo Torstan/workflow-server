@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	api "workflowmvp/tests/contract"
+	"workflowmvp/workflow"
 )
 
 func TestPullPrefersUnclaimedWorkflowAtSamePriority(t *testing.T) {
@@ -17,10 +17,10 @@ func TestPullPrefersUnclaimedWorkflowAtSamePriority(t *testing.T) {
 	if first := pull(t, ctx, endpoints[0], "A", "peer"); first.WorkflowID != older {
 		t.Fatalf("initial pull got workflow %s, want %s", first.WorkflowID, older)
 	}
-	entered(t, ctx, c, older, "retry", api.StepReady)
+	entered(t, ctx, c, older, "retry", workflow.Ready)
 
 	unclaimed := submit(t, ctx, c, "contract.parallel")
-	entered(t, ctx, c, unclaimed, "retry", api.StepReady)
+	entered(t, ctx, c, unclaimed, "retry", workflow.Ready)
 	next, err := endpoints[1].Pull(ctx, "B", "retry", 1)
 	if err != nil || next == nil || next.WorkflowID != unclaimed {
 		t.Fatalf("pull with two ready candidates = %+v, %v, want unclaimed workflow %s", next, err, unclaimed)

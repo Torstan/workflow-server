@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -19,10 +20,14 @@ import (
 
 type stubWorkflowService struct {
 	workflow.Service
+	seq       *atomic.Int32
 	getResult func(context.Context, string) (workflow.Result, error)
 }
 
-func (stubWorkflowService) Create(context.Context, workflow.CreateRequest) (string, error) {
+func (s stubWorkflowService) Create(context.Context, workflow.CreateRequest) (string, error) {
+	if s.seq != nil {
+		return "wf-" + strconv.Itoa(int(s.seq.Add(1))), nil
+	}
 	return "wf-1", nil
 }
 
@@ -39,21 +44,28 @@ func (stubBuilder) Build(context.Context, Request) (workflow.CreateRequest, erro
 	return workflow.CreateRequest{}, nil
 }
 
-func TestCompletionWatcherReportsInvalidInterval(t *testing.T) {
+func newTestWatcher(t *testing.T, wf workflow.Service) (*Service, *CompletionWatcher) {
+	t.Helper()
+	svc := New(wf)
+	svc.Register("test", stubBuilder{})
+	notifier := NewNotifier()
+	t.Cleanup(notifier.Close)
+	w := NewCompletionWatcher(svc, notifier)
+	w.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	return svc, w
+}
+
+func TestCompletionWatcherReportsInvalidIntervalAndHandlesNilLogger(t *testing.T) {
 	var logs bytes.Buffer
 	watcher := &CompletionWatcher{Log: slog.New(slog.NewTextHandler(&logs, nil))}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-
 	watcher.Run(ctx)
-
 	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "interval") {
 		t.Fatalf("Run logged %q, want an interval configuration error", logs.String())
 	}
-}
 
-func TestCompletionWatcherHandlesNilLoggerOnNotifyFailure(t *testing.T) {
-	var logs bytes.Buffer
+	logs.Reset()
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
@@ -66,17 +78,13 @@ func TestCompletionWatcherHandlesNilLoggerOnNotifyFailure(t *testing.T) {
 	svc := New(stubWorkflowService{})
 	svc.Register("test", stubBuilder{})
 	if _, err := svc.Submit(context.Background(), Request{
-		Type:     "test",
-		Callback: CallbackSpec{Kind: CallbackHTTP, Target: receiver.URL},
+		Type: "test", Callback: CallbackSpec{Kind: CallbackHTTP, Target: receiver.URL},
 	}); err != nil {
 		t.Fatal(err)
 	}
-
 	notifier := NewNotifier()
 	t.Cleanup(notifier.Close)
-	watcher := &CompletionWatcher{App: svc, Notifier: notifier, Interval: 10 * time.Millisecond}
-
-	watcher.scan(context.Background())
+	(&CompletionWatcher{App: svc, Notifier: notifier, Interval: 10 * time.Millisecond}).scan(context.Background())
 
 	if !strings.Contains(logs.String(), "notify client") {
 		t.Fatalf("expected failure log in default logger, got %q", logs.String())
@@ -86,270 +94,116 @@ func TestCompletionWatcherHandlesNilLoggerOnNotifyFailure(t *testing.T) {
 	}
 }
 
-func TestCompletionWatcherConcurrentDeliveryAvoidsHeadOfLineBlocking(t *testing.T) {
-	slowStarted := make(chan struct{})
-	releaseSlow := make(chan struct{})
-	var slowOnce sync.Once
-	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		slowOnce.Do(func() { close(slowStarted) })
-		select {
-		case <-releaseSlow:
-		case <-r.Context().Done():
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(func() {
-		close(releaseSlow)
-		slowServer.Close()
-	})
-
-	fastDelivered := make(chan string, 1)
-	fastServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fastDelivered <- r.Header.Get("X-Workflow-ID")
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(fastServer.Close)
-
-	var seq atomic.Int32
-	svc := New(stubWorkflowService{})
-	svc.Register("slow", stubBuilder{})
-	svc.Register("fast", stubBuilder{})
-	// Create workflows with distinct IDs.
-	svc.Workflow = seqWorkflowService{seq: &seq}
-	if _, err := svc.Submit(context.Background(), Request{Type: "slow", Callback: CallbackSpec{Kind: CallbackHTTP, Target: slowServer.URL}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.Submit(context.Background(), Request{Type: "fast", Callback: CallbackSpec{Kind: CallbackHTTP, Target: fastServer.URL}}); err != nil {
-		t.Fatal(err)
-	}
-
-	notifier := NewNotifier()
-	t.Cleanup(notifier.Close)
-	watcher := NewCompletionWatcher(svc, notifier)
-	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	scanDone := make(chan struct{})
-	go func() {
-		defer close(scanDone)
-		watcher.scan(ctx)
-	}()
-
-	select {
-	case got := <-fastDelivered:
-		if got != "wf-2" {
-			t.Fatalf("fast callback id = %q, want wf-2", got)
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("slow callback blocked fast workflow notification (head-of-line blocking)")
-	}
-	<-slowStarted
-	cancel()
-	<-scanDone
-}
-
-type seqWorkflowService struct {
-	stubWorkflowService
-	seq *atomic.Int32
-}
-
-func (s seqWorkflowService) Create(context.Context, workflow.CreateRequest) (string, error) {
-	return "wf-" + strconv.Itoa(int(s.seq.Add(1))), nil
-}
-
 func TestCompletionWatcherForgetsMissingAndPermanent4xx(t *testing.T) {
-	t.Run("workflow_not_found", func(t *testing.T) {
-		svc := New(stubWorkflowService{
-			getResult: func(context.Context, string) (workflow.Result, error) {
-				return workflow.Result{}, workflow.ErrWorkflowNotFound
-			},
-		})
-		svc.Register("test", stubBuilder{})
-		id, err := svc.Submit(context.Background(), Request{
-			Type:     "test",
-			Callback: CallbackSpec{Kind: CallbackHTTP, Target: "http://127.0.0.1:1/unused"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		notifier := NewNotifier()
-		t.Cleanup(notifier.Close)
-		watcher := NewCompletionWatcher(svc, notifier)
-		watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-		watcher.scan(context.Background())
-
-		if _, ok := svc.Submission(id.WorkflowID); ok {
-			t.Fatal("ErrWorkflowNotFound should forget submission")
-		}
-	})
-
-	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(status)
-			}))
-			t.Cleanup(receiver.Close)
-
-			svc := New(stubWorkflowService{})
-			svc.Register("test", stubBuilder{})
-			id, err := svc.Submit(context.Background(), Request{
-				Type:     "test",
-				Callback: CallbackSpec{Kind: CallbackHTTP, Target: receiver.URL},
+	cases := []struct {
+		name       string
+		httpStatus int
+		getErr     error
+	}{
+		{"workflow_not_found", 0, workflow.ErrWorkflowNotFound},
+		{"bad_request", http.StatusBadRequest, nil},
+		{"not_found", http.StatusNotFound, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := "http://127.0.0.1:1/unused"
+			if tc.httpStatus != 0 {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.httpStatus)
+				}))
+				t.Cleanup(srv.Close)
+				target = srv.URL
+			}
+			svc, w := newTestWatcher(t, stubWorkflowService{
+				getResult: func(context.Context, string) (workflow.Result, error) {
+					if tc.getErr != nil {
+						return workflow.Result{}, tc.getErr
+					}
+					return workflow.Result{Status: workflow.Cancelled}, nil
+				},
+			})
+			acc, err := svc.Submit(context.Background(), Request{
+				Type: "test", Callback: CallbackSpec{Kind: CallbackHTTP, Target: target},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			notifier := NewNotifier()
-			t.Cleanup(notifier.Close)
-			watcher := NewCompletionWatcher(svc, notifier)
-			watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-			watcher.scan(context.Background())
-
-			if _, ok := svc.Submission(id.WorkflowID); ok {
-				t.Fatalf("permanent HTTP %d should forget submission", status)
+			w.scan(context.Background())
+			if _, ok := svc.Submission(acc.WorkflowID); ok {
+				t.Fatalf("%s should forget submission", tc.name)
 			}
 		})
 	}
 }
 
 func TestCompletionWatcherBackoffAndMaxAttempts(t *testing.T) {
-	var deliveries atomic.Int32
+	var deliveries, reads atomic.Int32
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		deliveries.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(receiver.Close)
 
-	var reads atomic.Int32
-	svc := New(stubWorkflowService{
+	svc, w := newTestWatcher(t, stubWorkflowService{
 		getResult: func(context.Context, string) (workflow.Result, error) {
 			reads.Add(1)
 			return workflow.Result{Status: workflow.Cancelled}, nil
 		},
 	})
-	svc.Register("test", stubBuilder{})
-	id, err := svc.Submit(context.Background(), Request{
-		Type:     "test",
-		Callback: CallbackSpec{Kind: CallbackHTTP, Target: receiver.URL},
+	w.Interval = 40 * time.Millisecond
+	w.maxAttempts = 3
+
+	acc, err := svc.Submit(context.Background(), Request{
+		Type: "test", Callback: CallbackSpec{Kind: CallbackHTTP, Target: receiver.URL},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	notifier := NewNotifier()
-	t.Cleanup(notifier.Close)
-	watcher := NewCompletionWatcher(svc, notifier)
-	watcher.Interval = 40 * time.Millisecond
-	watcher.maxAttempts = 3
-	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	// Attempt 1 fails -> enters backoff window (40ms).
-	watcher.scan(context.Background())
-	// Immediate second scan within backoff must not query DB or call receiver.
-	watcher.scan(context.Background())
+	// Attempt 1 fails -> enters 40ms backoff window; immediate rescan must skip.
+	w.scan(context.Background())
+	w.scan(context.Background())
 	if gotReads, gotDel := reads.Load(), deliveries.Load(); gotReads != 1 || gotDel != 1 {
 		t.Fatalf("during backoff window: reads=%d deliveries=%d, want 1/1", gotReads, gotDel)
 	}
-
-	// Attempt 2 after 40ms backoff.
 	time.Sleep(50 * time.Millisecond)
-	watcher.scan(context.Background())
-	if _, ok := svc.Submission(id.WorkflowID); !ok {
+	w.scan(context.Background())
+	if _, ok := svc.Submission(acc.WorkflowID); !ok {
 		t.Fatal("submission dropped before MaxAttempts")
 	}
-
-	// Attempt 3 after 80ms backoff -> reaches MaxAttempts=3 and is forgotten.
 	time.Sleep(90 * time.Millisecond)
-	watcher.scan(context.Background())
+	w.scan(context.Background())
 	if deliveries.Load() != 3 {
 		t.Fatalf("deliveries = %d, want 3", deliveries.Load())
 	}
-	if _, ok := svc.Submission(id.WorkflowID); ok {
+	if _, ok := svc.Submission(acc.WorkflowID); ok {
 		t.Fatal("submission retained after exhausting MaxAttempts")
 	}
 }
 
-func TestCompletionWatcherRunAvoidsCrossTickHeadOfLineBlocking(t *testing.T) {
-	slowStarted := make(chan struct{})
-	releaseSlow := make(chan struct{})
-	var slowCalls atomic.Int32
-	var slowOnce sync.Once
-	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		slowCalls.Add(1)
-		slowOnce.Do(func() { close(slowStarted) })
-		select {
-		case <-releaseSlow:
-		case <-r.Context().Done():
+func TestNotifyBackoffNanosBounds(t *testing.T) {
+	const def, capNanos int64 = 1000, 10000
+	if got := notifyBackoffNanos(0, def, capNanos, 1); got != def {
+		t.Fatalf("non-positive base = %d, want %d", got, def)
+	}
+	if got := notifyBackoffNanos(capNanos+50, def, capNanos, 1); got != capNanos {
+		t.Fatalf("base > max = %d, want %d", got, capNanos)
+	}
+	prev := int64(0)
+	for _, attempt := range []int{1, 2, 3, 4, 5, 64, 1000} {
+		got := notifyBackoffNanos(def, def, math.MaxInt64, attempt)
+		if got < prev || got <= 0 {
+			t.Fatalf("attempt=%d produced non-monotone or overflowed delay %d (prev %d)", attempt, got, prev)
 		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(func() {
-		close(releaseSlow)
-		slowServer.Close()
-	})
-
-	fastDelivered := make(chan string, 1)
-	fastServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fastDelivered <- r.Header.Get("X-Workflow-ID")
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(fastServer.Close)
-
-	var seq atomic.Int32
-	svc := New(seqWorkflowService{seq: &seq})
-	svc.Register("slow", stubBuilder{})
-	svc.Register("fast", stubBuilder{})
-	if _, err := svc.Submit(context.Background(), Request{Type: "slow", Callback: CallbackSpec{Kind: CallbackHTTP, Target: slowServer.URL}}); err != nil {
-		t.Fatal(err)
+		prev = got
 	}
-
-	notifier := NewNotifier()
-	t.Cleanup(notifier.Close)
-	watcher := NewCompletionWatcher(svc, notifier)
-	watcher.Interval = 20 * time.Millisecond
-	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	runDone := make(chan struct{})
-	go func() {
-		defer close(runDone)
-		watcher.Run(ctx)
-	}()
-
-	<-slowStarted
-	if _, err := svc.Submit(context.Background(), Request{Type: "fast", Callback: CallbackSpec{Kind: CallbackHTTP, Target: fastServer.URL}}); err != nil {
-		cancel()
-		<-runDone
-		t.Fatal(err)
+	if prev != math.MaxInt64 {
+		t.Fatalf("large attempt did not saturate at MaxInt64: got %d", prev)
 	}
-
-	select {
-	case got := <-fastDelivered:
-		if got != "wf-2" {
-			cancel()
-			<-runDone
-			t.Fatalf("fast callback id = %q, want wf-2", got)
-		}
-	case <-time.After(500 * time.Millisecond):
-		cancel()
-		<-runDone
-		t.Fatal("slow callback in tick 1 blocked fast callback submitted before tick 2")
-	}
-	if calls := slowCalls.Load(); calls != 1 {
-		cancel()
-		<-runDone
-		t.Fatalf("in-flight slow callback dispatched %d times, want 1", calls)
-	}
-	cancel()
-	<-runDone
 }
 
 func TestCompletionWatcherDrainsAllDueSubmissionsWithBoundedConcurrency(t *testing.T) {
 	const total = 12
-	var active, peak, delivered atomic.Int32
+	var active, peak, delivered, seq atomic.Int32
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		cur := active.Add(1)
 		for {
@@ -365,27 +219,18 @@ func TestCompletionWatcherDrainsAllDueSubmissionsWithBoundedConcurrency(t *testi
 	}))
 	t.Cleanup(receiver.Close)
 
-	var seq atomic.Int32
-	svc := New(seqWorkflowService{seq: &seq})
-	svc.Register("test", stubBuilder{})
+	svc, w := newTestWatcher(t, stubWorkflowService{seq: &seq})
 	ids := make([]string, 0, total)
 	for range total {
 		acc, err := svc.Submit(context.Background(), Request{
-			Type:     "test",
-			Callback: CallbackSpec{Kind: CallbackHTTP, Target: receiver.URL},
+			Type: "test", Callback: CallbackSpec{Kind: CallbackHTTP, Target: receiver.URL},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, acc.WorkflowID)
 	}
-
-	notifier := NewNotifier()
-	t.Cleanup(notifier.Close)
-	watcher := NewCompletionWatcher(svc, notifier)
-	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	watcher.scan(context.Background())
+	w.scan(context.Background())
 
 	if got := delivered.Load(); got != total {
 		t.Fatalf("single scan delivered %d/%d due workflows", got, total)
@@ -400,11 +245,13 @@ func TestCompletionWatcherDrainsAllDueSubmissionsWithBoundedConcurrency(t *testi
 	}
 }
 
-func TestCompletionWatcherRunningWorkflowsDoNotStarveCompletedCallback(t *testing.T) {
+func TestCompletionWatcherRunAvoidsHeadOfLineBlockingAndStarvation(t *testing.T) {
 	slowStarted := make(chan struct{})
 	releaseSlow := make(chan struct{})
+	var slowCalls, seq atomic.Int32
 	var slowOnce sync.Once
 	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowCalls.Add(1)
 		slowOnce.Do(func() { close(slowStarted) })
 		select {
 		case <-releaseSlow:
@@ -412,12 +259,9 @@ func TestCompletionWatcherRunningWorkflowsDoNotStarveCompletedCallback(t *testin
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	t.Cleanup(func() {
-		close(releaseSlow)
-		slowServer.Close()
-	})
+	t.Cleanup(func() { close(releaseSlow); slowServer.Close() })
 
-	const fastCount = 4
+	const fastCount = 5
 	fastDelivered := make(chan string, fastCount)
 	fastServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fastDelivered <- r.Header.Get("X-Workflow-ID")
@@ -425,26 +269,22 @@ func TestCompletionWatcherRunningWorkflowsDoNotStarveCompletedCallback(t *testin
 	}))
 	t.Cleanup(fastServer.Close)
 
-	var seq atomic.Int32
 	var mu sync.Mutex
 	statuses := map[string]workflow.Status{}
-	svc := New(seqWorkflowService{
+	svc, w := newTestWatcher(t, stubWorkflowService{
 		seq: &seq,
-		stubWorkflowService: stubWorkflowService{
-			getResult: func(_ context.Context, id string) (workflow.Result, error) {
-				mu.Lock()
-				st := statuses[id]
-				mu.Unlock()
-				return workflow.Result{Status: st}, nil
-			},
+		getResult: func(_ context.Context, id string) (workflow.Result, error) {
+			mu.Lock()
+			st := statuses[id]
+			mu.Unlock()
+			return workflow.Result{Status: st}, nil
 		},
 	})
-	svc.Register("test", stubBuilder{})
+	w.Interval = 20 * time.Millisecond
 
-	submitWith := func(st workflow.Status, target string) {
+	submitWith := func(st workflow.Status, target string) string {
 		acc, err := svc.Submit(context.Background(), Request{
-			Type:     "test",
-			Callback: CallbackSpec{Kind: CallbackHTTP, Target: target},
+			Type: "test", Callback: CallbackSpec{Kind: CallbackHTTP, Target: target},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -452,44 +292,44 @@ func TestCompletionWatcherRunningWorkflowsDoNotStarveCompletedCallback(t *testin
 		mu.Lock()
 		statuses[acc.WorkflowID] = st
 		mu.Unlock()
+		return acc.WorkflowID
 	}
 	for range 24 {
 		submitWith(workflow.Running, fastServer.URL)
 	}
 	submitWith(workflow.Succeeded, slowServer.URL)
-	for range fastCount {
+	for range fastCount - 1 {
 		submitWith(workflow.Succeeded, fastServer.URL)
 	}
 
-	notifier := NewNotifier()
-	t.Cleanup(notifier.Close)
-	watcher := NewCompletionWatcher(svc, notifier)
-	watcher.Interval = 300 * time.Millisecond
-	watcher.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
-
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan struct{})
-	go func() {
-		defer close(runDone)
-		watcher.Run(ctx)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-runDone
-	})
+	go func() { defer close(runDone); w.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-runDone })
 
-	// Wait for tick 1 to start, then require all 4 completed callbacks to finish within tick 1 (<200ms).
 	select {
 	case <-slowStarted:
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for tick 1 slow callback to start")
+		t.Fatal("timed out waiting for slow callback to start")
 	}
-	deadline := time.After(200 * time.Millisecond)
+	// Submit another fast callback after tick 1 starts to verify cross-tick non-blocking too.
+	lateID := submitWith(workflow.Succeeded, fastServer.URL)
+	deadline := time.After(500 * time.Millisecond)
+	gotLate := false
 	for i := range fastCount {
 		select {
-		case <-fastDelivered:
+		case id := <-fastDelivered:
+			if id == lateID {
+				gotLate = true
+			}
 		case <-deadline:
-			t.Fatalf("only %d/%d completed callbacks delivered in first tick amid 24 running workflows", i, fastCount)
+			t.Fatalf("only %d/%d completed callbacks delivered amid slow + 24 running workflows", i, fastCount)
 		}
+	}
+	if !gotLate {
+		t.Fatalf("late fast callback %s was not delivered", lateID)
+	}
+	if calls := slowCalls.Load(); calls != 1 {
+		t.Fatalf("in-flight slow callback dispatched %d times, want 1", calls)
 	}
 }

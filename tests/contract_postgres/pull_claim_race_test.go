@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	api "workflowmvp/tests/contract"
+	"workflowmvp/workflow"
 )
 
 func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *testing.T) {
@@ -15,11 +15,11 @@ func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *tes
 
 	f := newClaimRaceFixture(t, ctx)
 	a := pull(t, ctx, f.worker, "A", "fetch_a")
-	wantOut := api.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.ComplexA", Data: []byte("dep-payload")}
-	if err := f.worker.Report(ctx, "A", a, api.StepSucceeded, &wantOut, ""); err != nil {
+	wantOut := workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.ComplexA", Data: []byte("dep-payload")}
+	if err := f.worker.Report(ctx, "A", a, workflow.Succeeded, &wantOut, ""); err != nil {
 		t.Fatal(err)
 	}
-	entered(t, ctx, f.client, f.id, "C", api.StepReady)
+	entered(t, ctx, f.client, f.id, "C", workflow.Ready)
 	f.stopMaintenance()
 
 	// Block Tx2 (finite lease activation) after Tx1 has committed 'infinity' reservation.
@@ -32,8 +32,6 @@ func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *tes
 	}()
 	f.waitLockWaiterCount(t, ctx, 1)
 
-	// Cancel Pull while Tx2 is still blocked (assigned == nil), then release the advisory lock
-	// so ReleaseUnsent can immediately clear the unsent reservation.
 	cancelPull()
 	select {
 	case err := <-pullDone:
@@ -48,7 +46,7 @@ func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *tes
 	releaseBlock()
 
 	// Without waiting for the 20s reclaim timeout, another worker must immediately claim C.
-	var reclaimed *api.Assignment
+	var reclaimed *assignment
 	eventually(t, func() bool {
 		var err error
 		reclaimed, err = f.worker.Pull(ctx, "B", "merge", 1)
@@ -58,7 +56,7 @@ func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *tes
 		return reclaimed != nil
 	})
 	dep, ok := reclaimed.Dependencies["A"]
-	if !ok || dep.Status != api.StepSucceeded || dep.Output == nil ||
+	if !ok || dep.Status != workflow.Succeeded || dep.Output == nil ||
 		dep.Output.TypeURL != wantOut.TypeURL || !bytes.Equal(dep.Output.Data, wantOut.Data) {
 		t.Fatalf("reclaimed assignment dependencies = %+v, want A output %+v", reclaimed.Dependencies, wantOut)
 	}

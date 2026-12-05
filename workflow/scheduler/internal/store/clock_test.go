@@ -2,76 +2,25 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
-	"fmt"
-	"os"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	workerpb "workflowmvp/gen/workflow/worker"
+	"workflowmvp/tests/pgtest"
 	"workflowmvp/workflow/internal/model"
 )
 
-func newClockTestPool(t *testing.T) *pgxpool.Pool {
-	return newStoreTestPool(t, nil)
-}
-
-func newStoreTestPool(t *testing.T, tracer pgx.QueryTracer) *pgxpool.Pool {
+func newStoreTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL required")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	admin, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(admin.Close)
-	var token [8]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		t.Fatal(err)
-	}
-	schema := fmt.Sprintf("workflow_store_clock_%x", token)
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
-			t.Error(err)
-		}
-	})
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = schema
-	cfg.ConnConfig.Tracer = tracer
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	ddl, err := os.ReadFile("../../../../schema.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
-	}
-	return pool
+	return pgtest.NewPool(t, "workflow_store", "../../../../schema.sql")
 }
 
 func TestClockSourceUsesDatabaseClock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool := newClockTestPool(t)
+	pool := newStoreTestPool(t)
 	s := &Postgres{DB: pool}
 
 	// Fresh heartbeat anchors last_heartbeat_at to DB clock.

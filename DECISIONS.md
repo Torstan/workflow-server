@@ -234,11 +234,24 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 
 ## D021 聚焦高价值纯决策核的 Gobra 验证并修复整数边界缺陷
 
+**2026-12-05 修订：** Gobra 形式化验证工具链已由 [D022](#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证) 退役，本决策修复的两处生产整数边界校验/截断（`Scheduler.Create` 的 PostgreSQL `int32` 上下界校验与 `workflow/worker` 的 `WorkflowRemainingMs` 饱和截断）继续保留并改由纯 Go 边界单测守护。
+
 **已采纳并实施，2026-12-05。** 在评估扩展 Gobra 形式化验证的收益与维护税后，确立以下收敛边界：
 
-- **只对生产直调、具真实算术/循环/状态不变量风险的精简纯核启用 Gobra**：`make verify-formal` 统一启用 `--overflow --int32 --checkConsistency --onlyFilesWithHeader`，单容器验证 3 个生产直调纯函数（约 115 行总代码）：[settleAttempt](workflow/scheduler/internal/store/settlement.go)（步骤尝试次数与终态结算）、[notifyBackoffNanos](business/app/backoff.go)（回调指数退避循环防 `int64` 溢出与归纳单调性证明）、[remainingDurationNanos](workflow/worker/duration.go)（工作流剩余毫秒换算防 `int64` 乘法溢出）。
+- **只对生产直调、具真实算术/循环/状态不变量风险的精简纯核启用 Gobra**：`make verify-formal` 统一启用 `--overflow --int32 --checkConsistency --onlyFilesWithHeader`，单容器验证 3 个生产直调纯函数（约 115 行总代码）：`settleAttempt`（步骤尝试次数与终态结算）、`notifyBackoffNanos`（回调指数退避循环防 `int64` 溢出与归纳单调性证明）、`remainingDurationNanos`（工作流剩余毫秒换算防 `int64` 乘法溢出）。
 - **明确不引入高样板税的非运行时模型与薄封装**：曾试行将 `pull.go`/`worker.go`/`notifier.go`/`scheduler.go` 拆分为 16 个薄决策函数并附加非生产调用的 `stepLeaseState` 抽象模型与 `witness*()` 样板（约 +1000 行生产文件改动），复盘显示约 60–70% 为形式化脚手架而 SQL 事务、锁顺序与并发竞态仍不在 Gobra 视野内，维护成本与收益失衡，故收敛回上述 3 个高 ROI 核；数据库事务与跨实例并发继续由 `tests/contract_postgres`（及后续可扩展的真实 PG 状态机属性测试）守护。
 - **修复两处明确暴露的整数边界缺陷**：(1) [Scheduler.Create](workflow/scheduler/scheduler.go) 补齐 `workflow.Version`、`workflow.Priority`、`MaxConcurrency`、`task.Priority`、`task.MaxAttempts` 的 PostgreSQL `int32` 上下界校验，打通创建入口与 `settleAttempt` 的 `maxAttempts <= 2147483647` 前置契约；(2) [workflow/worker](workflow/worker/worker.go) 通过 `remainingDurationNanos` 将超出 `math.MaxInt64/1_000_000` 的 `WorkflowRemainingMs` 饱和截断至 `math.MaxInt64` 纳秒，消除溢出回绕为负时长导致的静默丢任务缺陷。
 - **回退与重审条件**：回退仅需撤销两处边界校验/截断及新增的 2 个精简 `.go` 文件与 `Makefile` 参数，不影响协议与表结构。仅当新增复杂纯算法（如自定义调度配额、位运算/图算法）且算术/循环证明收益显著高于维护成本时，再按 `// +gobra` 纳入验证；对于 SQL 与分布式时序缺陷，优先投入真实 PostgreSQL 属性测试与故障注入。
 
-两处边界修复均先经 TDD 红灯用例复现（`TestCreateRejectsOutOfInt32BoundsBeforeStore`、`TestWorkerClampsOverflowingWorkflowRemainingMs`），修复后转绿；`make verify-formal` 在 3 个包输出 `Gobra found 0 errors across all verified packages` 且 3/3 变异检验精准检出注入缺陷；全仓 `make test`（Gobra、`go vet`、全仓 `go test -race -count=1`、Docker PostgreSQL 17 契约与执行计划测试及 0 `ERROR` 日志门禁）通过。[验证命令](Makefile) · [步骤结算](workflow/scheduler/internal/store/settlement.go) · [回调退避](business/app/backoff.go) · [Worker 时长防溢出](workflow/worker/duration.go)
+两处边界修复均先经 TDD 红灯用例复现（`TestCreateRejectsOutOfInt32BoundsBeforeStore`、`TestWorkerClampsOverflowingWorkflowRemainingMs`），修复后转绿；`make verify-formal` 在 3 个包输出 `Gobra found 0 errors across all verified packages` 且 3/3 变异检验精准检出注入缺陷；全仓 `make test`（Gobra、`go vet`、全仓 `go test -race -count=1`、Docker PostgreSQL 17 契约与执行计划测试及 0 `ERROR` 日志门禁）通过。
+
+## D022 收敛测试体系、移除内存假实现镜像与 Gobra 形式化验证
+
+**已采纳并实施，2026-12-05。** 全仓测试与测试基础设施代码曾膨胀至 8,074 行（约为手写生产代码的 2.7 倍），其中包含不触碰生产代码的内存假调度器、逐字复制的双份契约套件、照抄生产分支的 Fuzz 测试、碎片化 Gobra 注解文件与重复测试夹具。为降低长期维护与运行成本，同时保持真实 PostgreSQL 并发、协议与业务契约防线：
+
+- **退役内存假实现镜像，统一由真实 PostgreSQL 承担行为契约验证**：移除不执行任何生产代码的 `tests/internal/runtime` 与逐字镜像 `tests/contract`（修订 [ARCHITECTURE.md](ARCHITECTURE.md) 规则 6–7）。`tests/contract_postgres` 直接面向公开 `workflow` Go API 与 `gen/workflow/worker` gRPC 契约运行双活 Scheduler 测试，并保留随机状态机属性测试 [TestStatefulPBT](tests/contract_postgres/stateful_pbt_test.go) 与 10 条 `REPEATABLE READ` 存储不变量校验；三处重复的测试 schema 建池逻辑统一收敛至零生产依赖的 [tests/pgtest](tests/pgtest/pool.go)。
+- **退役 Gobra 验证工具链并保留边界修复**：部分替代 [D021](#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷)，移除 `Makefile` 中的 `verify-formal` Docker 步骤与 3 个碎片文件，将 `notifyBackoffNanos`、`settleAttempt`、`remainingDurationNanos`（共 37 行纯逻辑）内联回各自唯一调用方，改用确定性 Go 边界单测覆盖，保留 D021 引入的两处生产整数防溢出/校验逻辑。
+- **删除低价值与跨层重复测试**：移除照抄生产条件或仅跑固定种子的 Fuzz 测试、未上线期的生成代码逐字段反射测试、演示程序现场编译测试、脆弱的 `EXPLAIN` 字符串执行计划测试、历史遗留两步测试、子进程回执重放测试及 `workflow/worker` 重复随机 mock，将其覆盖的唯一确定性边界合并至对应包单测与真实 PG 契约用例。
+- **替代方案与重审条件**：曾评估保留内存参考实现以在无 Docker 环境运行行为契约，但内存假实现无法验证任何生产代码且带来双份逐字同步税，本机与 CI 均已具备 Docker PostgreSQL 17 能力；若未来引入除 PostgreSQL 之外的第二套持久化调度实现，或系统上线后需跨版本锁定 Protobuf wire 兼容性，再按实际契约引入共享后端契约套件或 `buf breaking` 检查。回退可从 Git 恢复已删测试文件与 `Makefile` 目标。
+
+测试与测试基础设施代码由 8,074 行净降至 4,933 行（全仓净减 3,320+ 行），生产代码零导入 `tests/`。全仓 `make test`（Docker PostgreSQL 17、`-race`、`-vet=all` 与 0 `ERROR` 日志门禁）及定向回归通过；独立只读审查（`39ed806f-49d1-40da-b5fd-af5d0cb3f3e4`）核对三处内联生产函数逐字节等价性、核心契约迁移覆盖、依赖边界与文档链接，结论为通过。

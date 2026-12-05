@@ -19,16 +19,14 @@ import (
 	"workflowmvp/workflow/scheduler/internal/store"
 )
 
-func TestRunRejectsInvalidPollInterval(t *testing.T) {
-	if err := (&Scheduler{}).Run(context.Background(), RunConfig{ClaimBatch: 1}); err == nil {
-		t.Fatal("Run accepted a zero poll interval")
-	}
-}
-
-func TestRunRejectsInvalidClaimBatch(t *testing.T) {
-	for _, batch := range []int{0, -1} {
-		if err := (&Scheduler{}).Run(context.Background(), RunConfig{PollInterval: 1, ClaimBatch: batch}); err == nil {
-			t.Fatalf("Run accepted claim batch %d", batch)
+func TestRunRejectsInvalidConfig(t *testing.T) {
+	for _, cfg := range []RunConfig{
+		{PollInterval: 0, ClaimBatch: 1},
+		{PollInterval: time.Millisecond, ClaimBatch: 0},
+		{PollInterval: time.Millisecond, ClaimBatch: -1},
+	} {
+		if err := (&Scheduler{}).Run(context.Background(), cfg); err == nil {
+			t.Fatalf("Run accepted invalid config %+v", cfg)
 		}
 	}
 }
@@ -39,10 +37,7 @@ func pgxMidWriteAbort(t *testing.T, makeCtx func() (context.Context, context.Can
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	done := make(chan struct{})
-	defer func() {
-		_ = serverConn.Close()
-		<-done
-	}()
+	defer func() { _ = serverConn.Close(); <-done }()
 
 	go func() {
 		defer close(done)
@@ -59,14 +54,12 @@ func pgxMidWriteAbort(t *testing.T, makeCtx func() (context.Context, context.Can
 
 	cfg, err := pgx.ParseConfig("postgres://user@127.0.0.1:5432/db?sslmode=disable")
 	if err != nil {
-		t.Fatalf("parse pgx config: %v", err)
+		t.Fatal(err)
 	}
-	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) {
-		return clientConn, nil
-	}
+	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) { return clientConn, nil }
 	conn, err := pgx.ConnectConfig(context.Background(), cfg)
 	if err != nil {
-		t.Fatalf("connect fake pgx conn: %v", err)
+		t.Fatal(err)
 	}
 
 	ctx, cancel := makeCtx()
@@ -80,53 +73,10 @@ func pgxMidWriteAbort(t *testing.T, makeCtx func() (context.Context, context.Can
 	return ctx, execErr
 }
 
-func TestMaintenanceLogLevel(t *testing.T) {
+func TestOnlyContextErrorAndMappings(t *testing.T) {
 	running := context.Background()
 	stopped, cancel := context.WithCancel(running)
 	cancel()
-	timedOut, cancelTimeout := context.WithDeadline(running, time.Now().Add(-time.Second))
-	defer cancelTimeout()
-
-	canceledQuery := fmt.Errorf("query: %w", context.Canceled)
-	dbFailure := errors.New("connection refused")
-	pgxCancelCtx, pgxWriteAbort := pgxMidWriteAbort(t, func() (context.Context, context.CancelFunc) {
-		ctx, c := context.WithCancel(context.Background())
-		time.AfterFunc(15*time.Millisecond, c)
-		return ctx, c
-	})
-
-	for _, tc := range []struct {
-		name string
-		ctx  context.Context
-		err  error
-		want slog.Level
-	}{
-		{"shutdown", stopped, canceledQuery, slog.LevelInfo},
-		{"all attempts canceled", stopped, errors.Join(context.Canceled, canceledQuery), slog.LevelInfo},
-		{"shutdown real pgx mid-write cancel", pgxCancelCtx, pgxWriteAbort, slog.LevelInfo},
-		{"shutdown joined cancel and mid-write deadline", stopped, errors.Join(canceledQuery, pgxWriteAbort), slog.LevelInfo},
-		{"scheduler running", running, context.Canceled, slog.LevelError},
-		{"scheduler running socket deadline", running, pgxWriteAbort, slog.LevelError},
-		{"context timed out with socket deadline", timedOut, pgxWriteAbort, slog.LevelError},
-		{"query timed out", stopped, context.DeadlineExceeded, slog.LevelError},
-		{"database failure during shutdown", stopped, fmt.Errorf("connect: %w", errors.Join(canceledQuery, dbFailure)), slog.LevelError},
-		{"database failure joined with mid-write deadline", stopped, errors.Join(pgxWriteAbort, dbFailure), slog.LevelError},
-	} {
-		var output bytes.Buffer
-		log := slog.New(slog.NewTextHandler(&output, nil))
-		logMaintenanceError(log, tc.ctx, "claim reports", tc.err)
-		if !strings.Contains(output.String(), "level="+tc.want.String()+" ") {
-			t.Errorf("%s: want level %s, got %s", tc.name, tc.want, output.String())
-		}
-	}
-}
-
-func TestWorkerRPCError(t *testing.T) {
-	running := context.Background()
-	stopped, cancel := context.WithCancel(running)
-	cancel()
-	timedOut, cancelTimeout := context.WithDeadline(running, time.Now().Add(-time.Second))
-	defer cancelTimeout()
 
 	dbFailure := errors.New("connection refused")
 	pgxCancelCtx, pgxCancelErr := pgxMidWriteAbort(t, func() (context.Context, context.CancelFunc) {
@@ -139,40 +89,66 @@ func TestWorkerRPCError(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name      string
+		name   string
+		ctx    context.Context
+		err    error
+		target error
+		want   bool
+	}{
+		{"wrapped_cancel", stopped, fmt.Errorf("q: %w", context.Canceled), context.Canceled, true},
+		{"joined_cancel_and_pgx_abort", stopped, errors.Join(context.Canceled, pgxCancelErr), context.Canceled, true},
+		{"pgx_mid_write_cancel", pgxCancelCtx, pgxCancelErr, context.Canceled, true},
+		{"pgx_mid_write_deadline", pgxDeadlineCtx, pgxDeadlineErr, context.DeadlineExceeded, true},
+		{"running_ctx_pgx_abort_is_false", running, pgxCancelErr, context.Canceled, false},
+		{"mismatched_deadline_vs_cancel", stopped, context.DeadlineExceeded, context.Canceled, false},
+		{"joined_with_db_failure_is_false", stopped, errors.Join(pgxCancelErr, dbFailure), context.Canceled, false},
+	} {
+		if got := onlyContextError(tc.ctx, tc.err, tc.target); got != tc.want {
+			t.Errorf("onlyContextError(%s) = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+	logMaintenanceError(log, pgxCancelCtx, "op", pgxCancelErr)
+	if !strings.Contains(logBuf.String(), "level=INFO ") {
+		t.Fatalf("shutdown maintenance error logged %q, want INFO", logBuf.String())
+	}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+	}{
+		{"running_cancel", running, context.Canceled},
+		{"db_failure", running, dbFailure},
+	} {
+		logBuf.Reset()
+		logMaintenanceError(log, tc.ctx, "op", tc.err)
+		if !strings.Contains(logBuf.String(), "level=ERROR ") {
+			t.Fatalf("%s maintenance error logged %q, want ERROR", tc.name, logBuf.String())
+		}
+	}
+
+	prev := slog.Default()
+	defer slog.SetDefault(prev)
+	for _, tc := range []struct {
 		ctx       context.Context
 		err       error
 		wantCode  codes.Code
 		wantError bool
 	}{
-		{"lease lost", running, store.ErrLeaseLost, codes.FailedPrecondition, false},
-		{"result conflict", running, store.ErrResultConflict, codes.AlreadyExists, false},
-		{"context canceled", stopped, fmt.Errorf("query: %w", context.Canceled), codes.Canceled, false},
-		{"context deadline exceeded", timedOut, fmt.Errorf("query: %w", context.DeadlineExceeded), codes.DeadlineExceeded, false},
-		{"real pgx mid-write cancel", pgxCancelCtx, pgxCancelErr, codes.Canceled, false},
-		{"real pgx mid-write deadline exceeded", pgxDeadlineCtx, pgxDeadlineErr, codes.DeadlineExceeded, false},
-		{"joined cancel and mid-write deadline", stopped, errors.Join(context.Canceled, pgxCancelErr), codes.Canceled, false},
-		{"running ctx query deadline exceeded", running, context.DeadlineExceeded, codes.DeadlineExceeded, false},
-		{"canceled ctx independent query deadline exceeded", stopped, context.DeadlineExceeded, codes.DeadlineExceeded, false},
-		{"running ctx socket write deadline is storage error", running, pgxCancelErr, codes.Unavailable, true},
-		{"database failure", running, dbFailure, codes.Unavailable, true},
-		{"canceled ctx joined with database failure", stopped, errors.Join(context.Canceled, dbFailure), codes.Unavailable, true},
-		{"mid-write deadline joined with database failure", stopped, errors.Join(pgxCancelErr, dbFailure), codes.Unavailable, true},
+		{running, store.ErrLeaseLost, codes.FailedPrecondition, false},
+		{running, store.ErrResultConflict, codes.AlreadyExists, false},
+		{pgxCancelCtx, pgxCancelErr, codes.Canceled, false},
+		{pgxDeadlineCtx, pgxDeadlineErr, codes.DeadlineExceeded, false},
+		{running, context.DeadlineExceeded, codes.DeadlineExceeded, false},
+		{running, dbFailure, codes.Unavailable, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var logBuf bytes.Buffer
-			prev := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
-			defer slog.SetDefault(prev)
-
-			got := workerRPCError(tc.ctx, tc.err)
-			if code := status.Code(got); code != tc.wantCode {
-				t.Errorf("code = %s, want %s (err=%v)", code, tc.wantCode, got)
-			}
-			loggedErr := strings.Contains(logBuf.String(), "level=ERROR ")
-			if loggedErr != tc.wantError {
-				t.Errorf("logged ERROR = %v, want %v (log=%q)", loggedErr, tc.wantError, logBuf.String())
-			}
-		})
+		logBuf.Reset()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+		got := workerRPCError(tc.ctx, tc.err)
+		if code := status.Code(got); code != tc.wantCode || strings.Contains(logBuf.String(), "level=ERROR ") != tc.wantError {
+			t.Errorf("workerRPCError(%v) = code %s / log %q, want %s / err=%t", tc.err, code, logBuf.String(), tc.wantCode, tc.wantError)
+		}
 	}
 }

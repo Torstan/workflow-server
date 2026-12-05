@@ -422,7 +422,7 @@
     <figcaption>未首报的任务单独计时，已确认的任务共用实例心跳。两种回收门槛均为 20 秒。全局回收由维护循环触发，接管还需下一次匹配的 Pull。新领取生成新执行 ID，迟到的旧心跳收到定向取消。</figcaption>
   </figure>
   <p>先预留再发送，在预留提交前读取前置依赖，响应进入本机 gRPC 发送队列且 RPC 成功结束时记录 WAITING（时间均以 PostgreSQL 数据库时钟为准），若批量写失败则立即释放未发预留。Worker 空闲槽位共享单探测令牌抑制空轮询放大。本地心跳回执超时会停止 handler 并保留待结算的执行。已发送的结果原样重报，直到获得确定答复或工作流到期。若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
-  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 发送与接收</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
+  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 发送与接收</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
 </section>
 
 <section id="notification" tabindex="-1">
@@ -511,7 +511,7 @@
   <ul class="source-list">
     <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">旧工作流声明退役决策 D014</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006，近期包与类型收敛见 D019。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="DECISIONS.md#d019-收敛历史残留包死字段与跨层重复类型">收敛决策 D019</a> · <a href="README.md">工作流运行与配置</a></li>
-    <li>仓库用独立契约验证网络协议和调度行为。PostgreSQL 契约测试的两个 Scheduler 实例属于测试接线。 <a href="tests/worker/surface_test.go">公开协议断言</a> · <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
+    <li>仓库通过真实 PostgreSQL 双实例契约测试与随机状态机属性测试验证调度与协议行为。 <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/stateful_pbt_test.go">状态机属性测试</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
     <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/submit</code> 向 A 提交，随后关闭 A 的 HTTP 入口。用例通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对结果字节。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/contract_postgres/workflow_query_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>
   </ul>
   <p class="lead">图示依据仓库源码和默认配置。部署拓扑、现场配置与外部服务可用性需以部署环境为准。</p>

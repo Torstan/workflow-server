@@ -16,7 +16,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	pb "workflowmvp/gen/workflow/worker"
-	api "workflowmvp/tests/contract"
+	"workflowmvp/workflow"
 )
 
 const crashSchemaEnv = "WORKFLOW_TEST_EXIT_BEFORE_PULL_SEND_SCHEMA"
@@ -32,20 +32,20 @@ func TestSchedulerExitBeforePullResponse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	id := submit(t, ctx, client, "contract.parallel")
-	ready := entered(t, ctx, client, id, "missing", api.StepReady)
+	ready := entered(t, ctx, client, id, "missing", workflow.Ready)
 	active := pull(t, ctx, survivor, "A", "peer")
 	if revoked, err := survivor.Heartbeat(ctx, "A", active.ExecutionID); err != nil || len(revoked) != 0 {
 		t.Fatalf("confirm A's running step: cancelled %v, err %v", revoked, err)
 	}
 	old, started := pullFromExitingScheduler(t, ctx, schema, id)
-	if got := entered(t, ctx, client, id, "missing", api.StepReady); got != ready {
+	if got := entered(t, ctx, client, id, "missing", workflow.Ready); got != ready {
 		t.Fatalf("unsent assignment changed READY entry time from %d to %d", ready, got)
 	}
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	observedReservation := false
-	var replacement *api.Assignment
+	var replacement *assignment
 	for replacement == nil {
 		if revoked, err := survivor.Heartbeat(ctx, "A", active.ExecutionID); err != nil || len(revoked) != 0 {
 			t.Fatalf("heartbeat for A's other execution: cancelled %v, err %v", revoked, err)
@@ -54,7 +54,6 @@ func TestSchedulerExitBeforePullResponse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The server could not reserve the step before the client issued its request.
 		if time.Since(started) < 20*time.Second {
 			if work != nil {
 				t.Fatalf("B received the unsent grant before its first-report deadline: %+v", work)
@@ -75,16 +74,16 @@ func TestSchedulerExitBeforePullResponse(t *testing.T) {
 		replacement.ExecutionID == "" || replacement.ExecutionID == old.ExecutionID {
 		t.Fatalf("B's takeover: observed reservation=%t, previous=%+v, new=%+v", observedReservation, old, replacement)
 	}
-	if err := survivor.Report(ctx, "A", old, api.StepSucceeded, nil, ""); !errors.Is(err, api.ErrExecutionLost) {
+	if err := survivor.Report(ctx, "A", old, workflow.Succeeded, nil, ""); !errors.Is(err, errExecutionLost) {
 		t.Fatalf("late result for unsent execution: %v", err)
 	}
-	if err := survivor.Report(ctx, "B", *replacement, api.StepSucceeded, nil, ""); err != nil {
+	if err := survivor.Report(ctx, "B", *replacement, workflow.Succeeded, nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	entered(t, ctx, client, id, "missing", api.StepSucceeded)
+	entered(t, ctx, client, id, "missing", workflow.Succeeded)
 }
 
-func pullFromExitingScheduler(t *testing.T, ctx context.Context, schema, workflowID string) (api.Assignment, time.Time) {
+func pullFromExitingScheduler(t *testing.T, ctx context.Context, schema, workflowID string) (assignment, time.Time) {
 	t.Helper()
 	childCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -125,7 +124,7 @@ func pullFromExitingScheduler(t *testing.T, ctx context.Context, schema, workflo
 	if pullErr == nil || resp.GetTask() != nil {
 		t.Fatalf("A received a response from the exiting Scheduler: %v, %v", resp, pullErr)
 	}
-	var old api.Assignment
+	var old assignment
 	if _, err := fmt.Fscanln(events, &old.WorkflowID, &old.StepName, &old.ExecutionID); err != nil {
 		t.Fatalf("child exited without identifying its unsent grant: %v", err)
 	}

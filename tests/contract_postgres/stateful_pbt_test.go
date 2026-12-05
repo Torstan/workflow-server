@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	api "workflowmvp/tests/contract"
+	"workflowmvp/workflow"
 )
 
 var pbtTaskTypes = []struct {
@@ -69,13 +69,13 @@ func genRandomDAG(rng *rand.Rand, idx int, shortDeadline bool) pbtDAGSpec {
 	}
 	return pbtDAGSpec{
 		Priority: rng.IntN(5) - 2, MaxConcurrency: 1 + rng.IntN(3), Timeout: timeout, ResultTaskKey: resKey, Steps: steps,
-		Input:    api.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.In", Data: []byte(fmt.Sprintf("in-%d-%d", idx, rng.Uint32()))},
-		Fallback: api.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Fb", Data: []byte(fmt.Sprintf("fb-%d-%d", idx, rng.Uint32()))},
+		Input:    workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.In", Data: []byte(fmt.Sprintf("in-%d-%d", idx, rng.Uint32()))},
+		Fallback: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Fb", Data: []byte(fmt.Sprintf("fb-%d-%d", idx, rng.Uint32()))},
 	}
 }
 
-func isWorkflowTerminal(st api.WorkflowStatus) bool {
-	return st == api.WorkflowSucceeded || st == api.WorkflowFailed || st == api.WorkflowCancelled
+func isWorkflowTerminal(st workflow.Status) bool {
+	return st == workflow.Succeeded || st == workflow.Failed || st == workflow.Cancelled
 }
 
 // TestStatefulPBT hammers two live PostgreSQL Schedulers and real gRPC endpoints with
@@ -92,7 +92,7 @@ func TestStatefulPBT(t *testing.T) {
 			wfIDs := [2]string{f.createDAG(t, ctx, 0, specs[0]), f.createDAG(t, ctx, 1, specs[1])}
 
 			var mu sync.Mutex
-			seenExecs, terminalSeen := map[string]struct{}{}, map[string]api.WorkflowResult{}
+			seenExecs, terminalSeen := map[string]struct{}{}, map[string]workflow.Result{}
 			var stormErr error
 			fail := func(err error) bool {
 				if err == nil {
@@ -106,7 +106,6 @@ func TestStatefulPBT(t *testing.T) {
 				return true
 			}
 
-			// stormCtx gates loop exit only; RPCs use outer ctx so server transactions settle cleanly.
 			stormCtx, stopStorm := context.WithCancel(ctx)
 			stormTimer := time.AfterFunc(300*time.Millisecond, stopStorm)
 			defer func() { stormTimer.Stop(); stopStorm() }()
@@ -149,32 +148,31 @@ func TestStatefulPBT(t *testing.T) {
 								return
 							}
 						}
-						st, out, msg := api.StepSucceeded, &api.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Out", Data: []byte("ok")}, ""
+						st, out, msg := workflow.Succeeded, &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Out", Data: []byte("ok")}, ""
 						if lrng.IntN(100) < 35 {
-							st, out, msg = api.StepFailed, nil, fmt.Sprintf("err-%d", lrng.Uint32())
+							st, out, msg = workflow.Failed, nil, fmt.Sprintf("err-%d", lrng.Uint32())
 						}
 						if err := f.endpoints[lrng.IntN(2)].Report(ctx, owner, *work, st, out, msg); err == nil {
-							if rErr := f.endpoints[1-sIdx].Report(ctx, owner, *work, st, out, msg); rErr != nil && !errors.Is(rErr, api.ErrExecutionLost) && fail(fmt.Errorf("replay %s: %w", work.ExecutionID, rErr)) {
+							if rErr := f.endpoints[1-sIdx].Report(ctx, owner, *work, st, out, msg); rErr != nil && !errors.Is(rErr, errExecutionLost) && fail(fmt.Errorf("replay %s: %w", work.ExecutionID, rErr)) {
 								return
 							}
-							if cErr := f.endpoints[sIdx].Report(ctx, owner, *work, api.StepFailed, nil, msg+"-conflict"); !errors.Is(cErr, api.ErrResultConflict) && !errors.Is(cErr, api.ErrExecutionLost) && fail(fmt.Errorf("conflict %s: %v", work.ExecutionID, cErr)) {
+							if cErr := f.endpoints[sIdx].Report(ctx, owner, *work, workflow.Failed, nil, msg+"-conflict"); !errors.Is(cErr, errResultConflict) && !errors.Is(cErr, errExecutionLost) && fail(fmt.Errorf("conflict %s: %v", work.ExecutionID, cErr)) {
 								return
 							}
-						} else if !errors.Is(err, api.ErrExecutionLost) && fail(err) {
+						} else if !errors.Is(err, errExecutionLost) && fail(err) {
 							return
 						}
 					}
 				}(workerIdx)
 			}
 
-			// Chaos + watcher goroutine: checks terminal monotonicity and 10 PG invariants while aging leases and cancelling wf1.
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				lrng, cancelled := rand.New(rand.NewPCG(seed+99991, 42)), false
 				for stormCtx.Err() == nil {
 					for _, id := range wfIDs {
-						res, err := f.clients[0].GetResult(ctx, id)
+						res, err := f.wf[0].GetResult(ctx, id)
 						if fail(err) {
 							return
 						}
@@ -195,7 +193,7 @@ func TestStatefulPBT(t *testing.T) {
 					}
 					if !cancelled && specs[1].Timeout > time.Second && lrng.IntN(3) == 0 {
 						cancelled = true
-						if fail(f.clients[lrng.IntN(2)].Cancel(ctx, wfIDs[1])) {
+						if _, err := f.wf[lrng.IntN(2)].Cancel(ctx, wfIDs[1]); fail(err) {
 							return
 						}
 					}
@@ -211,13 +209,13 @@ func TestStatefulPBT(t *testing.T) {
 			if err := f.ageWorkerPrefix(ctx, "storm-w%", 21*time.Second); err != nil {
 				t.Fatalf("post-storm ageWorkerPrefix: %v", err)
 			}
-			var final [2]api.WorkflowResult
+			var final [2]workflow.Result
 			for deadline, idle := time.Now().Add(8*time.Second), 0; time.Now().Before(deadline); {
 				var err error
-				if final[0], err = f.clients[1].GetResult(ctx, wfIDs[0]); err != nil {
+				if final[0], err = f.wf[1].GetResult(ctx, wfIDs[0]); err != nil {
 					t.Fatalf("drain GetResult(wf0): %v", err)
 				}
-				if final[1], err = f.clients[1].GetResult(ctx, wfIDs[1]); err != nil {
+				if final[1], err = f.wf[1].GetResult(ctx, wfIDs[1]); err != nil {
 					t.Fatalf("drain GetResult(wf1): %v", err)
 				}
 				if isWorkflowTerminal(final[0].Status) && isWorkflowTerminal(final[1].Status) {
@@ -231,8 +229,8 @@ func TestStatefulPBT(t *testing.T) {
 					}
 					if work != nil {
 						progressed = true
-						out := &api.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Out", Data: []byte("drain")}
-						if err := f.endpoints[1].Report(ctx, "storm-drain", *work, api.StepSucceeded, out, ""); err != nil && !errors.Is(err, api.ErrExecutionLost) {
+						out := &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Out", Data: []byte("drain")}
+						if err := f.endpoints[1].Report(ctx, "storm-drain", *work, workflow.Succeeded, out, ""); err != nil && !errors.Is(err, errExecutionLost) {
 							t.Fatalf("drain Report: %v", err)
 						}
 					}
@@ -254,10 +252,10 @@ func TestStatefulPBT(t *testing.T) {
 				if !isWorkflowTerminal(res.Status) {
 					t.Fatalf("seed=%d: workflow %s did not converge: %+v\nrepro: WORKFLOW_PBT_SEED=%d make pbt", seed, wfIDs[i], res, seed)
 				}
-				if res.Status == api.WorkflowFailed && res.ErrorMessage == "workflow deadline exceeded" && (res.Output.TypeURL != specs[i].Fallback.TypeURL || !bytes.Equal(res.Output.Data, specs[i].Fallback.Data)) {
+				if res.Status == workflow.Failed && res.ErrorMessage == "workflow deadline exceeded" && (res.Output.TypeURL != specs[i].Fallback.TypeURL || !bytes.Equal(res.Output.Data, specs[i].Fallback.Data)) {
 					t.Fatalf("seed=%d: expired workflow %s fallback mismatch: %+v vs %+v", seed, wfIDs[i], res.Output, specs[i].Fallback)
 				}
-				if res.Status == api.WorkflowFailed && res.ErrorMessage == "task failed" && (res.Output.TypeURL != "" || len(res.Output.Data) != 0) {
+				if res.Status == workflow.Failed && res.ErrorMessage == "task failed" && (res.Output.TypeURL != "" || len(res.Output.Data) != 0) {
 					t.Fatalf("seed=%d: task-failed workflow %s returned output %+v", seed, wfIDs[i], res.Output)
 				}
 			}
@@ -268,7 +266,7 @@ func TestStatefulPBT(t *testing.T) {
 	}
 }
 
-func verifyAssignment(wf pbtDAGSpec, work *api.Assignment) error {
+func verifyAssignment(wf pbtDAGSpec, work *assignment) error {
 	if work.WorkflowInput.TypeURL != wf.Input.TypeURL || !bytes.Equal(work.WorkflowInput.Data, wf.Input.Data) {
 		return fmt.Errorf("workflow %s step %s input mismatch", work.WorkflowID, work.StepName)
 	}
@@ -284,7 +282,7 @@ func verifyAssignment(wf pbtDAGSpec, work *api.Assignment) error {
 			if !ok {
 				return fmt.Errorf("workflow %s step %s missing dep %s", work.WorkflowID, work.StepName, depKey)
 			}
-			if (!step.AllSettled && dep.Status != api.StepSucceeded) || (step.AllSettled && dep.Status != api.StepSucceeded && dep.Status != api.StepFailed) || (dep.Status == api.StepFailed && dep.Output != nil) {
+			if (!step.AllSettled && dep.Status != workflow.Succeeded) || (step.AllSettled && dep.Status != workflow.Succeeded && dep.Status != workflow.Failed) || (dep.Status == workflow.Failed && dep.Output != nil) {
 				return fmt.Errorf("step %s dep %s invalid outcome %+v (allSettled=%t)", work.StepName, depKey, dep, step.AllSettled)
 			}
 		}

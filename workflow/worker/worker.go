@@ -149,6 +149,21 @@ func (r *runner) probeOnce(ctx context.Context, handlers []Handler) (*pb.Assigne
 	return nil, Handler{}, time.Time{}, nil
 }
 
+const (
+	maxSafeRemainingMs int64 = 9223372036854
+	maxDurationNanos   int64 = 9223372036854775807
+)
+
+func remainingDurationNanos(remainingMs int64) int64 {
+	if remainingMs <= 0 {
+		return 0
+	}
+	if remainingMs > maxSafeRemainingMs {
+		return maxDurationNanos
+	}
+	return remainingMs * 1000000
+}
+
 func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, start time.Time) error {
 	if task.GetExecutionId() == "" || task.GetWorkflowId() == "" || task.GetStepName() == "" {
 		return errors.New("scheduler returned task without workflow, step or execution ID")

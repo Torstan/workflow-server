@@ -375,6 +375,20 @@ func (s *Postgres) FinishExecution(ctx context.Context, req *workerpb.CompleteRe
 	})
 }
 
+func settleAttempt(attempt, maxAttempts int, pending, reported, succeeded bool) (used int, next model.Status) {
+	used = attempt
+	if pending && reported {
+		used++
+	}
+	if succeeded {
+		return used, model.Succeeded
+	}
+	if used >= maxAttempts {
+		return used, model.Failed
+	}
+	return used, model.Ready
+}
+
 // Only a worker result preserves a receipt. A timed-out reservation consumes
 // no attempt, while a RUNNING execution already consumed its attempt on first report.
 func (x execution) finish(ctx context.Context, tx pgx.Tx, id string, result *workerpb.CompleteRequest, message string) error {

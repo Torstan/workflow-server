@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"workflowmvp/workflow"
 )
@@ -76,5 +77,46 @@ func TestNotifierBoundsGRPCCacheAndRejectsAfterClose(t *testing.T) {
 	notifier.Close()
 	if err := notifier.Send(context.Background(), CallbackSpec{Kind: CallbackGRPC, Target: lis.Addr().String(), Insecure: true}, "wf", workflow.Result{Status: workflow.Succeeded}); err == nil {
 		t.Fatal("Send succeeded after Notifier.Close")
+	}
+}
+
+func TestNotifierGRPCNotificationPreservesEnvelope(t *testing.T) {
+	output := &anypb.Any{TypeUrl: "type.googleapis.com/demo.FormatOutput", Value: []byte("\x0a\x04done")}
+	for _, tc := range []struct{ name, method, wantMethod string }{
+		{"default", "", "/workflow.worker.Callback/Report"},
+		{"override", "/demo.ResultReceiver/Receive", "/demo.ResultReceiver/Receive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+				if m, _ := grpc.MethodFromServerStream(stream); m != tc.wantMethod {
+					t.Errorf("callback method=%q, want %q", m, tc.wantMethod)
+				}
+				got := new(anypb.Any)
+				if err := stream.RecvMsg(got); err != nil {
+					return err
+				}
+				if !proto.Equal(got, output) {
+					t.Errorf("callback output=%v, want %v", got, output)
+				}
+				return stream.SendMsg(&anypb.Any{})
+			}))
+			go srv.Serve(lis)
+			t.Cleanup(srv.Stop)
+
+			notifier := NewNotifier()
+			defer notifier.Close()
+			cb := CallbackSpec{Kind: CallbackGRPC, Target: lis.Addr().String(), Method: tc.method, Insecure: true}
+			err = notifier.Send(context.Background(), cb, "wf-grpc", workflow.Result{
+				Status: workflow.Succeeded,
+				Output: workflow.ProtoEnvelope{TypeURL: output.TypeUrl, Data: output.Value},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

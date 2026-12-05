@@ -1,10 +1,13 @@
 package worker_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +32,8 @@ type peer struct {
 	reports          chan *pb.CompleteRequest
 	ack              atomic.Bool
 	heartbeatFailure atomic.Bool
+	revokeID         atomic.Pointer[string]
+	conflictID       atomic.Pointer[string]
 	lastEmptyPull    atomic.Int64
 	pullCount        atomic.Int32
 	acceptAllTypes   bool
@@ -57,6 +62,9 @@ func (p *peer) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest, _ ...grp
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if id := p.revokeID.Load(); id != nil && slices.Contains(req.GetActiveExecutionIds(), *id) {
+		return &pb.HeartbeatResponse{CancelExecutionIds: []string{*id}}, nil
+	}
 	if slices.Contains(req.GetActiveExecutionIds(), "x") && slices.Contains(req.GetActiveExecutionIds(), "y") {
 		return &pb.HeartbeatResponse{CancelExecutionIds: []string{"y"}}, nil
 	}
@@ -69,6 +77,12 @@ func (p *peer) ReportResult(ctx context.Context, req *pb.CompleteRequest, _ ...g
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if id := p.conflictID.Load(); id != nil && req.GetExecutionId() == *id {
+		return nil, status.Error(codes.AlreadyExists, "conflicting result")
+	}
+	if id := p.revokeID.Load(); id != nil && req.GetExecutionId() == *id {
+		return nil, status.Error(codes.Unavailable, "receipt lost")
+	}
 	if !p.ack.Load() {
 		return nil, status.Error(codes.Unavailable, "receipt lost")
 	}
@@ -79,19 +93,44 @@ func newPeer() *peer {
 	return &peer{offers: make(chan *pb.AssignedTask, 3), heartbeats: make(chan []string, 8), reports: make(chan *pb.CompleteRequest, 8)}
 }
 
-func TestRunDistinguishesCallerShutdownFromRPCFailure(t *testing.T) {
+func TestRunValidatesConfigAndTerminatesOnMalformedTask(t *testing.T) {
 	p := newPeer()
-	h := worker.Handler{TaskType: "test", TaskVersion: 1, Execute: func(context.Context, *pb.AssignedTask) (*anypb.Any, error) { return nil, nil }}
+	valid := worker.Handler{TaskType: "test", TaskVersion: 1, Execute: func(context.Context, *pb.AssignedTask) (*anypb.Any, error) { return nil, nil }}
+
 	ctx, stop := context.WithCancelCause(context.Background())
 	stop(errors.New("caller initiated shutdown"))
-	if err := worker.Run(ctx, p, 1, h); !errors.Is(err, context.Canceled) {
+	if err := worker.Run(ctx, p, 1, valid); !errors.Is(err, context.Canceled) {
 		t.Errorf("caller cancellation: got %v", err)
 	}
-	h.TaskType = "unsupported"
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	for _, tc := range []struct {
+		name     string
+		client   pb.WorkerSchedulerClient
+		slots    int
+		handlers []worker.Handler
+	}{
+		{"nil_client", nil, 1, []worker.Handler{valid}},
+		{"zero_slots", p, 0, []worker.Handler{valid}},
+		{"no_handlers", p, 1, nil},
+		{"blank_type", p, 1, []worker.Handler{{TaskType: "  ", TaskVersion: 1, Execute: valid.Execute}}},
+		{"zero_version", p, 1, []worker.Handler{{TaskType: "test", TaskVersion: 0, Execute: valid.Execute}}},
+		{"nil_execute", p, 1, []worker.Handler{{TaskType: "test", TaskVersion: 1}}},
+	} {
+		if err := worker.Run(context.Background(), tc.client, tc.slots, tc.handlers...); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+
+	unsupported := valid
+	unsupported.TaskType = "unsupported"
+	runCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := worker.Run(ctx, p, 1, h); status.Code(err) != codes.InvalidArgument {
+	if err := worker.Run(runCtx, p, 1, unsupported); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("scheduler rejected task type: got %v", err)
+	}
+
+	p.offers <- &pb.AssignedTask{WorkflowId: "wf", StepName: "s", ExecutionId: ""}
+	if err := worker.Run(runCtx, p, 2, valid); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("malformed task returned %v, want validation error", err)
 	}
 }
 
@@ -201,20 +240,42 @@ func TestWorkflowDeadlineCancelsHandler(t *testing.T) {
 	}
 }
 
-func TestHeartbeatOutageCancelsHandlerAtTwentySeconds(t *testing.T) {
-	t.Parallel()
+func TestWorkerReleasesSlotOnConflictAndRevocationDuringReportRetry(t *testing.T) {
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer slog.SetDefault(prev)
+
 	p := newPeer()
-	p.heartbeatFailure.Store(true)
-	p.offers <- offer("x", time.Minute)
-	cancelled := make(chan time.Time, 1)
-	start := time.Now()
-	ctx := run(t, p, 1, func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
-		<-ctx.Done()
-		cancelled <- time.Now()
-		return nil, ctx.Err()
+	conflict := "conflict-exec"
+	p.conflictID.Store(&conflict)
+	p.offers <- offer(conflict, time.Minute)
+	p.offers <- offer("retry-revoke", time.Minute)
+	p.offers <- offer("final", time.Minute)
+
+	ctx := run(t, p, 1, func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
+		return anypb.New(wrapperspb.String(task.GetExecutionId()))
 	})
-	if elapsed := receive(t, ctx, cancelled).Sub(start); elapsed < 20*time.Second || elapsed > 23*time.Second {
-		t.Fatalf("handler cancelled after %v without a successful heartbeat", elapsed)
+
+	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != conflict {
+		t.Fatalf("first report = %v, want %s", rep, conflict)
+	}
+	// retry-revoke fails with Unavailable; revoke via Heartbeat so the sole slot frees for final.
+	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != "retry-revoke" {
+		t.Fatalf("second report = %v, want retry-revoke", rep)
+	}
+	revoke := "retry-revoke"
+	p.revokeID.Store(&revoke)
+	p.ack.Store(true)
+	rep := receive(t, ctx, p.reports)
+	for rep.GetExecutionId() == "retry-revoke" {
+		rep = receive(t, ctx, p.reports)
+	}
+	if rep.GetExecutionId() != "final" {
+		t.Fatalf("slot not released after revocation: got %v, want final", rep)
+	}
+	if !strings.Contains(logBuf.String(), "conflicting result") {
+		t.Fatalf("expected AlreadyExists conflict log, got %q", logBuf.String())
 	}
 }
 
@@ -385,5 +446,23 @@ func TestWorkerClampsOverflowingWorkflowRemainingMs(t *testing.T) {
 		if got[id] != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
 			t.Fatalf("execution %s status = %v, want SUCCEEDED", id, got[id])
 		}
+	}
+}
+
+func TestWorkerSkipsNonPositiveWorkflowRemainingMs(t *testing.T) {
+	p := newPeer()
+	p.ack.Store(true)
+	p.offers <- &pb.AssignedTask{WorkflowId: "wf-zero", StepName: "s0", ExecutionId: "exec-0", WorkflowRemainingMs: 0}
+	p.offers <- &pb.AssignedTask{WorkflowId: "wf-neg", StepName: "s1", ExecutionId: "exec-neg", WorkflowRemainingMs: -500}
+	p.offers <- offer("exec-ok", time.Minute)
+
+	ctx := run(t, p, 1, func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
+		if task.GetExecutionId() != "exec-ok" {
+			t.Errorf("executed expired task %s", task.GetExecutionId())
+		}
+		return anypb.New(wrapperspb.String("ok"))
+	})
+	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != "exec-ok" {
+		t.Fatalf("report = %v, want exec-ok", rep)
 	}
 }
