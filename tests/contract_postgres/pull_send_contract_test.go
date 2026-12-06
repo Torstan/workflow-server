@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,9 +13,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
+	"workflowmvp/workflow/worker"
 )
 
 func gatePullResponse(assigned chan<- *pb.AssignedTask, send <-chan struct{}) grpc.ServerOption {
@@ -43,16 +47,22 @@ func TestPullCommitsWaitingAndWorkerStatusSynchronously(t *testing.T) {
 		entered(t, ctx, c.pgDriver, id, step, workflow.Ready)
 	}
 
-	// Empty pull must register worker liveness before PullTask returns.
+	// Empty pull must not register worker_session; Heartbeat is the sole liveness writer.
 	emptyResp, err := c.a.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "idle-sync", TaskType: "no-such-type", TaskVersion: 1})
 	if err != nil || emptyResp.GetTask() != nil {
 		t.Fatalf("empty pull = (%v, %v), want (nil, nil)", emptyResp, err)
 	}
+	if seen, online, err := c.workerStatus(ctx, "idle-sync"); err != nil || online || !seen.IsZero() {
+		t.Fatalf("empty pull unexpectedly registered worker: seen=%v online=%t err=%v", seen, online, err)
+	}
+	if _, err := c.a.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "idle-sync"}); err != nil {
+		t.Fatalf("idle heartbeat: %v", err)
+	}
 	if seen, online, err := c.workerStatus(ctx, "idle-sync"); err != nil || !online || seen.IsZero() {
-		t.Fatalf("empty pull did not synchronously register worker: seen=%v online=%t err=%v", seen, online, err)
+		t.Fatalf("heartbeat did not synchronously register worker: seen=%v online=%t err=%v", seen, online, err)
 	}
 
-	// Non-empty pull must transition the step to WAITING and register worker liveness before returning.
+	// Non-empty pull must transition the step to WAITING without writing worker_session.
 	firstResp, err := c.a.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "A", TaskType: "retry", TaskVersion: 1})
 	if err != nil || firstResp.GetTask().GetExecutionId() == "" {
 		t.Fatalf("first pull = (%v, %v), want task", firstResp, err)
@@ -71,8 +81,8 @@ func TestPullCommitsWaitingAndWorkerStatusSynchronously(t *testing.T) {
 	if retryStep.Status != workflow.Waiting || retryStep.StateChangedAtUnixMicro <= 0 {
 		t.Fatalf("step status immediately after PullTask return = %+v, want WAITING", retryStep)
 	}
-	if seen, online, err := c.workerStatus(ctx, "A"); err != nil || !online || seen.IsZero() {
-		t.Fatalf("worker status immediately after PullTask return = (%v, %t, %v), want online", seen, online, err)
+	if seen, online, err := c.workerStatus(ctx, "A"); err != nil || online || !seen.IsZero() {
+		t.Fatalf("non-empty pull unexpectedly registered worker: seen=%v online=%t err=%v", seen, online, err)
 	}
 
 	// Back-to-back pulls on the same workflow must immediately claim remaining READY steps.
@@ -141,9 +151,8 @@ func TestPullSynchronousWaitingAndCancelBeforeSend(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			seen, online, err := c.workerStatus(ctx, "A")
-			if err != nil || !online || seen.UnixMicro() < beginPull.UnixMicro() || seen.UnixMicro() > afterClaimTS.UnixMicro() {
-				t.Fatalf("sent pull worker status: %v, seen %v online %t", err, seen, online)
+			if seen, online, err := c.workerStatus(ctx, "A"); err != nil || online || !seen.IsZero() {
+				t.Fatalf("sent pull unexpectedly registered worker: %v, seen %v online %t", err, seen, online)
 			}
 			if err := c.checkInvariants(ctx); err != nil {
 				t.Fatalf("storage invariants violated: %v", err)
@@ -247,6 +256,167 @@ func TestExpiredOwnerHeartbeatBeforeReassignment(t *testing.T) {
 	resumeMaintenance()
 	if next := pull(t, ctx, endpoints[1], "B", "retry"); next.WorkflowID != id || next.ExecutionID == first.ExecutionID {
 		t.Fatalf("expected new execution after expiry, got %+v", next)
+	}
+}
+
+func TestEmptyPullDoesNotKeepExpiredRunningTaskAlive(t *testing.T) {
+	t.Parallel()
+	c, endpoints := newWorkers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	id := submit(t, ctx, c, "contract.parallel")
+	entered(t, ctx, c, id, "retry", workflow.Ready)
+	first := pull(t, ctx, endpoints[0], "A", "retry")
+	if lost, err := endpoints[0].Heartbeat(ctx, "A", first.ExecutionID); err != nil || len(lost) != 0 {
+		t.Fatalf("initial heartbeat: cancelled %v, err %v", lost, err)
+	}
+	entered(t, ctx, c, id, "retry", workflow.Running)
+
+	// Continuously issue empty PullTask requests from instance A for >20s without Heartbeat.
+	// Maintenance must still reclaim the RUNNING execution because PullTask does not renew worker_session.
+	deadline := time.Now().Add(21 * time.Second)
+	for time.Now().Before(deadline) {
+		if w, err := endpoints[1].Pull(ctx, "A", "no-such-type", 1); err != nil || w != nil {
+			t.Fatalf("empty pull = (%+v, %v), want (nil, nil)", w, err)
+		}
+		time.Sleep(time.Second)
+	}
+	entered(t, ctx, c, id, "retry", workflow.Ready)
+	if next := pull(t, ctx, endpoints[1], "B", "retry"); next.WorkflowID != id || next.ExecutionID == first.ExecutionID {
+		t.Fatalf("expected reclaimed step for B, got %+v", next)
+	}
+}
+
+func TestReturningWorkerPullBeforeHeartbeatReclaimsOldRunningOnly(t *testing.T) {
+	t.Parallel()
+	c, endpoints, stopMaintenance, resumeMaintenance := workersWithPausableMaintenance(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	oldWF := submit(t, ctx, c, "contract.parallel")
+	newWF := submit(t, ctx, c, "contract.chain")
+	entered(t, ctx, c, oldWF, "retry", workflow.Ready)
+	entered(t, ctx, c, newWF, "remote", workflow.Ready)
+	stopMaintenance()
+
+	oldWork := pull(t, ctx, endpoints[0], "A", "retry")
+	if lost, err := endpoints[0].Heartbeat(ctx, "A", oldWork.ExecutionID); err != nil || len(lost) != 0 {
+		t.Fatalf("initial heartbeat: cancelled %v, err %v", lost, err)
+	}
+	entered(t, ctx, c, oldWF, "retry", workflow.Running)
+
+	// Let instance A's worker_session expire without maintenance running.
+	time.Sleep(20 * time.Second)
+
+	// Returning instance A first pulls a brand-new task (WAITING), then heartbeats it.
+	newWork := pull(t, ctx, endpoints[1], "A", "enrich")
+	if newWork.WorkflowID != newWF {
+		t.Fatalf("new pull workflow = %s, want %s", newWork.WorkflowID, newWF)
+	}
+	entered(t, ctx, c, newWF, "remote", workflow.Waiting)
+
+	if lost, err := endpoints[1].Heartbeat(ctx, "A", newWork.ExecutionID); err != nil || len(lost) != 0 {
+		t.Fatalf("returning heartbeat for new WAITING task: cancelled %v, err %v", lost, err)
+	}
+	entered(t, ctx, c, oldWF, "retry", workflow.Ready)
+	entered(t, ctx, c, newWF, "remote", workflow.Running)
+	resumeMaintenance()
+}
+
+type faultHeartbeatClient struct {
+	pb.WorkerSchedulerClient
+	armed       atomic.Bool
+	outageUntil atomic.Int64 // UnixNano; fail Heartbeat while time.Now().UnixNano() < outageUntil
+}
+
+func (f *faultHeartbeatClient) Heartbeat(ctx context.Context, in *pb.HeartbeatRequest, opts ...grpc.CallOption) (*pb.HeartbeatResponse, error) {
+	if until := f.outageUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		return nil, status.Error(codes.Unavailable, "injected heartbeat outage")
+	}
+	resp, err := f.WorkerSchedulerClient.Heartbeat(ctx, in, opts...)
+	if err == nil && len(in.GetActiveExecutionIds()) > 0 && f.armed.CompareAndSwap(true, false) {
+		// Trigger an 18.5s outage anchored at the accepted RUNNING heartbeat:
+		// ticks at +1s..+18s fail, outage ends at +18.5s, and the +19s tick
+		// locally expires the execution before sending an empty Heartbeat (<20s server window).
+		f.outageUntil.Store(time.Now().Add(18500 * time.Millisecond).UnixNano())
+	}
+	return resp, err
+}
+
+func TestWorkerHeartbeatOutageRecoveryDoesNotOrphanRunningTask(t *testing.T) {
+	t.Parallel()
+	c := transportClients(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	id := submit(t, ctx, c.pgDriver, "contract.parallel")
+	entered(t, ctx, c.pgDriver, id, "retry", workflow.Ready)
+
+	proxy := &faultHeartbeatClient{WorkerSchedulerClient: c.a}
+	proxy.armed.Store(true)
+	firstStarted := make(chan struct{}, 1)
+	firstCancelled := make(chan struct{}, 1)
+	var attempts atomic.Int32
+
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- worker.Run(workerCtx, proxy, 2,
+			worker.Handler{
+				TaskType: "retry", TaskVersion: 1,
+				Execute: func(hctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+					if attempts.Add(1) == 1 {
+						firstStarted <- struct{}{}
+						<-hctx.Done()
+						firstCancelled <- struct{}{}
+						return nil, hctx.Err()
+					}
+					return anypb.New(wrapperspb.String("recovered-retry"))
+				},
+			},
+		)
+	}()
+	t.Cleanup(func() {
+		stopWorker()
+		select {
+		case err := <-workerDone:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("worker shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("worker did not stop")
+		}
+	})
+
+	<-firstStarted
+	entered(t, ctx, c.pgDriver, id, "retry", workflow.Running)
+
+	select {
+	case <-firstCancelled:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for local heartbeat-loss cancellation")
+	}
+
+	// Because the old session must go silent after rotation, Scheduler must still reclaim
+	// the old RUNNING task and the worker's new session must re-run retry to SUCCEEDED.
+	reclaimCtx, cancelReclaim := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelReclaim()
+	for {
+		detail, err := c.Detail(reclaimCtx, id)
+		if err == nil && slices.ContainsFunc(detail.Steps, func(s workflow.Step) bool {
+			return s.Name == "retry" && s.Status == workflow.Succeeded
+		}) {
+			break
+		}
+		if reclaimCtx.Err() != nil {
+			lastDetail, _ := c.Detail(ctx, id)
+			t.Fatalf("retry step did not recover after 19s-20s heartbeat outage (orphaned RUNNING task): detail=%+v", lastDetail)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := c.checkInvariants(ctx); err != nil {
+		t.Fatalf("storage invariants violated: %v", err)
 	}
 }
 

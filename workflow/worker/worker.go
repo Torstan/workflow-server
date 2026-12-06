@@ -24,6 +24,9 @@ const (
 	heartbeatInterval = time.Second
 	emptyPollInterval = 20 * time.Millisecond
 	lossTimeout       = 20 * time.Second
+	// Keep one heartbeat tick of margin so the heartbeat loop cancels local work
+	// before the scheduler's 20-second reclamation threshold elapses.
+	localLossTimeout = lossTimeout - heartbeatInterval
 )
 
 // Handler executes one business task type and version. Execute owns the task
@@ -35,14 +38,8 @@ type Handler struct {
 	Execute     func(context.Context, *pb.AssignedTask) (*anypb.Any, error)
 }
 
-var instanceID, instanceIDErr = processInstanceID()
-
-func processInstanceID() (string, error) {
+func newInstanceID(host string) (string, error) {
 	started := time.Now().UnixMicro()
-	host, err := os.Hostname()
-	if err != nil {
-		return "", err
-	}
 	var random [12]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
@@ -62,13 +59,20 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 			return errors.New("worker handler requires a task type, positive version and Execute")
 		}
 	}
-	if instanceIDErr != nil {
-		return fmt.Errorf("create worker instance ID: %w", instanceIDErr)
+	host, err := os.Hostname()
+	if err != nil {
+		return fmt.Errorf("create worker instance ID: %w", err)
+	}
+	initialID, err := newInstanceID(host)
+	if err != nil {
+		return fmt.Errorf("create worker instance ID: %w", err)
 	}
 	r := runner{
-		client: client,
-		active: make(map[string]*execution),
-		probe:  make(chan struct{}, 1),
+		client:     client,
+		host:       host,
+		instanceID: initialID,
+		active:     make(map[string]*execution),
+		probe:      make(chan struct{}, 1),
 	}
 	r.probe <- struct{}{}
 	ctx, stop := context.WithCancel(ctx)
@@ -79,7 +83,7 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 			stopped <- r.pull(ctx, handlers)
 		}()
 	}
-	err := <-stopped
+	err = <-stopped
 	stop()
 	for range slots {
 		<-stopped
@@ -88,18 +92,26 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 }
 
 type runner struct {
-	client pb.WorkerSchedulerClient
-	probe  chan struct{}
-	next   int // guarded by probe token
-	mu     sync.Mutex
-	active map[string]*execution
+	client     pb.WorkerSchedulerClient
+	host       string
+	probe      chan struct{}
+	next       int // guarded by probe token
+	mu         sync.Mutex
+	instanceID string                // guarded by mu; rotated on local lease expiry
+	active     map[string]*execution // guarded by mu; executions for current instanceID
 }
 
 type execution struct {
-	reportCtx context.Context
-	revoke    context.CancelFunc
-	leaseEnds time.Time // guarded by runner.mu
-	timer     *time.Timer
+	ctx       context.Context
+	cancel    context.CancelFunc
+	leaseEnds time.Time // guarded by runner.mu; advanced and expired only by heartbeat
+}
+
+func (r *runner) currentInstanceID() string {
+	r.mu.Lock()
+	id := r.instanceID
+	r.mu.Unlock()
+	return id
 }
 
 // A slot stays with the same goroutine through Pull, Execute and result receipt.
@@ -111,7 +123,7 @@ func (r *runner) pull(ctx context.Context, handlers []Handler) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		task, handler, start, err := r.probeOnce(ctx, handlers)
+		task, handler, instID, start, err := r.probeOnce(ctx, handlers)
 		if err != nil {
 			r.probe <- struct{}{}
 			return err
@@ -122,32 +134,33 @@ func (r *runner) pull(ctx context.Context, handlers []Handler) error {
 			continue
 		}
 		r.probe <- struct{}{}
-		if err := r.execute(ctx, handler, task, start); err != nil {
+		if err := r.execute(ctx, handler, task, instID, start); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
 }
 
-func (r *runner) probeOnce(ctx context.Context, handlers []Handler) (*pb.AssignedTask, Handler, time.Time, error) {
+func (r *runner) probeOnce(ctx context.Context, handlers []Handler) (*pb.AssignedTask, Handler, string, time.Time, error) {
 	for range handlers {
 		if err := ctx.Err(); err != nil {
-			return nil, Handler{}, time.Time{}, err
+			return nil, Handler{}, "", time.Time{}, err
 		}
 		h := handlers[r.next]
 		r.next = (r.next + 1) % len(handlers)
+		instID := r.currentInstanceID()
 		start := time.Now()
 		call, cancel := context.WithTimeout(ctx, lossTimeout)
-		reply, err := r.client.PullTask(call, &pb.PullTaskRequest{InstanceId: instanceID, TaskType: h.TaskType, TaskVersion: h.TaskVersion})
+		reply, err := r.client.PullTask(call, &pb.PullTaskRequest{InstanceId: instID, TaskType: h.TaskType, TaskVersion: h.TaskVersion})
 		cancel()
 		if err != nil && !transient(err) {
-			return nil, Handler{}, time.Time{}, fmt.Errorf("pull %s: %w", h.TaskType, err)
+			return nil, Handler{}, "", time.Time{}, fmt.Errorf("pull %s: %w", h.TaskType, err)
 		}
 		if err == nil && reply.GetTask() != nil {
-			return reply.GetTask(), h, start, nil
+			return reply.GetTask(), h, instID, start, nil
 		}
 	}
-	return nil, Handler{}, time.Time{}, nil
+	return nil, Handler{}, "", time.Time{}, nil
 }
 
 const (
@@ -165,56 +178,43 @@ func remainingDurationNanos(remainingMs int64) int64 {
 	return remainingMs * 1000000
 }
 
-func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, start time.Time) error {
+func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, instID string, start time.Time) error {
 	if task.GetExecutionId() == "" || task.GetWorkflowId() == "" || task.GetStepName() == "" {
 		return errors.New("scheduler returned task without workflow, step or execution ID")
 	}
 	deadline := start.Add(time.Duration(remainingDurationNanos(task.GetWorkflowRemainingMs())))
-	reportCtx, revoke := context.WithDeadline(ctx, deadline)
-	defer revoke()
-	workCtx, stopWork := context.WithCancel(reportCtx)
-	defer stopWork()
-	e := &execution{reportCtx: reportCtx, revoke: revoke, leaseEnds: start.Add(lossTimeout)}
+	execCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	e := &execution{ctx: execCtx, cancel: cancel, leaseEnds: start.Add(localLossTimeout)}
 	id := task.GetExecutionId()
 	r.mu.Lock()
 	now := time.Now()
-	if !e.canReport(now) || !now.Before(e.leaseEnds) {
+	if instID != r.instanceID || execCtx.Err() != nil || !now.Before(e.leaseEnds) {
 		r.mu.Unlock()
 		return nil
 	}
-	e.timer = time.AfterFunc(time.Until(e.leaseEnds), func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		// A renewal may have moved the deadline while this callback waited.
-		if !time.Now().Before(e.leaseEnds) {
-			stopWork()
-		}
-	})
 	r.active[id] = e
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
-		defer r.mu.Unlock()
-		e.timer.Stop()
-		delete(r.active, id)
+		if r.active[id] == e {
+			delete(r.active, id)
+		}
+		r.mu.Unlock()
 	}()
 
-	result := &pb.CompleteRequest{InstanceId: instanceID, WorkflowId: task.GetWorkflowId(), StepName: task.GetStepName(), ExecutionId: id}
-	output, err := h.Execute(workCtx, task)
-	r.mu.Lock()
-	if !time.Now().Before(e.leaseEnds) {
-		// The handler stopped without a result sent in time. An idle slot may
-		// still be keeping the instance online, so this grant needs a result.
-		err = errors.New("worker heartbeat confirmation expired")
+	result := &pb.CompleteRequest{InstanceId: instID, WorkflowId: task.GetWorkflowId(), StepName: task.GetStepName(), ExecutionId: id}
+	output, err := h.Execute(execCtx, task)
+	if execCtx.Err() != nil {
+		return nil
 	}
-	r.mu.Unlock()
 	if err != nil {
 		result.Status, result.ErrorMessage = pb.CompletionStatus_COMPLETION_STATUS_FAILED, err.Error()
 	} else {
 		result.Status, result.Output = pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED, output
 	}
-	for e.canReport(time.Now()) {
-		call, finish := context.WithTimeout(reportCtx, heartbeatInterval)
+	for execCtx.Err() == nil {
+		call, finish := context.WithTimeout(execCtx, heartbeatInterval)
 		_, err := r.client.ReportResult(call, result)
 		finish()
 		switch status.Code(err) {
@@ -227,16 +227,32 @@ func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, 
 		if !transient(err) {
 			return fmt.Errorf("report result for %s: %w", id, err)
 		}
-		pause(reportCtx, heartbeatInterval)
+		pause(execCtx, heartbeatInterval)
 	}
 	return nil
 }
 
-// Local heartbeat loss stops the handler. Its result can still be settled
-// until the workflow deadline or an explicit revocation.
-func (e *execution) canReport(now time.Time) bool {
-	deadline, _ := e.reportCtx.Deadline()
-	return e.reportCtx.Err() == nil && now.Before(deadline)
+// expireOrRotateLocked rotates the worker session to a fresh instance ID whenever
+// any active execution hits its local heartbeat-loss deadline. Leaving the old
+// instance ID permanently silent guarantees the scheduler reclaims all old RUNNING
+// tasks after 20s even if network connectivity returns inside [19s, 20s) or an
+// ambiguous Heartbeat RPC was accepted by the server just before client timeout.
+func (r *runner) expireOrRotateLocked(now time.Time) error {
+	for _, e := range r.active {
+		if e.ctx.Err() == nil && !now.Before(e.leaseEnds) {
+			nextID, err := newInstanceID(r.host)
+			if err != nil {
+				return err
+			}
+			for _, act := range r.active {
+				act.cancel()
+			}
+			clear(r.active)
+			r.instanceID = nextID
+			return nil
+		}
+	}
+	return nil
 }
 
 func (r *runner) heartbeat(ctx context.Context) error {
@@ -249,41 +265,55 @@ func (r *runner) heartbeat(ctx context.Context) error {
 		case <-ticker.C:
 		}
 		r.mu.Lock()
-		now := time.Now()
+		if err := r.expireOrRotateLocked(time.Now()); err != nil {
+			r.mu.Unlock()
+			return fmt.Errorf("rotate worker instance ID: %w", err)
+		}
+		instID := r.instanceID
 		ids := make([]string, 0, len(r.active))
 		for id, e := range r.active {
-			if e.canReport(now) {
+			if e.ctx.Err() == nil {
 				ids = append(ids, id)
 			}
 		}
 		r.mu.Unlock()
 		start := time.Now()
 		call, cancel := context.WithTimeout(ctx, heartbeatInterval)
-		reply, err := r.client.Heartbeat(call, &pb.HeartbeatRequest{InstanceId: instanceID, ActiveExecutionIds: ids})
+		reply, err := r.client.Heartbeat(call, &pb.HeartbeatRequest{InstanceId: instID, ActiveExecutionIds: ids})
 		cancel()
 		if err != nil {
 			if !transient(err) {
 				return fmt.Errorf("worker heartbeat: %w", err)
 			}
+			r.mu.Lock()
+			rotErr := r.expireOrRotateLocked(time.Now())
+			r.mu.Unlock()
+			if rotErr != nil {
+				return fmt.Errorf("rotate worker instance ID: %w", rotErr)
+			}
 			continue
 		}
 		r.mu.Lock()
-		now = time.Now()
+		now := time.Now()
+		newLease := start.Add(localLossTimeout)
 		for _, id := range ids {
 			e := r.active[id]
-			if e == nil || !e.canReport(now) {
+			if e == nil || e.ctx.Err() != nil {
 				continue
 			}
 			if slices.Contains(reply.GetCancelExecutionIds(), id) {
-				e.revoke()
+				e.cancel()
 				continue
 			}
-			if now.Before(e.leaseEnds) {
-				e.leaseEnds = start.Add(lossTimeout)
-				e.timer.Reset(time.Until(e.leaseEnds))
-			}
+			// Scheduler explicitly confirmed this execution on instID; renew its
+			// lease even if the reply arrived just past the previous leaseEnds.
+			e.leaseEnds = newLease
 		}
+		rotErr := r.expireOrRotateLocked(now)
 		r.mu.Unlock()
+		if rotErr != nil {
+			return fmt.Errorf("rotate worker instance ID: %w", rotErr)
+		}
 	}
 }
 

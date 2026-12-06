@@ -34,10 +34,11 @@ const (
 		)`
 )
 
-// ClaimTask registers worker activity, reserves one workflow slot, and commits
-// WAITING with a finite first-report deadline before returning the assignment.
-func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string, receivedAt time.Time) (*workerpb.AssignedTask, error) {
-	assigned, releaseNeeded, err := s.claimTask(ctx, req, executionID, receivedAt)
+// ClaimTask reserves one workflow slot, attaches workflow input and direct
+// dependency outcomes, and commits WAITING with a finite first-report deadline
+// before returning the assignment. Worker liveness is recorded only by Heartbeat.
+func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, error) {
+	assigned, releaseNeeded, err := s.claimTask(ctx, req, executionID)
 	if err != nil {
 		if releaseNeeded {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -49,13 +50,12 @@ func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest,
 	return assigned, nil
 }
 
-func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string, receivedAt time.Time) (*workerpb.AssignedTask, bool, error) {
+func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, bool, error) {
 	conn, err := s.DB.Acquire(ctx)
 	if err != nil {
 		return nil, false, err
 	}
 	defer conn.Release()
-	receivedAgeUS := elapsedMicros(receivedAt)
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return nil, false, err
@@ -68,13 +68,10 @@ func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest,
 			cancel()
 		}
 	}()
-	if err := observeWorker(ctx, tx, req.InstanceId, receivedAgeUS, nil); err != nil {
-		return nil, false, err
-	}
 	var wid string
 	err = tx.QueryRow(ctx, claimWorkflowSQL, req.TaskType, req.TaskVersion).Scan(&wid)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, tx.Commit(ctx)
+		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err

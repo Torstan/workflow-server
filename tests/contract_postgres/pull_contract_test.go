@@ -56,6 +56,12 @@ func TestPullExclusiveAndShortResult(t *testing.T) {
 	if w, err := endpoints[0].Pull(ctx, "idle", "enrich", 2); err != nil || w != nil {
 		t.Fatalf("version mismatch returned %+v, %v", w, err)
 	}
+	if seen, online, err := endpoints[1].WorkerStatus(ctx, "idle"); err != nil || online || !seen.IsZero() {
+		t.Fatalf("empty pull unexpectedly registered idle worker: seen=%v online=%t err=%v", seen, online, err)
+	}
+	if lost, err := endpoints[0].Heartbeat(ctx, "idle"); err != nil || len(lost) != 0 {
+		t.Fatalf("idle heartbeat: cancelled %v, err %v", lost, err)
+	}
 	eventually(t, func() bool {
 		seen, online, err := endpoints[1].WorkerStatus(ctx, "idle")
 		return err == nil && online && !seen.IsZero()

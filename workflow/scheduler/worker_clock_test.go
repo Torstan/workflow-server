@@ -112,7 +112,7 @@ func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
 	}
 }
 
-func TestPullTaskLockWaitDoesNotShiftWorkerHeartbeatAndCommitsWaiting(t *testing.T) {
+func TestPullTaskDoesNotBlockOnWorkerSessionLockAndCommitsWaiting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	schedPool, adminPool := newSchedulerTestPools(t, 4)
@@ -120,9 +120,13 @@ func TestPullTaskLockWaitDoesNotShiftWorkerHeartbeatAndCommitsWaiting(t *testing
 	sched := NewPostgres(schedPool)
 	client := startTestWorkerRPC(t, sched)
 
-	// Register worker_session row so we can lock it while PullTask is in flight.
+	// Register worker_session row and capture its heartbeat timestamp before locking it.
 	if _, err := client.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "w-lock"}); err != nil {
 		t.Fatal(err)
+	}
+	beforePullSeen, _, err := sched.GetWorkerStatus(ctx, "w-lock")
+	if err != nil || beforePullSeen.IsZero() {
+		t.Fatalf("initial worker status = (%v, %v), want non-zero", beforePullSeen, err)
 	}
 	id, err := sched.Create(ctx, CreateCommand{
 		Type: "clock-wait", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
@@ -145,37 +149,20 @@ func TestPullTaskLockWaitDoesNotShiftWorkerHeartbeatAndCommitsWaiting(t *testing
 		t.Fatal(err)
 	}
 
-	type pullRes struct {
-		resp *pb.PullTaskResponse
-		err  error
-	}
-	done := make(chan pullRes, 1)
-	go func() {
-		resp, err := client.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "w-lock", TaskType: "work", TaskVersion: 1})
-		done <- pullRes{resp, err}
-	}()
-
-	// Hold the worker_session lock for 200ms while PullTask waits, then capture DB time before releasing.
-	time.Sleep(200 * time.Millisecond)
-	var afterLockWait time.Time
-	if err := adminPool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&afterLockWait); err != nil {
-		t.Fatal(err)
+	// PullTask must not touch worker_session: it must complete while the row lock is held.
+	pullCtx, cancelPull := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelPull()
+	resp, err := client.PullTask(pullCtx, &pb.PullTaskRequest{InstanceId: "w-lock", TaskType: "work", TaskVersion: 1})
+	if err != nil || resp.GetTask() == nil {
+		t.Fatalf("PullTask while worker_session locked = (%v, %v), want immediate assignment", resp, err)
 	}
 	if err := lockTx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	res := <-done
-	if res.err != nil || res.resp.GetTask() == nil {
-		t.Fatalf("PullTask = (%v, %v), want assigned task", res.resp, res.err)
-	}
-
 	seen, online, err := sched.GetWorkerStatus(ctx, "w-lock")
-	if err != nil || !online || seen.IsZero() {
-		t.Fatalf("worker status = (%v, %t, %v), want online", seen, online, err)
-	}
-	if seen.After(afterLockWait) {
-		t.Fatalf("worker_session last_heartbeat_at = %v shifted past lock-wait checkpoint %v", seen, afterLockWait)
+	if err != nil || !online || !seen.Equal(beforePullSeen) {
+		t.Fatalf("worker status after PullTask = (%v, %t, %v), want unchanged %v", seen, online, err, beforePullSeen)
 	}
 
 	// WAITING must already be committed synchronously when PullTask returns (without draining the server).

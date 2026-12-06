@@ -384,7 +384,7 @@
       <tbody>
         <tr><td><code>workflow</code></td><td>输入、终态、结果、fallback、总期限和工作流并发计数。</td></tr>
         <tr><td><code>task</code></td><td>业务定义、汇聚策略（<code>join_policy</code>）、当前状态与 Unix 微秒、当前执行 ID、领取者、首报截止、已确认尝试数与结果。</td></tr>
-        <tr><td><code>worker_session</code></td><td>每个活跃进程一行，保存最后一次有效 Pull 或 Heartbeat 的接收时间；离线超过 24 小时且无 <code>RUNNING</code> 任务后由维护循环清理。</td></tr>
+        <tr><td><code>worker_session</code></td><td>每个活跃进程一行，由 <code>Heartbeat</code> 唯一写入最后一次有效心跳接收时间；离线超过 24 小时且无 <code>RUNNING</code> 任务后由维护循环清理。</td></tr>
         <tr><td><code>task_dependency</code></td><td>工作流内部的依赖边，供调度推进读取。</td></tr>
       </tbody>
     </table>
@@ -401,7 +401,7 @@
       <g class="node"><rect x="25" y="34" width="153" height="242" rx="4"/>
         <text class="node-title" x="42" y="69">Worker</text><text class="sub" x="42" y="105">空闲槽位</text><text class="sub" x="42" y="162">心跳协程</text><text class="sub" x="42" y="224">业务 handler</text></g>
       <g class="node core"><rect x="604" y="34" width="159" height="242" rx="4"/>
-        <text class="node-title" x="620" y="69">Scheduler</text><text class="sub" x="620" y="105">同步领取与记活</text><text class="sub" x="620" y="162">判活与首报</text><text class="sub" x="620" y="224">校验并结算</text></g>
+        <text class="node-title" x="620" y="69">Scheduler</text><text class="sub" x="620" y="105">同步独占领取</text><text class="sub" x="620" y="162">唯一记活与首报</text><text class="sub" x="620" y="224">校验并结算</text></g>
       <g class="node"><rect x="947" y="34" width="125" height="242" rx="4"/>
         <text class="node-title" x="959" y="69">PostgreSQL</text><text class="sub" x="959" y="105">workflow</text><text class="sub" x="959" y="162">worker_session</text><text class="sub" x="959" y="224">task</text></g>
       <path class="edge main" d="M178 110 H603"/><path class="edge main" d="M178 167 H603"/><path class="edge main" d="M178 229 H603"/>
@@ -409,12 +409,12 @@
       <text class="edge-label mono" x="390" y="157" text-anchor="middle">/workflow.worker.WorkerScheduler/Heartbeat</text>
       <text class="edge-label mono" x="390" y="219" text-anchor="middle">/workflow.worker.WorkerScheduler/ReportResult</text>
       <path class="edge" d="M763 110 H946"/><path class="edge" d="M763 167 H946"/><path class="edge" d="M763 229 H946"/>
-      <text class="edge-label" x="855" y="100" text-anchor="middle">记活、占名额写 WAITING</text><text class="edge-label" x="855" y="157" text-anchor="middle">更新实例、确认执行</text><text class="edge-label" x="855" y="219" text-anchor="middle">写回执、释放名额</text>
+      <text class="edge-label" x="855" y="100" text-anchor="middle">占名额写 WAITING</text><text class="edge-label" x="855" y="157" text-anchor="middle">唯一记活、确认执行</text><text class="edge-label" x="855" y="219" text-anchor="middle">写回执、释放名额</text>
     </svg></div>
     <figcaption>未首报的任务单独计时，已确认的任务共用实例心跳。两种回收门槛均为 20 秒。全局回收由维护循环触发，接管还需下一次匹配的 Pull。新领取生成新执行 ID，迟到的旧心跳收到定向取消。</figcaption>
   </figure>
-  <p><code>PullTask</code> 先登记实例活性，再预留步骤、读取前置依赖并在返回前同步提交 <code>WAITING</code> 与 20 秒首报期限（时间均以 PostgreSQL 数据库时钟为准），若批量写失败则立即释放未发预留。Worker 空闲槽位共享单探测令牌抑制空轮询放大。本地心跳回执超时会停止 handler 并保留待结算的执行。已发送的结果原样重报，直到获得确定答复或工作流到期。若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
-  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 入口</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交">同步领取决策 D023</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
+  <p><code>PullTask</code> 不写 <code>worker_session</code>（空拉纯只读），仅预留步骤、读取前置依赖并在返回前同步提交 <code>WAITING</code> 与 20 秒首报期限（时间均以 PostgreSQL 数据库时钟为准），若批量写失败则立即释放未发预留。<code>Heartbeat</code> 是 <code>worker_session</code> 实例活性的唯一写入口；Worker 空闲槽位共享单探测令牌抑制空轮询放大，心跳协程单协程巡检在途执行（本地 19 秒失联阈值），撤销或工作流到期时取消对应单层 <code>execCtx</code>，连续失联触及本地阈值时取消当前会话全部在途执行并轮换新 <code>instance_id</code>（使旧会话静默交由服务端 20 秒回收）。短时抖动或心跳正常期间，已产出的结果原样重报直到获得确定答复；若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
+  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 入口</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交">同步领取决策 D023</a><a href="DECISIONS.md#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消">单写续活决策 D025</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
 </section>
 
 <section id="sources" tabindex="-1">

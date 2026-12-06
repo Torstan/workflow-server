@@ -142,7 +142,7 @@ func TestPruneExpiredWorkerSessionsAndConcurrentReturningWorker(t *testing.T) {
 		if err := s.PromoteDependencies(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-" + wid, TaskVersion: 1}, execID, time.Now()); err != nil || assigned == nil {
+		if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-" + wid, TaskVersion: 1}, execID); err != nil || assigned == nil {
 			t.Fatalf("ClaimTask: %v, %v", assigned, err)
 		}
 		if _, err := s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: owner, ActiveExecutionIds: []string{execID}}, time.Now()); err != nil {
@@ -180,7 +180,7 @@ func TestPruneExpiredWorkerSessionsAndConcurrentReturningWorker(t *testing.T) {
 		wg.Add(4)
 		go func() {
 			defer wg.Done()
-			_, errs[0] = s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "unmatched", TaskVersion: 1}, "unused-exec", time.Now())
+			_, errs[0] = s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "unmatched", TaskVersion: 1}, "unused-exec")
 		}()
 		go func() { defer wg.Done(); errs[1] = s.PruneExpiredWorkerSessions(ctx, 24*time.Hour) }()
 		go func() { defer wg.Done(); errs[2] = s.ReclaimExpiredTasks(ctx) }()

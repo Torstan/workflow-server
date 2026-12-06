@@ -24,16 +24,18 @@ import (
 )
 
 type peer struct {
-	offers           chan *pb.AssignedTask
-	heartbeats       chan []string
-	reports          chan *pb.CompleteRequest
-	ack              atomic.Bool
-	heartbeatFailure atomic.Bool
-	revokeID         atomic.Pointer[string]
-	conflictID       atomic.Pointer[string]
-	lastEmptyPull    atomic.Int64
-	pullCount        atomic.Int32
-	acceptAllTypes   bool
+	offers            chan *pb.AssignedTask
+	heartbeats        chan []string
+	reports           chan *pb.CompleteRequest
+	ack               atomic.Bool
+	heartbeatFailure  atomic.Bool
+	heartbeatDelayNs  atomic.Int64
+	lastHeartbeatInst atomic.Pointer[string]
+	revokeID          atomic.Pointer[string]
+	conflictID        atomic.Pointer[string]
+	lastEmptyPull     atomic.Int64
+	pullCount         atomic.Int32
+	acceptAllTypes    bool
 }
 
 func (p *peer) PullTask(_ context.Context, req *pb.PullTaskRequest, _ ...grpc.CallOption) (*pb.PullTaskResponse, error) {
@@ -54,6 +56,15 @@ func (p *peer) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest, _ ...grp
 	if p.heartbeatFailure.Load() {
 		return nil, status.Error(codes.Unavailable, "scheduler unreachable")
 	}
+	if delay := time.Duration(p.heartbeatDelayNs.Load()); delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	inst := req.GetInstanceId()
+	p.lastHeartbeatInst.Store(&inst)
 	select {
 	case p.heartbeats <- slices.Clone(req.GetActiveExecutionIds()):
 	case <-ctx.Done():
@@ -268,27 +279,32 @@ func TestWorkerReleasesSlotOnConflictAndRevocationDuringReportRetry(t *testing.T
 	}
 }
 
-func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
+func TestWorkerCancelsAndReleasesSlotsOnHeartbeatLoss(t *testing.T) {
 	t.Parallel()
 	p := newPeer()
 	p.offers <- offer("running", time.Minute)
 	p.offers <- offer("finished", time.Minute)
 	finish, stopped := make(chan struct{}), make(chan struct{}, 1)
 	ctx := run(t, p, 3, func(ctx context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
-		if task.GetExecutionId() == "running" {
+		switch task.GetExecutionId() {
+		case "running":
 			<-ctx.Done()
 			stopped <- struct{}{}
 			return anypb.New(wrapperspb.String("too late"))
-		}
-		select {
-		case <-finish:
-			return anypb.New(wrapperspb.String("finished"))
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case "finished":
+			select {
+			case <-finish:
+				return anypb.New(wrapperspb.String("finished"))
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		default:
+			return anypb.New(wrapperspb.String(task.GetExecutionId()))
 		}
 	})
 	for len(receive(t, ctx, p.heartbeats)) != 2 {
 	}
+	oldInst := *p.lastHeartbeatInst.Load()
 	outage := time.Now()
 	p.heartbeatFailure.Store(true)
 	close(finish)
@@ -298,28 +314,115 @@ func TestWorkerSettlesPendingResultsWhenHeartbeatsRecover(t *testing.T) {
 	}
 	receive(t, ctx, stopped)
 	if last := time.Unix(0, p.lastEmptyPull.Load()); !last.After(outage) || time.Since(last) >= 20*time.Second {
-		t.Fatalf("idle slot did not keep worker online: last empty Pull at %v", last)
+		t.Fatalf("expected idle slot to continue empty pulls during heartbeat outage: last=%v", last)
 	}
+	// Once local heartbeat loss expires, the worker must cancel both executions,
+	// rotate to a fresh session instance ID so the old session stays silent, and
+	// release slots without sending fabricated FAILED reports.
 	p.heartbeatFailure.Store(false)
-	snapshot := receive(t, ctx, p.heartbeats)
-	slices.Sort(snapshot)
-	if !slices.Equal(snapshot, []string{"finished", "running"}) {
-		t.Fatalf("outstanding results missing from recovered heartbeat: %v", snapshot)
+	for {
+		if active := receive(t, ctx, p.heartbeats); len(active) == 0 {
+			break
+		}
 	}
-	for range len(p.reports) {
-		<-p.reports
+	newInst := *p.lastHeartbeatInst.Load()
+	if newInst == "" || newInst == oldInst {
+		t.Fatalf("worker did not rotate session instance ID after heartbeat loss: old=%q new=%q", oldInst, newInst)
 	}
 	p.ack.Store(true)
-	accepted := map[string]*pb.CompleteRequest{}
-	for len(accepted) < 2 {
+	p.offers <- offer("after-recovery", time.Minute)
+	for {
 		req := receive(t, ctx, p.reports)
-		accepted[req.GetExecutionId()] = req
+		if req.GetExecutionId() == "running" {
+			t.Fatalf("execution stopped after heartbeat loss must not report result: %v", req)
+		}
+		if req.GetExecutionId() == "after-recovery" {
+			if req.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED || req.GetInstanceId() != newInst {
+				t.Fatalf("recovered worker report = %v, want after-recovery SUCCEEDED on %q", req, newInst)
+			}
+			break
+		}
 	}
-	if !proto.Equal(accepted["finished"], original) {
-		t.Fatalf("changed previously sent result: %v", accepted["finished"])
+}
+
+func TestWorkerRenewsOnSlowHeartbeatReplyCrossingPreviousLease(t *testing.T) {
+	t.Parallel()
+	p := newPeer()
+	doneExec := make(chan struct{})
+	started := make(chan struct{}, 1)
+	cancelled := atomic.Bool{}
+	ctx := run(t, p, 1, func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+		started <- struct{}{}
+		select {
+		case <-doneExec:
+			return anypb.New(wrapperspb.String("slow-hb-ok"))
+		case <-ctx.Done():
+			cancelled.Store(true)
+			return nil, ctx.Err()
+		}
+	})
+	// Wait for one initial idle heartbeat (ticks at t=1s, 2s, ...), then fail
+	// heartbeats and offer the task ~400ms after the tick so leaseEnds = t + 19.4s.
+	// At the +19s tick (t + 19.0s < leaseEnds), allow the heartbeat through with a
+	// 700ms delay so the reply arrives at t + 19.7s (past previous leaseEnds).
+	receive(t, ctx, p.heartbeats)
+	oldInst := *p.lastHeartbeatInst.Load()
+	p.heartbeatFailure.Store(true)
+	time.Sleep(400 * time.Millisecond)
+	p.offers <- offer("slow-hb", time.Minute)
+	receive(t, ctx, started)
+
+	time.Sleep(18100 * time.Millisecond)
+	p.heartbeatDelayNs.Store(int64(700 * time.Millisecond))
+	p.heartbeatFailure.Store(false)
+	for {
+		if active := receive(t, ctx, p.heartbeats); len(active) == 1 && active[0] == "slow-hb" {
+			break
+		}
 	}
-	if req := accepted["running"]; req.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_FAILED || req.GetOutput() != nil {
-		t.Fatalf("execution stopped after heartbeat loss must report failure: %v", req)
+	p.heartbeatDelayNs.Store(0)
+	if cancelled.Load() {
+		t.Fatal("slow confirmed heartbeat reply unexpectedly cancelled execution")
+	}
+	if curInst := *p.lastHeartbeatInst.Load(); curInst != oldInst {
+		t.Fatalf("slow confirmed heartbeat reply rotated session: old=%q cur=%q", oldInst, curInst)
+	}
+	p.ack.Store(true)
+	close(doneExec)
+	if req := receive(t, ctx, p.reports); req.GetExecutionId() != "slow-hb" || req.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
+		t.Fatalf("slow-hb report = %v, want SUCCEEDED", req)
+	}
+}
+
+func TestWorkerRetriesResultAcrossBriefHeartbeatOutage(t *testing.T) {
+	t.Parallel()
+	p := newPeer()
+	p.offers <- offer("brief", time.Minute)
+	finish := make(chan struct{})
+	ctx := run(t, p, 1, func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+		select {
+		case <-finish:
+			return anypb.New(wrapperspb.String("brief-ok"))
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	for len(receive(t, ctx, p.heartbeats)) != 1 {
+	}
+	p.heartbeatFailure.Store(true)
+	close(finish)
+	original := receive(t, ctx, p.reports)
+	if original.GetExecutionId() != "brief" || original.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
+		t.Fatalf("unexpected original result: %v", original)
+	}
+	time.Sleep(2 * time.Second)
+	p.heartbeatFailure.Store(false)
+	p.ack.Store(true)
+	for {
+		retry := receive(t, ctx, p.reports)
+		if proto.Equal(retry, original) {
+			break
+		}
 	}
 	for len(receive(t, ctx, p.heartbeats)) != 0 {
 	}

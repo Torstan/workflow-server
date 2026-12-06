@@ -30,11 +30,10 @@ func NewWorkerServer(s *Scheduler, opts ...grpc.ServerOption) *grpc.Server {
 }
 
 func (s *workerService) PullTask(ctx context.Context, req *pb.PullTaskRequest) (*pb.PullTaskResponse, error) {
-	receivedAt := time.Now()
 	if req.GetInstanceId() == "" || req.GetTaskType() == "" || req.GetTaskVersion() <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "instance_id, task_type and a positive task_version are required")
 	}
-	task, err := s.repo.ClaimTask(ctx, req, newID(), receivedAt)
+	task, err := s.repo.ClaimTask(ctx, req, newID())
 	if err != nil {
 		return nil, workerRPCError(ctx, err)
 	}
@@ -98,7 +97,7 @@ func workerRPCError(ctx context.Context, err error) error {
 	}
 }
 
-// GetWorkerStatus returns the last accepted request's receive time and current
+// GetWorkerStatus returns the last accepted heartbeat's receive time and current
 // liveness from the shared database. Unknown instances have a zero receive time.
 func (s *Scheduler) GetWorkerStatus(ctx context.Context, instanceID string) (time.Time, bool, error) {
 	return s.repo.GetWorkerStatus(ctx, instanceID)

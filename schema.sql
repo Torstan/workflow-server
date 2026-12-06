@@ -147,9 +147,9 @@ CREATE TABLE IF NOT EXISTS worker_session (
 );
 
 COMMENT ON COLUMN worker_session.instance_id IS
-  'worker 进程的实例 ID，用于查询活跃状态和协调执行续期。接收非空文本，数据库主键保证唯一且不可为 NULL。worker SDK 由主机名、启动时的 Unix 微秒和随机数生成。';
+  'worker 会话的实例 ID，用于查询活跃状态和协调执行续期。接收非空文本，数据库主键保证唯一且不可为 NULL。worker SDK 由主机名、会话创建时的 Unix 微秒和随机数生成，并在本地心跳失联到期时轮换。';
 COMMENT ON COLUMN worker_session.last_heartbeat_at IS
-  '最近一次有效心跳或 Pull 的接收时刻，空 Pull 也计入。必填时间戳，只在接收时刻更晚时更新。满 20 秒未更新时，该实例的已确认执行可被回收。';
+  '最近一次有效 Heartbeat 的接收时刻（Heartbeat 是该列的唯一写入口）。必填时间戳，只在接收时刻更晚时更新。满 20 秒未更新时，该实例的已确认执行可被回收。';
 CREATE INDEX IF NOT EXISTS idx_worker_session_heartbeat ON worker_session(last_heartbeat_at,instance_id);
 
 CREATE INDEX IF NOT EXISTS idx_task_pull ON task(task_type,task_version,workflow_id,priority DESC) WHERE status='READY' AND lease_expires_at IS NULL;

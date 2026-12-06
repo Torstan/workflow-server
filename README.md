@@ -79,21 +79,21 @@ go run ./cmd/demo/async-client
 
 | gRPC 方法 | 一次调用的作用 |
 | --- | --- |
-| `/workflow.worker.WorkerScheduler/PullTask` | 携带进程实例 ID、任务类型和版本。返回工作流原始输入、直接前置步骤的终态结果映射（`dependencies`）和剩余工作流时间，成功的空响应也登记实例活动。 |
-| `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID，包括等待结果回执的任务。调度器只返回该批中应取消的 ID。 |
+| `/workflow.worker.WorkerScheduler/PullTask` | 携带进程实例 ID、任务类型和版本。返回工作流原始输入、直接前置步骤的终态结果映射（`dependencies`）和剩余工作流时间；空响应为纯只读，不写入 `worker_session`。 |
+| `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID（含空列表及等待结果回执的任务），是 `worker_session` 实例活性的唯一写入口。调度器只返回该批中应取消的 ID。 |
 | `/workflow.worker.WorkerScheduler/ReportResult` | 提交本轮成功输出或失败原因。回执丢失可重报同一内容，下一次授予后旧执行失效。 |
 
 创建工作流时要求至少包含一个步骤，每个步骤的业务类型非空且版本在 1 至 2147483647 之间（与 worker 的 `PullTask` 一致），同时工作流版本/优先级、步骤优先级、`max_concurrency` 与 `max_attempts` 均落在 PostgreSQL `int32` 合法范围内。任一字段越界或为空，创建会返回错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。工作流期限、心跳判活和状态时间戳统一以 PostgreSQL `clock_timestamp()` 为单一时钟源，嵌入运行维护循环时需同时配置正的 `PollInterval` 与 `ClaimBatch`。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [时钟与边界决策 D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [形式化验证边界 D021](DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷)
 
-首次领取先在数据库同步登记实例活性、独占任务和工作流名额，并在返回响应前同步写入 `WAITING` 与 20 秒首报期限。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。[同步领取决策 D023](DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交)
+首次领取独占任务和工作流名额，并在返回响应前同步写入 `WAITING` 与 20 秒首报期限（不写入 `worker_session`）。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。[同步领取决策 D023](DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) · [单写续活决策 D025](DECISIONS.md#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消)
 
-领取后满 20 秒仍未收到首报，该执行可回收且次数不变，即使节点仍为其他任务发送心跳。已确认的执行按实例判活，距最后一次有效 Pull 或 Heartbeat 的接收时间满 20 秒后可回收。实例在失联后恢复时，Scheduler 先处理该实例已到期的执行，再更新实例活动时间。步骤业务失败或执行被回收后，有剩余次数就重新就绪。用尽次数则在同一事务让工作流失败并取消其他未完成步骤。
+领取后满 20 秒仍未收到首报，该执行可回收且次数不变，即使节点仍为其他任务发送心跳。已确认的执行按实例判活，距最后一次有效 `Heartbeat` 接收时间满 20 秒后可回收。实例在失联后恢复时，Scheduler 在首条 `Heartbeat` 中先回收该实例已到期的 `RUNNING` 执行，再更新实例活动时间。步骤业务失败或执行被回收后，有剩余次数就重新就绪。用尽次数则在同一事务让工作流失败并取消其他未完成步骤。
 
 如果可重试失败已被接受、步骤尚未再次领取，取消工作流、工作流到期或其他步骤最终失败都会保留这次回执。原 worker 向任一 Scheduler 原样重报会得到 `OK`，更换失败文本或改报成功会得到 `AlreadyExists`。步骤详情仍显示关闭原因。关闭时尚未被接受的执行结果返回 `FailedPrecondition`。
 
 全局回收由 Scheduler 的维护循环执行，后端默认每秒运行一轮。每个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。通过全局回收接管时，到达 20 秒门槛后，还需等待维护循环处理和下一次匹配的 Pull。[回收决策 D008](DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发)
 
-worker 从头执行重试，业务 handler 应响应 context 取消。连续 20 秒未收到覆盖该执行的心跳确认时，本地停止 handler。若任务仍归该实例，worker 会结算此次中断，已发送的结果继续原样重报。明确撤销或工作流到期后结束跟踪。涉及外部写入时按稳定的工作流 ID、步骤名和业务操作标识去重。任意 Scheduler 的 `GetWorkerStatus` 可以查询空闲和忙碌实例的最后接收时间及在线状态；维护循环定期清理离线超过 24 小时且无 `RUNNING` 任务的 `worker_session` 行（清理后查询返回未知离线状态）。实例 ID 包含主机名、进程启动 Unix 微秒和随机数。[协议](proto/workflow/worker/worker.proto) · [worker SDK](workflow/worker) · [D006](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤)
+worker 从头执行重试，业务 handler 应响应 context 取消。心跳协程以单协程巡检在途执行，收到服务端明确撤销或工作流到期时取消对应执行的 `execCtx` 并释放槽位；连续 `19` 秒未收到覆盖在途执行的心跳确认时，取消当前会话全部在途执行并轮换生成新 `instance_id`（旧会话彻底静默，确保服务端按 20 秒门槛回收旧 `RUNNING` 执行，新会话立即恢复拉取）。心跳正常或短时抖动（`< 19` 秒）期间，已产出的结果继续原样重报直到收到确定回执。涉及外部写入时按稳定的工作流 ID、步骤名和业务操作标识去重。任意 Scheduler 的 `GetWorkerStatus` 可以查询空闲和忙碌会话最后一次 `Heartbeat` 的接收时间及在线状态；维护循环定期清理离线超过 24 小时且无 `RUNNING` 任务的 `worker_session` 行（清理后查询返回未知离线状态）。实例 ID 包含主机名、会话创建 Unix 微秒和随机数。[协议](proto/workflow/worker/worker.proto) · [worker SDK](workflow/worker) · [D006](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤) · [D025](DECISIONS.md#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消)
 
 ## 工作流状态
 

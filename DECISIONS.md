@@ -80,6 +80,7 @@ worker 的业务执行和结果回执各有明确的结束条件。失去心跳�
 Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连接使用双向-tls)。
 2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将心跳与创建期限统一为 PostgreSQL `clock_timestamp()` 单一权威时钟源。
 2026-12-06 修订，[D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 将 `WAITING` 状态与 `worker_session` 活性登记由 `*stats.End` 异步 `FinishPull` 改为在 `ClaimTask` 内同步提交，部分替代本决策中发送入队后记录 `WAITING` 与未发立即释放的传输边界契约。
+2026-12-06 修订，[D025](#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消) 移除 `PullTask` 对 `worker_session` 的活性写入并将 Worker SDK 简化为单层 `execCtx` 与 `heartbeat` 单协程巡检，部分替代本决策中“成功 Pull 也登记实例在线”与“心跳失联后仍保留待结算执行上报中断”的契约。
 
 **2026-12-03 补充，已实施。** 旧版在关闭工作流时会清除已接受的可重试失败回执。关闭事务现在保留该轮执行 ID、实例和失败原文，用可空的 `task.receipt_error_message` 区分原文与步骤详情的关闭原因。空字符串也是有效原文。仍在执行的步骤撤销授予。新领取继续覆盖旧轮回执。数据库先加列，所有重报接收端支持读取原文后再启用新的关闭写入。已被旧版清除的回执无法回填。[升级和回退顺序](README.md#升级失败回执存储)
 
@@ -104,6 +105,8 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 保留 Pull 同步回收可以由请求推动接管，但空轮询会放大全局数据库工作。若积压下的接管延迟超出部署要求，先测量维护吞吐和锁等待，再评估回收批次或周期。回退只需恢复同步触发点。[维护循环](workflow/scheduler/runtime/engine.go) · [领取与回收](workflow/scheduler/internal/store/pull.go)
 
 在 PostgreSQL 18.4 和真实 gRPC 上，旧实现的空 Pull 把无关的过期预留从 WAITING 改为 READY。修复后，恢复维护循环前步骤保持 WAITING。恢复后无需再次 Pull 即可观察到 READY。另用 121 个到期执行验证了默认一秒周期下前 100 项和剩余 21 项分别在两轮维护中恢复。现有双 Scheduler 契约和全量 race 测试通过。独立复核 `/root/contracts` 通过，覆盖回收触发点和测试资源清理。[回归用例](tests/contract_postgres/pull_send_contract_test.go)
+
+2026-12-06 修订，[D025](#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消) 移除 `PullTask` 中的 `worker_session` 写入，空 Pull 变为纯只读查询，失联实例恢复前的旧执行回收统一由 `Heartbeat` 触发。
 
 ## D009 业务方按工作流 ID 查询状态和结果
 
@@ -235,7 +238,7 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 - **回调有界并发、指数退避淘汰与入口边界**：在保留 [D004](#d004-业务层按终态投递最终结果) 与 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知) 内存登记语义的前提下，`Service.Submit` 校验 HTTP 回调地址合法性；`CompletionWatcher` 每轮将全部到期且未在途的工作流入队，由跨 tick 共享的有界 worker 池（默认最大并发 `8`）投递消除队头阻塞与活跃任务饿死，对 `ErrWorkflowNotFound` 与永久性 HTTP 4xx（非 408/429）立即 `Forget`，对 5xx/网络/408/429/gRPC 失败按基数 `Interval`、上限 `30s` 指数退避并在默认连续 `10` 次失败后放弃并清理；`Notifier` 排空有界 HTTP 响应体复用连接并对 gRPC 连接缓存限制容量（上限 `64`）与关闭后拒绝复用。`Scheduler.Run` 校验 `ClaimBatch > 0`，`Scheduler.Create` 校验非空 `Tasks` 与非空 `TaskDefinition.Type`，Worker SDK 以单探测令牌协调多槽位空闲轮询，`POST /v1/submit` 区分参数错误（400）与存储故障（500），`cmd/app` 在异常退出时返回非零退出码。
 - **P3 边界与长期生命周期补充（2026-12-05）**：`CreateWorkflow` 改为预校验后通过单次 `pgx.Batch` 写入工作流、步骤与依赖边（维持 [D017](#d017-创建事务中按提交图校验依赖环) 错误顺序）；新增 `idx_worker_session_heartbeat(last_heartbeat_at, instance_id)` 并由维护循环每轮以 `LIMIT 100 FOR UPDATE OF s SKIP LOCKED` 清理离线超过 `24h` 且无 `RUNNING` 任务的旧会话，同时将 `observeWorker` 改为单句原子 upsert 加锁防恢复竞态；`Scheduler.Get`/`Detail`/`Cancel` 统一将 `pgx.ErrNoRows` 映射为纯 `ErrWorkflowNotFound`；业务 HTTP 为 `POST /v1/submit` 设置 `4 MiB` 请求体上限（超限返回 `413`），`cmd/app` 为 `http.Server` 配置 `ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`IdleTimeout=60s`。
 - **回退与重审条件**：上述改动均可在上线前通过版本控制回退；若未来要求失败回调永不放弃并跨进程持久重试，或单轮百级以上慢回调场景需要动态扩缩并发，再重新评估持久化回调队列表与独立投递池。
-- **2026-12-06 修订**：[D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 移除异步 `FinishPull`，`WAITING` 时间戳改由 `ClaimTask` 第二阶段直接取 PostgreSQL `clock_timestamp()`，`worker_session` 活性登记合并入 `ClaimTask` 第一阶段（沿用获取连接后计算单调年龄并相对 `now()` 落库的策略）；[D024](#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) 移除本决策中关于回调 URL 校验、`CompletionWatcher` 有界并发退避投递与 `Notifier` 连接缓存的部分（保留其余数据库时钟、领取、索引与入口边界）。
+- **2026-12-06 修订**：[D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 移除异步 `FinishPull`，`WAITING` 时间戳改由 `ClaimTask` 第二阶段直接取 PostgreSQL `clock_timestamp()`，`worker_session` 活性登记合并入 `ClaimTask` 第一阶段（沿用获取连接后计算单调年龄并相对 `now()` 落库的策略）；[D024](#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) 移除本决策中关于回调 URL 校验、`CompletionWatcher` 有界并发退避投递与 `Notifier` 连接缓存的部分（保留其余数据库时钟、领取、索引与入口边界）；[D025](#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消) 进一步移除 `ClaimTask` 中的 `worker_session` 活性登记，仅由 `Heartbeat` 写入实例活性。
 
 ## D021 聚焦高价值纯决策核的 Gobra 验证并修复整数边界缺陷
 
@@ -272,6 +275,8 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 
 新增同步契约回归 `TestPullCommitsWaitingAndWorkerStatusSynchronously` 先红后绿，`tests/e2e` 单工作流 4 并行任务加速用例通过；全仓 `make test`（Docker PG17、`-race`、`-vet=all` 与 0 `ERROR` 日志门禁）及 `make e2e-perf`（`230.4 tasks/s`，handoff `p95=5.137ms`）通过；独立只读审查（`da002319-29dc-40bc-a5d6-a7f1464de2db`）核对并发锁序、错误取消路径、测试契约隔离、文档一致性与改动范围，并确认遗留文档项修复完成。[Worker RPC 入口](workflow/scheduler/worker.go) · [领取与结算事务](workflow/scheduler/internal/store/pull.go) · [同步领取契约](tests/contract_postgres/pull_send_contract_test.go)
 
+2026-12-06 修订，[D025](#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消) 移除 `ClaimTask` 第一阶段的 `worker_session` 活性写入，保留本决策中同步提交 `WAITING` 与移除 `FinishPull` 的全部设计。
+
 ## D024 移除业务层进程内主动回调通知并统一按工作流 ID 查询结果
 
 **已采纳并实施，2026-12-06。** 原业务层（[D004](#d004-业务层按终态投递最终结果)、[D013](#d013-每个业务服务由一个-completionwatcher-投递通知) 及 [D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界)）在 `app.Service` 进程内存中保存待通知回调配置，由 `CompletionWatcher` 轮询 `workflow.Service.GetResult` 后经 `Notifier` 投递 HTTP/gRPC 通知。由于待通知记录仅驻留内存，后端重启、实例替换或故障切换会直接丢失未送达通知，且引入了额外的动态协程池、重试退避状态机、gRPC 连接缓存及已弃用的 `Callback.Report` RPC。
@@ -281,3 +286,15 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 - **替代方案与重审条件**：曾评估将回调任务持久化到 PostgreSQL 独立 outbox 表以支持跨重启投递，但会引入新的持久化表、跨实例投递租约、幂等去重键与死信策略，超出当前需求。在系统尚未上线的前提下直接移除不严谨的内存回调，回退可从 Git 恢复相关 Go 文件与 proto 声明。若未来确需可靠异步推送，须先明确持久化通知存储归属、至少一次投递的幂等契约与失败处置规则后再行设计。
 
 `make proto`、`go vet ./...`、`go build ./...` 与全仓 `make test`（Docker PostgreSQL 17、`-race`、`-vet=all` 与 0 `ERROR` 日志门禁，含跨实例 HTTP 提交/查询回归 `TestE2EBusinessHTTPSubmitAndQuery`）均通过；`architecture.html` 经本地静态服务与浏览器核验 5 项导航、锚点与 SVG 渲染无遮挡；独立只读审查（`31ad7c75-4944-4afb-bc2e-7ef6f84fae2d`）核对代码、proto 生成、测试、文档与 D023 保留边界，已按其反馈修正 `DECISIONS.md` 段落归属及 3 处代码/测试细节并复验通过。[业务服务](business/app/service.go) · [业务 HTTP 路由](business/app/http.go) · [示例轮询客户端](cmd/demo/async-client/main.go) · [Worker 协议](proto/workflow/worker/worker.proto) · [跨实例查询 E2E](tests/e2e/generality_test.go)
+
+## D025 收口 worker_session 为 Heartbeat 唯一写入口并简化 Worker SDK 为单层取消
+
+**已采纳并实施，2026-12-06。** 原 [D006](#d006-worker-通过-grpc-独占领取步骤) 与 [D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 允许 `PullTask`（含空拉）与 `Heartbeat` 同时写入 `worker_session.last_heartbeat_at`。该双写活性通道导致两项高维护成本：(1) 当 `Heartbeat` 失联超 20 秒但空闲槽位仍在空拉 `PullTask` 时，PostgreSQL 仍将实例视为在线而不会回收 `RUNNING` 任务，迫使 Worker SDK 引入双层取消（`workCtx` / `reportCtx`）并在超时后伪造 `FAILED("worker heartbeat confirmation expired")` 持续重试上报；(2) Worker SDK 为每个在途执行挂载异步 `time.AfterFunc` 定时器，与 `heartbeat` 协程在 `r.mu` 下抢锁竞争 `leaseEnds` / `Reset`，同时空 `PullTask` 每次都开启写事务与 `Heartbeat` 竞争 `worker_session` 行锁。
+
+- **服务端收口 `Heartbeat` 为 `worker_session` 唯一写入口**：移除 `store.Postgres.ClaimTask` 中的 `observeWorker` 调用与 `receivedAt` 参数。空 `PullTask` 退化为纯只读查询（零写入、零 `worker_session` 行锁）；非空 `PullTask` 仍同步提交 `status='WAITING'` 与有限 20 秒 `task.lease_expires_at`（首报即结果时 `FinishExecution` 通过 `coalesce(t.lease_expires_at, ...)` 判活，不依赖 `worker_session`）。Worker 进程本就每秒发送 `Heartbeat`（含空列表），空闲与忙碌实例在线状态均由 `Heartbeat` 统一维护；失联超 20 秒回归时，首条 `Heartbeat` 的 `observeWorker` 仍只回收旧的 `status='RUNNING'` 执行，不误伤新领取的 `WAITING` 步骤。
+- **Worker SDK 收敛为单层 `execCtx`、`heartbeat` 单协程巡检与本地到期会话轮换**：移除每任务异步 `time.AfterFunc` 定时器、`workCtx` / `reportCtx` 拆分、`canReport` 与超时伪造 `FAILED` 上报分支。每个在途执行只持有单一 `execCtx`（带工作流总期限）与 `leaseEnds`（本地阈值 `localLossTimeout = lossTimeout - heartbeatInterval = 19s`），`leaseEnds` 的推进与超时判断全部收口在唯一的 `heartbeat` 协程内执行。`Heartbeat` 成功确认且未命中 `CancelExecutionIds` 时直接按 `start + 19s` 续期（不误杀跨过旧 `leaseEnds` 的慢回包）；当任意活跃执行触及本地 `19s` 失联阈值时，在锁内取消当前会话全部在途执行并轮换生成新的 `instance_id`（同时丢弃轮换前在途 `PullTask` 返回的旧会话任务），使旧 `instance_id` 彻底静默，从而在 `[19s, 20s)` 断联恢复与临界超时（Two Generals）场景下均保证服务端 20 秒后可靠回收全部旧 `RUNNING` 任务，新会话可立即拉取新任务；短时抖动（`< 19s`）或 `Heartbeat` 正常而 `ReportResult` 临时失败时，仍保持原样重报原始结果。保留 `r.probe` 单令牌空拉流控。
+- **契约与替代范围**：部分替代 [D006](#d006-worker-通过-grpc-独占领取步骤)、[D008](#d008-全局执行回收由-scheduler-维护循环触发)、[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 与 [D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 中关于 `PullTask` 登记/刷新 `worker_session`、进程永久复用同一 `instance_id` 及 Worker 心跳失联后仍保留待结算执行上报中断的契约；不改变 `.proto` 线协议、`schema.sql` 表结构、20 秒服务端回收门槛及 `PullTask` 同步提交 `WAITING` 的既有保证。
+- **替代方案与取舍**：曾评估 (1) 仅移除 Worker 侧 `time.AfterFunc` 而保留双层取消与空 `PullTask` 续活，实现零契约改动，但会继续保留双写活性通道带来的双层 Context 状态机、伪造失败上报及空拉数据库写锁开销；(2) 在 `HeartbeatRequest` 与 `worker_session` 引入单调序号由服务端按快照直接回收未上报 `RUNNING` 任务，可固定 `instance_id` 但需修改 `.proto` 与表结构。在系统尚未上线且 `instance_id` 本为 SDK 内部会话标识的前提下，采用会话轮换 + 单写续活整体复杂度最低且零协议迁移成本。
+- **回退成本与重审条件**：仅涉及 `workflow/scheduler/worker.go`、`workflow/scheduler/internal/store/pull.go`、`workflow/worker/worker.go` 及对应测试/文档（含 `schema.sql` 列注释），可通过版本控制回退，无协议与数据迁移成本。若未来存在不发送 `Heartbeat`、仅通过 `PullTask` 维持长任务在线的异构客户端，或外部运维强依赖进程在长断联后仍复用原 `instance_id`，再重新评估协议级单调序号方案。
+
+新增/更新的 TDD 红灯回归（`TestPullTaskDoesNotBlockOnWorkerSessionLockAndCommitsWaiting`、`TestWorkerCancelsAndReleasesSlotsOnHeartbeatLoss` 与复现 `[19s, 20s)` 孤儿任务窗口的真实 PostgreSQL 用例 `TestWorkerHeartbeatOutageRecoveryDoesNotOrphanRunningTask`）均先复现失败、修复后转绿；补充 `TestEmptyPullDoesNotKeepExpiredRunningTaskAlive`、`TestReturningWorkerPullBeforeHeartbeatReclaimsOldRunningOnly` 与 `TestWorkerRenewsOnSlowHeartbeatReplyCrossingPreviousLease`，全仓 `gofmt`、`go vet ./...` 与 `make test`（Docker PostgreSQL 17、`-race`、`-vet=all`、`tests/contract_postgres`、`tests/e2e` 与 0 `ERROR` 日志门禁）通过；独立只读审查（`8ab50ef0-5594-4dc9-925b-58e946e93468`）首轮检出本地到期复用 `instance_id` 的 P1 孤儿任务风险及 `schema.sql` 注释残留，完成会话轮换修复、真实 PG 回归与注释更新后二次复核通过。[领取与心跳事务](workflow/scheduler/internal/store/pull.go) · [Worker SDK](workflow/worker/worker.go) · [双实例契约回归](tests/contract_postgres/pull_send_contract_test.go) · [锁独立性回归](workflow/scheduler/worker_clock_test.go)
