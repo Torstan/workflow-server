@@ -11,7 +11,6 @@ const (
 	Ready     Status = "READY"
 	Running   Status = "RUNNING"
 	Waiting   Status = "WAITING"
-	Reporting Status = "REPORTING"
 	Succeeded Status = "SUCCEEDED"
 	Failed    Status = "FAILED"
 	Cancelled Status = "CANCELLED"

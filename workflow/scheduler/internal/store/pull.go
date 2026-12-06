@@ -22,7 +22,7 @@ const (
 	faultInterval = "interval '20 seconds'"
 	stateTimeSQL  = "(extract(epoch FROM clock_timestamp()) * 1000000)::bigint"
 
-	claimWorkflowSQL = `SELECT w.id FROM workflow w WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
+	claimWorkflowSQL = `SELECT w.id,w.input_type_url,w.input_data FROM workflow w WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
 		AND w.running_tasks<w.max_concurrency AND EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id
 		AND t.task_type=$1 AND t.task_version=$2 AND t.status='READY' AND t.lease_expires_at IS NULL AND t.attempt<t.max_attempts)
 		ORDER BY w.priority DESC,w.last_scheduled_at NULLS FIRST,w.created_at,w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED`
@@ -36,122 +36,109 @@ const (
 
 // ClaimTask reserves one workflow slot, attaches workflow input and direct
 // dependency outcomes, and commits WAITING with a finite first-report deadline
-// before returning the assignment. Worker liveness is recorded only by Heartbeat.
+// in a single transaction before returning the assignment. Worker liveness is
+// recorded only by Heartbeat.
 func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, error) {
-	assigned, releaseNeeded, err := s.claimTask(ctx, req, executionID)
-	if err != nil {
-		if releaseNeeded {
-			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			_ = s.releaseUnsent(releaseCtx, req.InstanceId, executionID)
-			cancel()
+	var assigned *workerpb.AssignedTask
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var wid, inputType string
+		var inputData []byte
+		err := tx.QueryRow(ctx, claimWorkflowSQL, req.TaskType, req.TaskVersion).Scan(&wid, &inputType, &inputData)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		// Lock the candidate and read direct dependency outcomes before anchoring
+		// the 20s first-report deadline so payload reads do not shrink the window.
+		var taskID, taskKey string
+		err = tx.QueryRow(ctx, `SELECT id,task_key FROM task
+			WHERE workflow_id=$1 AND task_type=$2 AND task_version=$3
+			AND status='READY' AND lease_expires_at IS NULL AND attempt<max_attempts
+			ORDER BY priority DESC,created_at,id LIMIT 1 FOR UPDATE`,
+			wid, req.TaskType, req.TaskVersion).Scan(&taskID, &taskKey)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		deps, err := loadTaskDependencies(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		var remainingMS int64
+		err = tx.QueryRow(ctx, `WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS at),
+			claimed AS (
+				UPDATE task t SET status='WAITING',lease_owner=$3,execution_id=$4,
+				state_changed_at_us=(extract(epoch FROM observed.at)*1000000)::bigint,
+				lease_expires_at=observed.at+`+faultInterval+`,updated_at=observed.at,
+				result_type_url=NULL,result_data=NULL,error_message=NULL
+				FROM workflow w,observed
+				WHERE t.id=$1 AND t.status='READY' AND t.lease_expires_at IS NULL AND t.attempt<t.max_attempts
+				AND w.id=$2 AND w.status='RUNNING' AND w.running_tasks<w.max_concurrency AND w.deadline_at>observed.at
+				RETURNING t.workflow_id,greatest(0,floor(extract(epoch FROM (w.deadline_at-observed.at))*1000))::bigint AS remaining_ms
+			) UPDATE workflow w SET running_tasks=running_tasks+1,last_scheduled_at=(SELECT at FROM observed)
+			FROM claimed WHERE w.id=claimed.workflow_id
+			RETURNING claimed.remaining_ms`,
+			taskID, wid, req.InstanceId, executionID).Scan(&remainingMS)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		assigned = &workerpb.AssignedTask{
+			WorkflowId:          wid,
+			StepName:            taskKey,
+			ExecutionId:         executionID,
+			WorkflowInput:       &anypb.Any{TypeUrl: inputType, Value: inputData},
+			WorkflowRemainingMs: remainingMS,
+			Dependencies:        deps,
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return assigned, nil
 }
 
-func (s *Postgres) claimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, bool, error) {
-	conn, err := s.DB.Acquire(ctx)
+func loadTaskDependencies(ctx context.Context, tx pgx.Tx, taskID string) (map[string]*workerpb.StepOutcome, error) {
+	rows, err := tx.Query(ctx, `SELECT p.task_key,p.status,coalesce(p.result_type_url,''),p.result_data,coalesce(p.error_message,'')
+		FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id
+		WHERE d.task_id=$1`, taskID)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	defer conn.Release()
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	defer func() {
-		// The batch explicitly commits this transaction on the same connection.
-		if conn.Conn().PgConn().TxStatus() != 'I' {
-			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			_ = tx.Rollback(rollbackCtx)
-			cancel()
-		}
-	}()
-	var wid string
-	err = tx.QueryRow(ctx, claimWorkflowSQL, req.TaskType, req.TaskVersion).Scan(&wid)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	// Re-read the candidate and capacity after acquiring the workflow row. The
-	// slot is consumed only when the guarded task update actually reserved it.
-	var assigned *workerpb.AssignedTask
+	defer rows.Close()
 	var deps map[string]*workerpb.StepOutcome
-	batch := &pgx.Batch{}
-	batch.Queue(`WITH candidate AS (
-		SELECT id FROM task WHERE workflow_id=$1 AND task_type=$2 AND task_version=$3
-		AND status='READY' AND lease_expires_at IS NULL AND attempt<max_attempts
-		ORDER BY priority DESC,created_at,id LIMIT 1 FOR UPDATE
-	), reserved AS (
-		UPDATE task t SET lease_owner=$4,execution_id=$5,lease_expires_at='infinity',updated_at=clock_timestamp(),
-		result_type_url=NULL,result_data=NULL,error_message=NULL FROM candidate c,workflow w
-		WHERE t.id=c.id AND t.status='READY' AND t.lease_expires_at IS NULL AND t.attempt<t.max_attempts
-		AND w.id=$1 AND w.status='RUNNING' AND w.running_tasks<w.max_concurrency AND w.deadline_at>clock_timestamp()
-		RETURNING t.workflow_id
-	) UPDATE workflow w SET running_tasks=running_tasks+1,last_scheduled_at=clock_timestamp()
-		FROM reserved WHERE w.id=reserved.workflow_id`, wid, req.TaskType, req.TaskVersion, req.InstanceId, executionID)
-	batch.Queue(`SELECT p.task_key,p.status,coalesce(p.result_type_url,''),p.result_data,coalesce(p.error_message,'')
-		FROM task t JOIN task_dependency d ON d.task_id=t.id JOIN task p ON p.id=d.depends_on_task_id
-		WHERE t.execution_id=$2 AND t.lease_owner=$1`, req.InstanceId, executionID).Query(func(rows pgx.Rows) error {
-		for rows.Next() {
-			var key, st, outType, msg string
-			var outData []byte
-			if err := rows.Scan(&key, &st, &outType, &outData, &msg); err != nil {
-				return err
-			}
-			if deps == nil {
-				deps = make(map[string]*workerpb.StepOutcome)
-			}
-			outcome := &workerpb.StepOutcome{ErrorMessage: msg}
-			switch model.Status(st) {
-			case model.Succeeded:
-				outcome.Status = workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED
-			case model.Failed:
-				outcome.Status = workerpb.CompletionStatus_COMPLETION_STATUS_FAILED
-			}
-			if outType != "" || len(outData) > 0 {
-				outcome.Output = &anypb.Any{TypeUrl: outType, Value: outData}
-			}
-			deps[key] = outcome
+	for rows.Next() {
+		var key, st, outType, msg string
+		var outData []byte
+		if err := rows.Scan(&key, &st, &outType, &outData, &msg); err != nil {
+			return nil, err
 		}
-		return rows.Err()
-	})
-	// Send COMMIT and its following transaction to the backend together. A slow
-	// commit or a paused Scheduler cannot shorten or extend the first-report window.
-	batch.Queue("COMMIT")
-	// Only a finite deadline permits sending. An abandoned infinity reservation
-	// can therefore be reclaimed as provably unsent. Both paths lock the workflow
-	// before changing the reservation, so the winner fences the other path.
-	batch.Queue(`WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS at),
-		locked AS (SELECT w.id,w.deadline_at,w.input_type_url,w.input_data FROM workflow w JOIN task t ON t.workflow_id=w.id
-		WHERE t.execution_id=$2 AND t.lease_owner=$1 AND w.status='RUNNING' AND w.deadline_at>(SELECT at FROM observed)
-		FOR UPDATE OF w)
-		UPDATE task t SET status='WAITING',
-		state_changed_at_us=(extract(epoch FROM observed.at)*1000000)::bigint,
-		lease_expires_at=observed.at+`+faultInterval+` FROM locked w,observed
-		WHERE w.id=t.workflow_id AND w.deadline_at>clock_timestamp() AND observed.at+`+faultInterval+`>clock_timestamp()
-		AND t.status='READY' AND t.lease_owner=$1 AND t.execution_id=$2 AND t.lease_expires_at='infinity'
-		RETURNING w.id,t.task_key,w.input_type_url,w.input_data,
-		greatest(0,floor(extract(epoch FROM (w.deadline_at-clock_timestamp()))*1000))::bigint`,
-		req.InstanceId, executionID).QueryRow(func(row pgx.Row) error {
-		work := &workerpb.AssignedTask{ExecutionId: executionID, WorkflowInput: &anypb.Any{}}
-		err := row.Scan(&work.WorkflowId, &work.StepName, &work.WorkflowInput.TypeUrl, &work.WorkflowInput.Value, &work.WorkflowRemainingMs)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+		if deps == nil {
+			deps = make(map[string]*workerpb.StepOutcome)
 		}
-		assigned = work
-		return err
-	})
-	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-		return nil, true, err
+		outcome := &workerpb.StepOutcome{ErrorMessage: msg}
+		switch model.Status(st) {
+		case model.Succeeded:
+			outcome.Status = workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED
+		case model.Failed:
+			outcome.Status = workerpb.CompletionStatus_COMPLETION_STATUS_FAILED
+		}
+		if outType != "" || len(outData) > 0 {
+			outcome.Output = &anypb.Any{TypeUrl: outType, Value: outData}
+		}
+		deps[key] = outcome
 	}
-	if assigned != nil {
-		assigned.Dependencies = deps
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return assigned, false, nil
+	return deps, nil
 }
 
 func elapsedMicros(at time.Time) int64 {
@@ -215,22 +202,6 @@ func observeWorker(ctx context.Context, tx pgx.Tx, owner string, receivedAgeUS i
 	return err
 }
 
-func (s *Postgres) releaseUnsent(ctx context.Context, instanceID, executionID string) error {
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT w.id FROM workflow w JOIN task t ON t.workflow_id=w.id
-			WHERE t.lease_owner=$1 AND t.execution_id=$2 FOR UPDATE OF w`, instanceID, executionID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `WITH released AS (UPDATE task SET status='READY',
-			lease_owner=NULL,execution_id=NULL,lease_expires_at=NULL,
-			state_changed_at_us=CASE WHEN status<>'READY' THEN `+stateTimeSQL+` ELSE state_changed_at_us END
-			WHERE lease_owner=$1 AND execution_id=$2 AND status IN ('READY','WAITING') AND lease_expires_at IS NOT NULL
-			RETURNING workflow_id) UPDATE workflow w SET running_tasks=running_tasks-1 FROM released WHERE w.id=released.workflow_id`,
-			instanceID, executionID)
-		return err
-	})
-}
-
 func (s *Postgres) Heartbeat(ctx context.Context, req *workerpb.HeartbeatRequest, receivedAt time.Time) ([]string, error) {
 	conn, err := s.DB.Acquire(ctx)
 	if err != nil {
@@ -253,11 +224,11 @@ func (s *Postgres) Heartbeat(ctx context.Context, req *workerpb.HeartbeatRequest
 			JOIN worker_session s ON s.instance_id=t.lease_owner
 			WHERE t.lease_owner=$1 AND t.execution_id=ANY($2::text[]) AND w.status='RUNNING'
 			AND w.deadline_at>clock_timestamp() AND s.last_heartbeat_at+`+faultInterval+`>clock_timestamp()
-			AND (t.status='RUNNING' OR (isfinite(t.lease_expires_at) AND t.lease_expires_at>clock_timestamp()))
+			AND (t.status='RUNNING' OR (t.status='WAITING' AND t.lease_expires_at>clock_timestamp()))
 		), confirmed AS (
 			UPDATE task t SET status='RUNNING',attempt=attempt+1,lease_expires_at=NULL,
 			state_changed_at_us=`+stateTimeSQL+`
-			FROM active a WHERE t.id=a.id AND a.status IN ('READY','WAITING') RETURNING t.execution_id
+			FROM active a WHERE t.id=a.id AND a.status='WAITING' RETURNING t.execution_id
 		) SELECT execution_id FROM confirmed UNION ALL SELECT execution_id FROM active WHERE status='RUNNING'`,
 			req.InstanceId, req.ActiveExecutionIds)
 		if err != nil {
@@ -308,8 +279,7 @@ func currentExecution(ctx context.Context, tx pgx.Tx, id string) (execution, err
 	var x execution
 	err := tx.QueryRow(ctx, `SELECT t.id,t.workflow_id,t.task_key,t.lease_owner,t.status,t.attempt,t.max_attempts,
 		t.lease_expires_at IS NOT NULL,w.status='RUNNING' AND w.deadline_at>clock_timestamp(),
-		coalesce(t.lease_expires_at,s.last_heartbeat_at+`+faultInterval+`,'-infinity'::timestamptz)>clock_timestamp()
-		AND t.lease_expires_at IS DISTINCT FROM 'infinity'::timestamptz,
+		coalesce(t.lease_expires_at,s.last_heartbeat_at+`+faultInterval+`,'-infinity'::timestamptz)>clock_timestamp(),
 		t.result_type_url,t.result_data,coalesce(t.receipt_error_message,t.error_message,'')
 		FROM task t JOIN workflow w ON w.id=t.workflow_id LEFT JOIN worker_session s ON s.instance_id=t.lease_owner
 		WHERE t.execution_id=$1`, id).Scan(&x.taskID, &x.workflowID, &x.step, &x.owner, &x.status, &x.attempt, &x.maxAttempts,
@@ -427,8 +397,7 @@ func (s *Postgres) ReclaimExpiredTasks(ctx context.Context) error {
 			// the instance stays online, so they only need the workflow lock.
 			err := tx.QueryRow(ctx, `SELECT t.execution_id FROM workflow w JOIN task t ON t.workflow_id=w.id
 				WHERE w.status='RUNNING' AND w.deadline_at>statement_timestamp()
-				AND (t.lease_expires_at<=statement_timestamp() OR (t.lease_expires_at='infinity'
-					AND t.updated_at+`+faultInterval+`<=statement_timestamp()))
+				AND t.lease_expires_at<=statement_timestamp()
 				ORDER BY t.lease_expires_at,t.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED`).Scan(&id)
 			if errors.Is(err, pgx.ErrNoRows) {
 				running = true

@@ -9,7 +9,7 @@ import (
 	"workflowmvp/workflow"
 )
 
-func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *testing.T) {
+func TestClaimTaskRollsBackSingleTransactionOnCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -22,8 +22,8 @@ func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *tes
 	entered(t, ctx, f.client, f.id, "C", workflow.Ready)
 	f.stopMaintenance()
 
-	// Block Tx2 (finite lease activation) after Tx1 has committed 'infinity' reservation.
-	releaseBlock := f.blockLeaseActivation(t, ctx)
+	// Block the single-transaction READY->WAITING update and forbid any 'infinity' lease write.
+	releaseBlock := f.blockClaimUpdate(t, ctx)
 	pullCtx, cancelPull := context.WithCancel(ctx)
 	pullDone := make(chan error, 1)
 	go func() {
@@ -43,9 +43,10 @@ func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *tes
 		releaseBlock()
 		t.Fatal(ctx.Err())
 	}
+	f.waitLockWaiterCount(t, ctx, 0)
 	releaseBlock()
 
-	// Without waiting for the 20s reclaim timeout, another worker must immediately claim C.
+	// Without waiting for the 20s reclaim timeout or running maintenance, another worker must immediately claim C.
 	var reclaimed *assignment
 	eventually(t, func() bool {
 		var err error
@@ -59,5 +60,8 @@ func TestClaimTaskReleasesUnsentReservationWhenCancelledBeforeLeaseUpdate(t *tes
 	if !ok || dep.Status != workflow.Succeeded || dep.Output == nil ||
 		dep.Output.TypeURL != wantOut.TypeURL || !bytes.Equal(dep.Output.Data, wantOut.Data) {
 		t.Fatalf("reclaimed assignment dependencies = %+v, want A output %+v", reclaimed.Dependencies, wantOut)
+	}
+	if err := f.checkInvariants(ctx); err != nil {
+		t.Fatalf("storage invariants violated: %v", err)
 	}
 }

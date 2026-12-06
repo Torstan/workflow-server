@@ -83,9 +83,9 @@ go run ./cmd/demo/async-client
 | `/workflow.worker.WorkerScheduler/Heartbeat` | 独立协程每秒发送所有在途执行 ID（含空列表及等待结果回执的任务），是 `worker_session` 实例活性的唯一写入口。调度器只返回该批中应取消的 ID。 |
 | `/workflow.worker.WorkerScheduler/ReportResult` | 提交本轮成功输出或失败原因。回执丢失可重报同一内容，下一次授予后旧执行失效。 |
 
-创建工作流时要求至少包含一个步骤，每个步骤的业务类型非空且版本在 1 至 2147483647 之间（与 worker 的 `PullTask` 一致），同时工作流版本/优先级、步骤优先级、`max_concurrency` 与 `max_attempts` 均落在 PostgreSQL `int32` 合法范围内。任一字段越界或为空，创建会返回错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。工作流期限、心跳判活和状态时间戳统一以 PostgreSQL `clock_timestamp()` 为单一时钟源，嵌入运行维护循环时需同时配置正的 `PollInterval` 与 `ClaimBatch`。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [时钟与边界决策 D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [形式化验证边界 D021](DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷)
+创建工作流时要求至少包含一个步骤，每个步骤的业务类型非空且版本在 1 至 2147483647 之间（与 worker 的 `PullTask` 一致），同时工作流版本/优先级、步骤优先级、`max_concurrency` 与 `max_attempts` 均落在 PostgreSQL `int32` 合法范围内。任一字段越界或为空，创建会返回错误，整个 DAG 不入库。创建事务会拒绝有环的依赖图，回滚工作流、步骤和依赖边。工作流期限、心跳判活和状态时间戳统一以 PostgreSQL `clock_timestamp()` 为单一时钟源，嵌入运行维护循环时需配置正的 `PollInterval`。[建图决策 D017](DECISIONS.md#d017-创建事务中按提交图校验依赖环) · [时钟与边界决策 D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [形式化验证边界 D021](DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷) · [单步收尾决策 D026](DECISIONS.md#d026-移除-reporting-过渡态与-claimbatch-并收敛后端并行优雅停机)
 
-首次领取独占任务和工作流名额，并在返回响应前同步写入 `WAITING` 与 20 秒首报期限（不写入 `worker_session`）。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。[同步领取决策 D023](DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) · [单写续活决策 D025](DECISIONS.md#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消)
+首次领取在单个标准事务内先锁工作流与步骤、读取前置依赖，再同步写入 `WAITING` 与有限 20 秒首报期限并占用工作流名额（不写入 `worker_session`）。首个有效任务心跳记 `RUNNING` 并消耗一次尝试。worker 收到任务可立即运行，短任务可以用结果作首报。步骤详情的 `StateChangedAtUnixMicro` 只记录当前状态的进入时间。[同步领取决策 D023](DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) · [单写续活决策 D025](DECISIONS.md#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消) · [单事务领取决策 D027](DECISIONS.md#d027-将-claimtask-收敛为先读后写的标准单事务并移除-infinity-预留与同步补偿)
 
 领取后满 20 秒仍未收到首报，该执行可回收且次数不变，即使节点仍为其他任务发送心跳。已确认的执行按实例判活，距最后一次有效 `Heartbeat` 接收时间满 20 秒后可回收。实例在失联后恢复时，Scheduler 在首条 `Heartbeat` 中先回收该实例已到期的 `RUNNING` 执行，再更新实例活动时间。步骤业务失败或执行被回收后，有剩余次数就重新就绪。用尽次数则在同一事务让工作流失败并取消其他未完成步骤。
 
@@ -99,7 +99,7 @@ worker 从头执行重试，业务 handler 应响应 context 取消。心跳协�
 
 - 新步骤以 `BLOCKED` 入库。默认汇聚策略 `ALL_SUCCEEDED` 在全部前置步骤成功后进入 `READY`；`ALL_SETTLED` 在全部前置步骤进入 `SUCCEEDED` 或 `FAILED` 终态后进入 `READY`，并接管其直接上游的失败（不因上游失败终止工作流）。领取时 Scheduler 原样透传工作流输入和直接前置结果。
 - 主动取消会将工作流及未完成步骤设为 `CANCELLED`。工作流到达总期限时，未完成步骤也会取消，工作流进入 `FAILED` 并返回创建时配置的 fallback。
-- 所有步骤进入终态后，Scheduler 先提交处于 `SUCCEEDED` 的结果步骤输出和 `REPORTING`，再把仍有效的工作流结算为 `SUCCEEDED`。任一实例可接续收尾，调用方随时可通过工作流 ID 查询最终状态与输出。[收尾决策 D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting) · [汇聚决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
+- 所有步骤进入终态后，Scheduler 在单条原子批处理中将仍未到期的工作流直接结算为 `SUCCEEDED`（写入处于 `SUCCEEDED` 的结果步骤输出与完成时间），调用方随时可通过工作流 ID 查询最终状态与输出。[单步收尾决策 D026](DECISIONS.md#d026-移除-reporting-过渡态与-claimbatch-并收敛后端并行优雅停机) · [汇聚决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [事务和汇总](workflow/scheduler/internal/store/postgres.go)
 
 ### 升级失败回执存储
 
@@ -111,19 +111,29 @@ ALTER TABLE task ADD COLUMN IF NOT EXISTS receipt_error_message text;
 
 使用本仓库的单一后端程序时，停止所有旧实例再启动新版。若需要滚动升级，先单独发布读取新回执列的改动，等所有 `ReportResult` 接收端都能读取该列，再发布关闭事务的写入改动。回退写入逻辑时应保留兼容的读取逻辑，旧读取逻辑会把关闭原因当作原失败文本。旧版已清除的回执无法恢复。存量步骤的版本若为 0 或负数，需由业务方确定正确版本。[领取与回执决策 D006](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤)
 
-### 升级仍有报告列的数据库
+### 升级仍有报告列或 `REPORTING` 状态的数据库
 
-如果曾启用 Scheduler 的外部 Reporter，先完成仍需送达的报告并停用旧 Reporter。在旧库为新版建立收尾索引，单独执行以下语句。它只索引 `REPORTING` 行，供维护循环按批结算。
-
-```sql
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_completion
-  ON workflow(updated_at) WHERE status='REPORTING';
-```
-
-完成上述回执列升级后，新版可以使用仍有报告列的旧表，并接续其中已汇总的工作流。所有旧后端退出后，执行以下 SQL 清理五列。PostgreSQL 会同时移除依赖 `report_next_at` 的旧报告索引。清理后如需回退旧程序，应先恢复旧表定义。[D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)
+当前版本已移除 `REPORTING` 中间态与 `idx_workflow_completion`（[D026](DECISIONS.md#d026-移除-reporting-过渡态与-claimbatch-并收敛后端并行优雅停机)）。如果旧库曾启用外部 Reporter 或包含遗留 `REPORTING` 行，请先停用旧实例并排空/结算存量 `REPORTING` 行，再按以下 SQL 清理历史报告列、移除 `idx_workflow_completion` 并收紧状态约束与到期索引（原报告列清理背景见 [D010](DECISIONS.md#d010-scheduler-在数据库内结束-reporting)）：
 
 ```sql
+UPDATE workflow
+  SET status='SUCCEEDED', completed_at=COALESCE(completed_at, clock_timestamp())
+  WHERE status='REPORTING' AND deadline_at>clock_timestamp();
+UPDATE workflow
+  SET status='FAILED', running_tasks=0,
+      result_type_url=fallback_type_url, result_data=fallback_data,
+      error_message='workflow deadline exceeded', completed_at=COALESCE(completed_at, clock_timestamp())
+  WHERE status='REPORTING' AND deadline_at<=clock_timestamp();
+
+DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_completion;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_deadline_v2
+  ON workflow(deadline_at) WHERE status='RUNNING';
+DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_deadline;
+ALTER INDEX idx_workflow_deadline_v2 RENAME TO idx_workflow_deadline;
+
 ALTER TABLE workflow
+  DROP CONSTRAINT IF EXISTS workflow_status_check,
+  ADD CONSTRAINT workflow_status_check CHECK (status IN ('RUNNING','SUCCEEDED','FAILED','CANCELLED')),
   DROP COLUMN IF EXISTS report_attempt,
   DROP COLUMN IF EXISTS report_next_at,
   DROP COLUMN IF EXISTS report_error,

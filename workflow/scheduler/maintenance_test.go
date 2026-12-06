@@ -19,9 +19,8 @@ import (
 
 func TestRunRejectsInvalidConfig(t *testing.T) {
 	for _, cfg := range []RunConfig{
-		{PollInterval: 0, ClaimBatch: 1},
-		{PollInterval: time.Millisecond, ClaimBatch: 0},
-		{PollInterval: time.Millisecond, ClaimBatch: -1},
+		{PollInterval: 0},
+		{PollInterval: -time.Millisecond},
 	} {
 		if err := (&Scheduler{}).Run(context.Background(), cfg); err == nil {
 			t.Fatalf("Run accepted invalid config %+v", cfg)
@@ -115,7 +114,7 @@ func TestRunStopsMaintenanceCycleOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- NewPostgres(schedPool).Run(ctx, RunConfig{PollInterval: 5 * time.Millisecond, ClaimBatch: 10})
+		done <- NewPostgres(schedPool).Run(ctx, RunConfig{PollInterval: 5 * time.Millisecond})
 	}()
 
 	time.Sleep(30 * time.Millisecond)

@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS workflow (
   max_concurrency int NOT NULL DEFAULT 1 CHECK(max_concurrency > 0),
   running_tasks int NOT NULL DEFAULT 0 CHECK(running_tasks >= 0),
   last_scheduled_at timestamptz,
-  status varchar(16) NOT NULL CHECK(status IN ('RUNNING','REPORTING','SUCCEEDED','FAILED','CANCELLED')),
+  status varchar(16) NOT NULL CHECK(status IN ('RUNNING','SUCCEEDED','FAILED','CANCELLED')),
   input_type_url text NOT NULL,
   input_data bytea NOT NULL,
   result_task_key varchar(128),
@@ -28,13 +28,13 @@ COMMENT ON COLUMN workflow.workflow_version IS
 COMMENT ON COLUMN workflow.priority IS
   '工作流之间的领取优先级，值越大越优先。取值为 -2147483648 至 2147483647 的整数，默认 0，不可为 NULL。';
 COMMENT ON COLUMN workflow.max_concurrency IS
-  '单个工作流可以同时占用的执行名额上限，包含已预留、待首报和运行中的步骤。取值为 1 至 2147483647 的整数，默认 1，不可为 NULL。';
+  '单个工作流可以同时占用的执行名额上限，包含待首报和运行中的步骤。取值为 1 至 2147483647 的整数，默认 1，不可为 NULL。';
 COMMENT ON COLUMN workflow.running_tasks IS
   '当前已占用的执行名额数。数据库允许 0 至 2147483647 的整数，默认 0，不可为 NULL。调度器在工作流事务内保证它不超过 max_concurrency。';
 COMMENT ON COLUMN workflow.last_scheduled_at IS
-  '最近一次预留步骤的数据库时间，首次预留前为 NULL。同优先级时先选 NULL，再按时间从早到晚选择。';
+  '最近一次领取步骤的数据库时间，首次领取前为 NULL。同优先级时先选 NULL，再按时间从早到晚选择。';
 COMMENT ON COLUMN workflow.status IS
-  '工作流生命周期状态。必填，允许 RUNNING（运行中）、REPORTING（已汇总待结算）、SUCCEEDED（成功）、FAILED（失败）、CANCELLED（取消）。';
+  '工作流生命周期状态。必填，允许 RUNNING（运行中）、SUCCEEDED（成功）、FAILED（失败）、CANCELLED（取消）。';
 COMMENT ON COLUMN workflow.input_type_url IS
   '工作流原始输入的 protobuf 类型 URL，领取步骤时原样透传给 worker。不可为 NULL。';
 COMMENT ON COLUMN workflow.input_data IS
@@ -56,7 +56,7 @@ COMMENT ON COLUMN workflow.error_message IS
 COMMENT ON COLUMN workflow.created_at IS
   '工作流创建时刻，参与领取排序。必填时间戳，默认取创建事务的 now()。';
 COMMENT ON COLUMN workflow.updated_at IS
-  '用于待结算工作流的批次排序。必填时间戳，默认取创建事务的 now()，当前仅在取消时显式更新。';
+  '工作流更新时间。必填时间戳，默认取创建事务的 now()，当前仅在取消时显式更新。';
 COMMENT ON COLUMN workflow.completed_at IS
   '工作流进入 SUCCEEDED、FAILED 或 CANCELLED 的时刻，供按完成时间清理。终态时为数据库时间戳，其他状态为 NULL。';
 
@@ -112,7 +112,7 @@ COMMENT ON COLUMN task.max_attempts IS
 COMMENT ON COLUMN task.lease_owner IS
   '持有本次执行的 worker 实例 ID，已接受的结果回执也会保留该值。取领取请求中的非空 instance_id，NULL 表示未记录执行归属。';
 COMMENT ON COLUMN task.lease_expires_at IS
-  '待首报预留的截止时间。infinity 表示已预留但尚不可发送，有限时间戳表示 20 秒首报窗口的截止时刻，NULL 表示无待首报预留。已确认的执行按实例心跳判活。';
+  '待首报步骤的截止时间。WAITING 时为有限的 20 秒首报窗口截止时刻，其他状态为 NULL。已确认的执行按实例心跳判活。';
 COMMENT ON COLUMN task.error_message IS
   '记录步骤执行失败、回收或取消的原因，也用于比对同轮结果重报及向 ALL_SETTLED 下游透传。允许文本或 NULL，NULL 表示未记录原因。';
 COMMENT ON COLUMN task.receipt_error_message IS
@@ -120,7 +120,7 @@ COMMENT ON COLUMN task.receipt_error_message IS
 COMMENT ON COLUMN task.created_at IS
   '步骤创建时刻，参与依赖推进、领取和详情排序。必填时间戳，默认取创建事务的 now()。';
 COMMENT ON COLUMN task.updated_at IS
-  '最近一次预留步骤的时刻，用于判断尚未写入有限首报截止的预留何时可回收。必填时间戳，默认取创建事务的 now()，预留时更新。';
+  '最近一次领取步骤的时刻。必填时间戳，默认取创建事务的 now()，领取时更新。';
 COMMENT ON COLUMN task.completed_at IS
   '步骤进入 SUCCEEDED、FAILED 或 CANCELLED 的时刻。终态时为数据库时间戳，其他状态为 NULL。';
 
@@ -135,8 +135,7 @@ COMMENT ON COLUMN task_dependency.task_id IS
 COMMENT ON COLUMN task_dependency.depends_on_task_id IS
   '依赖边的前置步骤 ID。ALL_SUCCEEDED 下前置成功后满足此依赖，ALL_SETTLED 下前置成功或失败均满足此依赖并透传结果。必填，必须引用已存在的 task.id，且不能等于 task_id。调度器只在同一工作流内建立依赖。';
 
-CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE status IN ('RUNNING','REPORTING');
-CREATE INDEX IF NOT EXISTS idx_workflow_completion ON workflow(updated_at) WHERE status='REPORTING';
+CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE status='RUNNING';
 
 CREATE INDEX IF NOT EXISTS idx_workflow_schedule ON workflow(priority DESC,last_scheduled_at ASC NULLS FIRST,created_at,id) WHERE status='RUNNING';
 CREATE INDEX IF NOT EXISTS idx_workflow_running_id ON workflow(id) WHERE status='RUNNING';

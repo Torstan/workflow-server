@@ -44,9 +44,7 @@ func run() error {
 	sched := scheduler.NewPostgres(pool)
 	wf := workflow.NewService(sched)
 
-	runCfg := scheduler.RunConfig{
-		PollInterval: time.Second, ClaimBatch: 10,
-	}
+	runCfg := scheduler.RunConfig{PollInterval: time.Second}
 
 	business := app.New(wf)
 	business.Register("demo.process", demo.Builder{})
@@ -65,40 +63,33 @@ func run() error {
 
 	errCh := make(chan error, 3)
 	var serving sync.WaitGroup
-	serving.Add(3)
-	go func() {
-		defer serving.Done()
-		if err := sched.Run(ctx, runCfg); err != nil {
-			log.Printf("scheduler: %v", err)
-			errCh <- err
-			stop()
-		}
-	}()
-	go func() {
-		defer serving.Done()
+	start := func(name string, fn func() error) {
+		serving.Add(1)
+		go func() {
+			defer serving.Done()
+			if err := fn(); err != nil {
+				log.Printf("%s: %v", name, err)
+				errCh <- err
+				stop()
+			}
+		}()
+	}
+	start("scheduler", func() error { return sched.Run(ctx, runCfg) })
+	start("worker gRPC server", func() error {
 		if err := workerServer.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			log.Printf("worker gRPC server: %v", err)
-			errCh <- err
-			stop()
+			return err
 		}
-	}()
-	go func() {
-		defer serving.Done()
+		return nil
+	})
+	start("http server", func() error {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("http server: %v", err)
-			errCh <- err
-			stop()
+			return err
 		}
-	}()
+		return nil
+	})
 
 	<-ctx.Done()
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	// Let in-flight RPCs finish their database work before closing the pool.
-	forceStop := time.AfterFunc(30*time.Second, workerServer.Stop)
-	workerServer.GracefulStop()
-	forceStop.Stop()
-	_ = srv.Shutdown(sctx)
+	shutdownServers(30*time.Second, workerServer, srv)
 	serving.Wait()
 
 	select {
@@ -107,6 +98,30 @@ func run() error {
 	default:
 		return nil
 	}
+}
+
+// shutdownServers drains worker gRPC and HTTP concurrently under a single
+// timeout so neither listener continues accepting traffic while the other stops.
+func shutdownServers(timeout time.Duration, workerServer *grpc.Server, httpServer *http.Server) {
+	sctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	stopForce := context.AfterFunc(sctx, workerServer.Stop)
+	defer stopForce()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		workerServer.GracefulStop()
+	}()
+	go func() {
+		defer wg.Done()
+		if err := httpServer.Shutdown(sctx); err != nil {
+			log.Printf("http server shutdown: %v", err)
+			_ = httpServer.Close()
+		}
+	}()
+	wg.Wait()
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {

@@ -41,7 +41,7 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) dagSystem {
 		wf := workflow.NewService(sched)
 		mCtx, mCancel := context.WithCancel(context.Background())
 		mDone := make(chan error, 1)
-		go func() { mDone <- sched.Run(mCtx, scheduler.RunConfig{PollInterval: pollInterval, ClaimBatch: 100}) }()
+		go func() { mDone <- sched.Run(mCtx, scheduler.RunConfig{PollInterval: pollInterval}) }()
 
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

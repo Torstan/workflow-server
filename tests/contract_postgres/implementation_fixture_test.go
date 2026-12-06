@@ -59,7 +59,7 @@ func startDriver(t *testing.T, pool *pgxpool.Pool) *pgDriver {
 		s := scheduler.NewPostgres(pool)
 		d.Schedulers[i] = s
 		go func() {
-			stopped <- s.Run(ctx, scheduler.RunConfig{PollInterval: 5 * time.Millisecond, ClaimBatch: 10})
+			stopped <- s.Run(ctx, scheduler.RunConfig{PollInterval: 5 * time.Millisecond})
 		}()
 	}
 	d.Workflow = workflow.NewService(d.Schedulers[0])
@@ -74,19 +74,11 @@ func startDriver(t *testing.T, pool *pgxpool.Pool) *pgDriver {
 }
 
 func (d *pgDriver) Detail(ctx context.Context, id string) (workflow.Detail, error) {
-	detail, err := d.Workflow.Detail(ctx, id)
-	if detail.Info.Status == workflow.Reporting {
-		detail.Info.Status = workflow.Running
-	}
-	return detail, err
+	return d.Workflow.Detail(ctx, id)
 }
 
 func (d *pgDriver) GetResult(ctx context.Context, id string) (workflow.Result, error) {
-	r, err := d.Workflow.GetResult(ctx, id)
-	if r.Status == workflow.Reporting {
-		r.Status = workflow.Running
-	}
-	return r, err
+	return d.Workflow.GetResult(ctx, id)
 }
 
 func (d *pgDriver) Cancel(ctx context.Context, id string) error {
@@ -394,17 +386,26 @@ func newClaimRaceFixture(t *testing.T, ctx context.Context) claimRaceFixture {
 	return claimRaceFixture{adminPool: adminPool, client: d, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, stopMaintenance: d.stop, id: id}
 }
 
-func (f claimRaceFixture) blockLeaseActivation(t *testing.T, ctx context.Context) func() {
+func (f claimRaceFixture) blockClaimUpdate(t *testing.T, ctx context.Context) func() {
 	t.Helper()
 	conn, err := f.adminPool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Exec(ctx, `
-		CREATE FUNCTION block_finite_lease() RETURNS trigger AS $$ BEGIN PERFORM pg_advisory_xact_lock(999); RETURN NEW; END; $$ LANGUAGE plpgsql;
-		CREATE TRIGGER test_block_finite_lease BEFORE UPDATE OF lease_expires_at ON task FOR EACH ROW
-		WHEN (OLD.lease_expires_at = 'infinity' AND NEW.lease_expires_at IS NOT NULL AND isfinite(NEW.lease_expires_at))
-		EXECUTE FUNCTION block_finite_lease();
+		CREATE FUNCTION block_claim_update() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.lease_expires_at = 'infinity'::timestamptz THEN
+				RAISE EXCEPTION 'single-transaction ClaimTask must not write infinity lease';
+			END IF;
+			IF OLD.status = 'READY' AND NEW.status = 'WAITING' THEN
+				PERFORM pg_advisory_xact_lock(999);
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER test_block_claim_update BEFORE UPDATE ON task FOR EACH ROW
+		EXECUTE FUNCTION block_claim_update();
 		SELECT pg_advisory_lock(999);
 	`); err != nil {
 		conn.Release()
@@ -415,12 +416,16 @@ func (f claimRaceFixture) blockLeaseActivation(t *testing.T, ctx context.Context
 	return release
 }
 
+func (f claimRaceFixture) checkInvariants(ctx context.Context) error {
+	return (&pbtFixture{pool: f.adminPool}).checkStorageInvariants(ctx)
+}
+
 func (f claimRaceFixture) waitLockWaiterCount(t *testing.T, ctx context.Context, want int) {
 	t.Helper()
 	eventually(t, func() bool {
 		var count int
 		return f.adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE datname=current_database() AND state='active' AND wait_event_type='Lock' AND wait_event='advisory'`).Scan(&count) == nil && count >= want
+			WHERE datname=current_database() AND state='active' AND wait_event_type='Lock' AND wait_event='advisory'`).Scan(&count) == nil && count == want
 	})
 }
 
@@ -535,16 +540,16 @@ func (f *pbtFixture) checkStorageInvariants(ctx context.Context) error {
 		{"running_tasks_bounds", `SELECT count(*) FROM workflow WHERE running_tasks<0 OR running_tasks>max_concurrency`},
 		{"running_tasks_conservation", `SELECT count(*) FROM (SELECT w.id FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
 			GROUP BY w.id,w.running_tasks HAVING w.running_tasks<>count(t.id) FILTER (
-			WHERE (t.status IN ('READY','WAITING') AND t.lease_expires_at IS NOT NULL) OR t.status='RUNNING')) b`},
+			WHERE t.status IN ('WAITING','RUNNING'))) b`},
 		{"attempt_bounds", `SELECT count(*) FROM task WHERE attempt<0 OR attempt>max_attempts`},
-		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status NOT IN ('READY','WAITING') OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
+		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status<>'WAITING' OR NOT isfinite(lease_expires_at) OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
 		{"waiting_finite_lease", `SELECT count(*) FROM task WHERE status='WAITING' AND (lease_expires_at IS NULL OR NOT isfinite(lease_expires_at))`},
 		{"running_lease_and_attempt", `SELECT count(*) FROM task WHERE status='RUNNING' AND (lease_expires_at IS NOT NULL OR attempt<1 OR lease_owner IS NULL OR execution_id IS NULL)`},
 		{"terminal_wf_clean", `SELECT count(*) FROM workflow w WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')))`},
-		{"reporting_or_succeeded_settled", `SELECT count(*) FROM workflow w WHERE w.status IN ('REPORTING','SUCCEEDED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED')))`},
+		{"succeeded_settled", `SELECT count(*) FROM workflow w WHERE w.status='SUCCEEDED' AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED')))`},
 		{"dag_join_policy", `SELECT count(*) FROM task t JOIN task_dependency d ON d.task_id=t.id JOIN task p ON p.id=d.depends_on_task_id
 			WHERE t.status IN ('READY','WAITING','RUNNING','SUCCEEDED','FAILED') AND ((t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED') OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED')))`},
-		{"d018_failed_step_all_settled", `SELECT count(*) FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE w.status IN ('RUNNING','REPORTING','SUCCEEDED') AND t.status='FAILED'
+		{"d018_failed_step_all_settled", `SELECT count(*) FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE w.status IN ('RUNNING','SUCCEEDED') AND t.status='FAILED'
 			AND (NOT EXISTS (SELECT 1 FROM task_dependency d WHERE d.depends_on_task_id=t.id) OR EXISTS (SELECT 1 FROM task_dependency d JOIN task c ON c.id=d.task_id WHERE d.depends_on_task_id=t.id AND c.join_policy<>'ALL_SETTLED'))`},
 	}
 	return pgx.BeginTxFunc(ctx, f.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {

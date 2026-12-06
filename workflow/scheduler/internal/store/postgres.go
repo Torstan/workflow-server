@@ -135,9 +135,9 @@ func (s *Postgres) PromoteDependencies(ctx context.Context) error {
 	return err
 }
 
-// Callers hold the workflow row. An unreserved READY step with an execution ID
-// holds an accepted failure receipt. For other open steps the subquery returns
-// no row, clearing all three receipt fields and revoking any active grant.
+// Callers hold the workflow row. A READY step with an execution ID holds an
+// accepted failure receipt. For other open steps the subquery returns no row,
+// clearing all three receipt fields and revoking any active grant.
 func cancelOpenSteps(ctx context.Context, tx pgx.Tx, wid, reason string) error {
 	_, err := tx.Exec(ctx, `UPDATE task t SET status='CANCELLED',completed_at=clock_timestamp(),error_message=$2,
 		state_changed_at_us=`+stateTimeSQL+`,lease_expires_at=NULL,
@@ -163,7 +163,7 @@ func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
 		return e
 	}
 	defer tx.Rollback(ctx)
-	rows, e := tx.Query(ctx, `SELECT id FROM workflow WHERE status IN ('RUNNING','REPORTING')
+	rows, e := tx.Query(ctx, `SELECT id FROM workflow WHERE status='RUNNING'
 		AND deadline_at<=clock_timestamp() ORDER BY id FOR UPDATE SKIP LOCKED`)
 	if e != nil {
 		return e
@@ -185,22 +185,14 @@ func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
 }
 
 func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
-	_, e := s.DB.Exec(ctx, `WITH ready AS (`+reconcileReadyWorkflowsSQL+`) UPDATE workflow w SET status='REPORTING',
+	_, e := s.DB.Exec(ctx, `WITH ready AS (`+reconcileReadyWorkflowsSQL+`) UPDATE workflow w SET status='SUCCEEDED',
+		completed_at=clock_timestamp(),
 		(result_type_url,result_data)=(
 			SELECT result_type_url,result_data FROM task
 			WHERE workflow_id=w.id AND task_key=w.result_task_key AND status='SUCCEEDED'
 		)
-		FROM ready WHERE w.id=ready.id`)
+		FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp()`)
 	return e
-}
-
-func (s *Postgres) CompleteReportingWorkflows(ctx context.Context, limit int) error {
-	_, err := s.DB.Exec(ctx, `WITH ready AS (
-		SELECT id FROM workflow WHERE status='REPORTING' AND deadline_at>statement_timestamp()
-		ORDER BY updated_at LIMIT $1 FOR UPDATE SKIP LOCKED
-	) UPDATE workflow w SET status='SUCCEEDED',completed_at=clock_timestamp()
-		FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp()`, limit)
-	return err
 }
 
 const workflowQuery = `SELECT id,workflow_type,workflow_version,status,

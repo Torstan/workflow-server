@@ -13,16 +13,11 @@ const workerSessionRetention = 24 * time.Hour
 // RunConfig controls periodic DAG maintenance.
 type RunConfig struct {
 	PollInterval time.Duration
-	// ClaimBatch limits the number of REPORTING workflows completed per cycle.
-	ClaimBatch int
 }
 
 func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 	if c.PollInterval <= 0 {
 		return errors.New("scheduler poll interval must be positive")
-	}
-	if c.ClaimBatch <= 0 {
-		return errors.New("scheduler claim batch must be positive")
 	}
 	log := slog.Default()
 	maint := time.NewTicker(c.PollInterval)
@@ -35,7 +30,6 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 		{"reclaim worker executions", func() error { return s.repo.ReclaimExpiredTasks(ctx) }},
 		{"promote dependencies", func() error { return s.repo.PromoteDependencies(ctx) }},
 		{"reconcile workflows", func() error { return s.repo.ReconcileWorkflows(ctx) }},
-		{"complete reporting workflows", func() error { return s.repo.CompleteReportingWorkflows(ctx, c.ClaimBatch) }},
 		{"prune worker sessions", func() error { return s.repo.PruneExpiredWorkerSessions(ctx, workerSessionRetention) }},
 	}
 	for {
@@ -49,9 +43,6 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 				}
 				if err := step.fn(); err != nil {
 					logMaintenanceError(log, ctx, step.name, err)
-					if ctx.Err() != nil {
-						return nil
-					}
 				}
 			}
 		}

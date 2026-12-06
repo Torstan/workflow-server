@@ -15,7 +15,6 @@ const (
 	Ready     = model.Ready
 	Running   = model.Running
 	Waiting   = model.Waiting
-	Reporting = model.Reporting
 	Succeeded = model.Succeeded
 	Failed    = model.Failed
 	Cancelled = model.Cancelled

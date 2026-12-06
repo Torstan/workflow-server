@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/types/known/anypb"
 	workerpb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow/internal/model"
 )
@@ -208,5 +210,69 @@ func TestPruneExpiredWorkerSessionsAndConcurrentReturningWorker(t *testing.T) {
 		if _, online, err := s.GetWorkerStatus(ctx, owner); err != nil || !online {
 			t.Fatalf("iter %d returning worker online=%t err=%v, want true", i, online, err)
 		}
+	}
+}
+
+func TestReconcileWorkflowsCompletesDirectlyToSucceeded(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := newStoreTestPool(t)
+	s := &Postgres{DB: pool}
+
+	const (
+		wid     = "wf-reconcile-direct"
+		tid     = "task-reconcile-direct"
+		owner   = "reconcile-worker"
+		execID  = "exec-reconcile-direct"
+		outType = "type.googleapis.com/demo.Out"
+	)
+	outBytes := []byte("direct-result")
+	if err := s.CreateWorkflow(ctx, model.Workflow{
+		ID: wid, Type: "reconcile", Version: 1, MaxConcurrency: 1,
+		Input:         model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		ResultTaskKey: "s0",
+	}, time.Minute, []NewTask{{
+		ID: tid, Key: "s0", Type: "tp-reconcile", Version: 1,
+		JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PromoteDependencies(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
+		InstanceId: owner, TaskType: "tp-reconcile", TaskVersion: 1,
+	}, execID); err != nil || assigned == nil {
+		t.Fatalf("ClaimTask: %v, %v", assigned, err)
+	}
+	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+		InstanceId:  owner,
+		ExecutionId: execID,
+		WorkflowId:  wid,
+		StepName:    "s0",
+		Status:      workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+		Output:      &anypb.Any{TypeUrl: outType, Value: outBytes},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.ReconcileWorkflows(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var status string
+	var gotType *string
+	var gotData []byte
+	var completedAt *time.Time
+	if err := pool.QueryRow(ctx,
+		`SELECT status,result_type_url,result_data,completed_at FROM workflow WHERE id=$1`, wid,
+	).Scan(&status, &gotType, &gotData, &completedAt); err != nil {
+		t.Fatal(err)
+	}
+	if status != string(model.Succeeded) || completedAt == nil {
+		t.Fatalf("after single ReconcileWorkflows: status=%s completed_at=%v, want SUCCEEDED with non-nil completed_at", status, completedAt)
+	}
+	if gotType == nil || *gotType != outType || !bytes.Equal(gotData, outBytes) {
+		t.Fatalf("result = (%v, %q), want (%q, %q)", gotType, gotData, outType, outBytes)
 	}
 }
