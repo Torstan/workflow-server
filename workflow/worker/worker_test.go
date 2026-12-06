@@ -313,6 +313,9 @@ func TestWorkerCancelsAndReleasesSlotsOnHeartbeatLoss(t *testing.T) {
 		t.Fatalf("unexpected original result: %v", original)
 	}
 	receive(t, ctx, stopped)
+	if elapsed := time.Since(outage); elapsed >= 19500*time.Millisecond {
+		t.Fatalf("heartbeat loss cancellation took %v, want < 19.5s (before 20s server reclaim)", elapsed)
+	}
 	if last := time.Unix(0, p.lastEmptyPull.Load()); !last.After(outage) || time.Since(last) >= 20*time.Second {
 		t.Fatalf("expected idle slot to continue empty pulls during heartbeat outage: last=%v", last)
 	}

@@ -326,20 +326,50 @@ func TestReturningWorkerPullBeforeHeartbeatReclaimsOldRunningOnly(t *testing.T) 
 
 type faultHeartbeatClient struct {
 	pb.WorkerSchedulerClient
-	armed       atomic.Bool
-	outageUntil atomic.Int64 // UnixNano; fail Heartbeat while time.Now().UnixNano() < outageUntil
+	armed             atomic.Bool
+	outageUntil       atomic.Int64 // UnixNano; fail Heartbeat while time.Now().UnixNano() < outageUntil
+	acceptedAt        atomic.Int64 // UnixNano; lower bound of when the initial RUNNING Heartbeat reached the server
+	oldInstanceID     atomic.Pointer[string]
+	recoveredEmptyAt  atomic.Int64 // UnixNano; first successful empty Heartbeat after outage
+	recoveredInstance atomic.Pointer[string]
 }
 
 func (f *faultHeartbeatClient) Heartbeat(ctx context.Context, in *pb.HeartbeatRequest, opts ...grpc.CallOption) (*pb.HeartbeatResponse, error) {
 	if until := f.outageUntil.Load(); until > 0 && time.Now().UnixNano() < until {
 		return nil, status.Error(codes.Unavailable, "injected heartbeat outage")
 	}
+	triggerOutage := false
+	if len(in.GetActiveExecutionIds()) > 0 && f.armed.CompareAndSwap(true, false) {
+		// Delay forwarding the initial RUNNING Heartbeat by 500ms so the server's
+		// 20s window starts ~500ms after the worker's 19s local lease anchor.
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			f.armed.Store(true)
+			return nil, ctx.Err()
+		}
+		triggerOutage = true
+	}
+	beforeCall := time.Now()
 	resp, err := f.WorkerSchedulerClient.Heartbeat(ctx, in, opts...)
-	if err == nil && len(in.GetActiveExecutionIds()) > 0 && f.armed.CompareAndSwap(true, false) {
-		// Trigger an 18.5s outage anchored at the accepted RUNNING heartbeat:
-		// ticks at +1s..+18s fail, outage ends at +18.5s, and the +19s tick
-		// locally expires the execution before sending an empty Heartbeat (<20s server window).
-		f.outageUntil.Store(time.Now().Add(18500 * time.Millisecond).UnixNano())
+	if triggerOutage {
+		if err != nil {
+			f.armed.Store(true)
+			return resp, err
+		}
+		inst := in.GetInstanceId()
+		f.oldInstanceID.Store(&inst)
+		f.acceptedAt.Store(beforeCall.UnixNano())
+		// End the outage 18.8s after server acceptance (~19.3s after worker start):
+		// safely past the worker's 19s local expiry, while leaving the +20s tick's
+		// empty Heartbeat ~500ms inside the server's 20s window.
+		f.outageUntil.Store(time.Now().Add(18800 * time.Millisecond).UnixNano())
+		return resp, nil
+	}
+	if err == nil && len(in.GetActiveExecutionIds()) == 0 && f.outageUntil.Load() > 0 && f.recoveredEmptyAt.Load() == 0 {
+		inst := in.GetInstanceId()
+		f.recoveredInstance.Store(&inst)
+		f.recoveredEmptyAt.Store(time.Now().UnixNano())
 	}
 	return resp, err
 }
@@ -396,6 +426,18 @@ func TestWorkerHeartbeatOutageRecoveryDoesNotOrphanRunningTask(t *testing.T) {
 	case <-firstCancelled:
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for local heartbeat-loss cancellation")
+	}
+
+	// Verify an empty post-outage Heartbeat succeeded before the server's 20s window
+	// elapsed and used a rotated instance ID so the old session stayed silent.
+	eventually(t, func() bool { return proxy.recoveredEmptyAt.Load() != 0 })
+	accepted := time.Unix(0, proxy.acceptedAt.Load())
+	recoveredAt := time.Unix(0, proxy.recoveredEmptyAt.Load())
+	if elapsed := recoveredAt.Sub(accepted); elapsed >= 20*time.Second {
+		t.Fatalf("post-outage empty heartbeat arrived after server 20s window (%v)", elapsed)
+	}
+	if oldInst, newInst := *proxy.oldInstanceID.Load(), *proxy.recoveredInstance.Load(); newInst == "" || newInst == oldInst {
+		t.Fatalf("post-outage empty heartbeat reused old instance ID: old=%q new=%q", oldInst, newInst)
 	}
 
 	// Because the old session must go silent after rotation, Scheduler must still reclaim

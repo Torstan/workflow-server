@@ -255,17 +255,64 @@ func (r *runner) expireOrRotateLocked(now time.Time) error {
 	return nil
 }
 
+func (r *runner) earliestLeaseLocked() (time.Time, bool) {
+	var earliest time.Time
+	for _, e := range r.active {
+		if e.ctx.Err() != nil {
+			continue
+		}
+		if earliest.IsZero() || e.leaseEnds.Before(earliest) {
+			earliest = e.leaseEnds
+		}
+	}
+	return earliest, !earliest.IsZero()
+}
+
 func (r *runner) heartbeat(ctx context.Context) error {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
+	leaseTimer := time.NewTimer(0)
+	leaseTimer.Stop()
+	defer leaseTimer.Stop()
 	for {
+		var expireC <-chan time.Time
+		var wait time.Duration
+		r.mu.Lock()
+		now := time.Now()
+		if earliest, ok := r.earliestLeaseLocked(); ok {
+			wait = earliest.Sub(now)
+			if wait <= 0 {
+				rotErr := r.expireOrRotateLocked(now)
+				r.mu.Unlock()
+				if rotErr != nil {
+					return fmt.Errorf("rotate worker instance ID: %w", rotErr)
+				}
+				continue
+			}
+		}
+		r.mu.Unlock()
+		if wait > 0 {
+			leaseTimer.Reset(wait)
+			expireC = leaseTimer.C
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-expireC:
+			r.mu.Lock()
+			rotErr := r.expireOrRotateLocked(time.Now())
+			r.mu.Unlock()
+			if rotErr != nil {
+				return fmt.Errorf("rotate worker instance ID: %w", rotErr)
+			}
+			continue
 		case <-ticker.C:
+			leaseTimer.Stop()
 		}
+		start := time.Now()
 		r.mu.Lock()
-		if err := r.expireOrRotateLocked(time.Now()); err != nil {
+		if err := r.expireOrRotateLocked(start); err != nil {
 			r.mu.Unlock()
 			return fmt.Errorf("rotate worker instance ID: %w", err)
 		}
@@ -277,7 +324,6 @@ func (r *runner) heartbeat(ctx context.Context) error {
 			}
 		}
 		r.mu.Unlock()
-		start := time.Now()
 		call, cancel := context.WithTimeout(ctx, heartbeatInterval)
 		reply, err := r.client.Heartbeat(call, &pb.HeartbeatRequest{InstanceId: instID, ActiveExecutionIds: ids})
 		cancel()
@@ -294,7 +340,7 @@ func (r *runner) heartbeat(ctx context.Context) error {
 			continue
 		}
 		r.mu.Lock()
-		now := time.Now()
+		now = time.Now()
 		newLease := start.Add(localLossTimeout)
 		for _, id := range ids {
 			e := r.active[id]
