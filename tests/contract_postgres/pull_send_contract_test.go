@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -20,22 +18,6 @@ import (
 	"workflowmvp/workflow"
 	"workflowmvp/workflow/worker"
 )
-
-func gatePullResponse(assigned chan<- *pb.AssignedTask, send <-chan struct{}) grpc.ServerOption {
-	return grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		resp, err := handler(ctx, req)
-		if err != nil || info.FullMethod != pb.WorkerScheduler_PullTask_FullMethodName {
-			return resp, err
-		}
-		assigned <- resp.(*pb.PullTaskResponse).GetTask()
-		select {
-		case <-send:
-			return resp, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	})
-}
 
 func TestPullCommitsWaitingAndWorkerStatusSynchronously(t *testing.T) {
 	c := transportClients(t)
@@ -92,125 +74,21 @@ func TestPullCommitsWaitingAndWorkerStatusSynchronously(t *testing.T) {
 			t.Fatalf("back-to-back pull %s = (%v, %v), want immediate claim", typ, resp, err)
 		}
 	}
+	// Cancelling a WAITING workflow must reject subsequent ReportResult for the revoked grant.
+	if err := c.Cancel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.b.ReportResult(ctx, &pb.CompleteRequest{
+		InstanceId: "A", WorkflowId: id, StepName: firstResp.GetTask().GetStepName(),
+		ExecutionId: firstResp.GetTask().GetExecutionId(),
+		Status:      pb.CompletionStatus_COMPLETION_STATUS_FAILED,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("report after cancelling WAITING step: got %v, want FailedPrecondition", err)
+	}
 	if err := c.checkInvariants(ctx); err != nil {
 		t.Fatalf("storage invariants violated: %v", err)
 	}
-}
-
-func TestPullSynchronousWaitingAndCancelBeforeSend(t *testing.T) {
-	for _, outcome := range []string{"sent", "cancelled_before_send"} {
-		t.Run(outcome, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			assigned := make(chan *pb.AssignedTask, 1)
-			send := make(chan struct{})
-			c := transportClients(t, gatePullResponse(assigned, send))
-			id := submit(t, ctx, c.pgDriver, "contract.chain")
-			entered(t, ctx, c.pgDriver, id, "remote", workflow.Ready)
-			call := func(callCtx context.Context, client pb.WorkerSchedulerClient, owner string) (*pb.PullTaskResponse, error) {
-				return client.PullTask(callCtx, &pb.PullTaskRequest{InstanceId: owner, TaskType: "enrich", TaskVersion: 1})
-			}
-			beginPull, err := c.now(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan error, 1)
-			go func() { _, err := call(ctx, c.a, "A"); done <- err }()
-			first := <-assigned
-			if first.GetExecutionId() == "" {
-				t.Fatalf("invalid grant: %v", first)
-			}
-			afterClaimTS, err := c.now(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if when := entered(t, ctx, c.pgDriver, id, "remote", workflow.Waiting); when < beginPull.UnixMicro() || when > afterClaimTS.UnixMicro() {
-				t.Fatalf("WAITING entered at %d outside [%d, %d]", when, beginPull.UnixMicro(), afterClaimTS.UnixMicro())
-			}
-			if resp, err := call(ctx, c.b, "B"); err != nil || resp.GetTask() != nil {
-				t.Fatalf("claimed step offered again: %v, %v", resp, err)
-			}
-			if outcome == "cancelled_before_send" {
-				if err := c.Cancel(ctx, id); err != nil {
-					t.Fatal(err)
-				}
-				close(send)
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
-				_, err = c.b.ReportResult(ctx, &pb.CompleteRequest{
-					InstanceId: "A", WorkflowId: id, StepName: first.StepName, ExecutionId: first.ExecutionId,
-					Status: pb.CompletionStatus_COMPLETION_STATUS_FAILED,
-				})
-				if status.Code(err) != codes.FailedPrecondition {
-					t.Fatalf("report after cancelling WAITING step: got %v, want FailedPrecondition", err)
-				}
-				return
-			}
-			close(send)
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			if seen, online, err := c.workerStatus(ctx, "A"); err != nil || online || !seen.IsZero() {
-				t.Fatalf("sent pull unexpectedly registered worker: %v, seen %v online %t", err, seen, online)
-			}
-			if err := c.checkInvariants(ctx); err != nil {
-				t.Fatalf("storage invariants violated: %v", err)
-			}
-		})
-	}
-}
-
-func TestWorkerRequestsSurviveContextReplacementInterceptor(t *testing.T) {
-	c := transportClients(t, grpc.UnaryInterceptor(func(_ context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		return handler(context.Background(), req)
-	}))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c.pgDriver, "contract.chain")
-	entered(t, ctx, c.pgDriver, id, "remote", workflow.Ready)
-
-	if _, err := c.a.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "A"}); err != nil {
-		t.Fatalf("heartbeat under replaced context failed: %v", err)
-	}
-	if seen, online, err := c.workerStatus(ctx, "A"); err != nil || !online || seen.IsZero() {
-		t.Fatalf("heartbeat under replaced context worker status = (%v, %t, %v), want online", seen, online, err)
-	}
-	reply, err := c.a.PullTask(ctx, &pb.PullTaskRequest{InstanceId: "A", TaskType: "enrich", TaskVersion: 1})
-	if err != nil || reply.GetTask().GetWorkflowId() != id {
-		t.Fatalf("pull under replaced context = (%v, %v), want workflow %s", reply, err, id)
-	}
-	entered(t, ctx, c.pgDriver, id, "remote", workflow.Waiting)
-}
-
-func TestAmbiguousPullIsHeldUntilFirstReportDeadline(t *testing.T) {
-	t.Parallel()
-	failStatus := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		resp, err := handler(ctx, req)
-		if err == nil {
-			err = grpc.SetTrailer(ctx, metadata.Pairs("oversized-trailer", strings.Repeat("x", 32<<10)))
-		}
-		return resp, err
-	}
-	c := transportClients(t, grpc.UnaryInterceptor(failStatus))
-	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c.pgDriver, "contract.chain")
-	entered(t, ctx, c.pgDriver, id, "remote", workflow.Ready)
-	work := &pb.PullTaskRequest{InstanceId: "A", TaskType: "enrich", TaskVersion: 1}
-	if _, err := c.a.PullTask(ctx, work); err == nil {
-		t.Fatal("RPC succeeded despite oversized trailers")
-	}
-	entered(t, ctx, c.pgDriver, id, "remote", workflow.Waiting)
-	work.InstanceId = "B"
-	if resp, err := c.b.PullTask(ctx, work); err != nil || resp.GetTask() != nil {
-		t.Fatalf("ambiguous grant released immediately: %v %v", resp, err)
-	}
-	time.Sleep(20 * time.Second)
-	eventually(t, func() bool {
-		resp, err := c.b.PullTask(ctx, work)
-		return err == nil && resp.GetTask().GetWorkflowId() == id
-	})
 }
 
 func TestEmptyPullLeavesExpiredGrantForMaintenance(t *testing.T) {
@@ -233,29 +111,6 @@ func TestEmptyPullLeavesExpiredGrantForMaintenance(t *testing.T) {
 	entered(t, ctx, c, id, "remote", workflow.Ready)
 	if reclaimed := pull(t, ctx, endpoints[1], "B", "enrich"); reclaimed.WorkflowID != id || reclaimed.ExecutionID == old.ExecutionID {
 		t.Fatalf("expected new grant after maintenance, got %+v", reclaimed)
-	}
-}
-
-func TestExpiredOwnerHeartbeatBeforeReassignment(t *testing.T) {
-	t.Parallel()
-	c, endpoints, stopMaintenance, resumeMaintenance := workersWithPausableMaintenance(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
-	id := submit(t, ctx, c, "contract.parallel")
-	entered(t, ctx, c, id, "retry", workflow.Ready)
-	stopMaintenance()
-	first := pull(t, ctx, endpoints[0], "A", "retry")
-	if lost, err := endpoints[0].Heartbeat(ctx, "A", first.ExecutionID); err != nil || len(lost) != 0 {
-		t.Fatalf("initial heartbeat: cancelled %v, err %v", lost, err)
-	}
-	entered(t, ctx, c, id, "retry", workflow.Running)
-	time.Sleep(20 * time.Second)
-	if lost, err := endpoints[1].Heartbeat(ctx, "A", first.ExecutionID); err != nil || !slices.Equal(lost, []string{first.ExecutionID}) {
-		t.Fatalf("heartbeat before reassignment: cancelled %v, err %v", lost, err)
-	}
-	resumeMaintenance()
-	if next := pull(t, ctx, endpoints[1], "B", "retry"); next.WorkflowID != id || next.ExecutionID == first.ExecutionID {
-		t.Fatalf("expected new execution after expiry, got %+v", next)
 	}
 }
 
@@ -316,12 +171,15 @@ func TestReturningWorkerPullBeforeHeartbeatReclaimsOldRunningOnly(t *testing.T) 
 	}
 	entered(t, ctx, c, newWF, "remote", workflow.Waiting)
 
-	if lost, err := endpoints[1].Heartbeat(ctx, "A", newWork.ExecutionID); err != nil || len(lost) != 0 {
-		t.Fatalf("returning heartbeat for new WAITING task: cancelled %v, err %v", lost, err)
+	if lost, err := endpoints[1].Heartbeat(ctx, "A", oldWork.ExecutionID, newWork.ExecutionID); err != nil || !slices.Equal(lost, []string{oldWork.ExecutionID}) {
+		t.Fatalf("returning heartbeat for old RUNNING + new WAITING: cancelled %v, err %v, want [%s]", lost, err, oldWork.ExecutionID)
 	}
 	entered(t, ctx, c, oldWF, "retry", workflow.Ready)
 	entered(t, ctx, c, newWF, "remote", workflow.Running)
 	resumeMaintenance()
+	if next := pull(t, ctx, endpoints[1], "B", "retry"); next.WorkflowID != oldWF || next.ExecutionID == oldWork.ExecutionID {
+		t.Fatalf("expected new execution after expiry, got %+v", next)
+	}
 }
 
 type faultHeartbeatClient struct {

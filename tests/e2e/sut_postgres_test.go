@@ -54,7 +54,6 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) dagSystem {
 		go func() { gDone <- grpcSrv.Serve(lis) }()
 
 		biz := app.New(wf)
-		biz.Register("demo.process", demo.Builder{})
 		biz.Register("demo.async", demo.AsyncBuilder{})
 		httpSrv := httptest.NewServer((&app.HTTPServer{App: biz, Log: quiet}).Handler())
 

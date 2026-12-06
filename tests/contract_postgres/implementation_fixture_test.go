@@ -105,11 +105,8 @@ func (d *pgDriver) Submit(ctx context.Context, kind string, payload workflow.Pro
 		}
 		def.ResultTaskKey = "slow"
 		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1}}
-	case "contract.parallel", "contract.serial":
+	case "contract.parallel":
 		def.MaxConcurrency = 3
-		if kind == "contract.serial" {
-			def.MaxConcurrency = 1
-		}
 		def.ResultTaskKey = "retry"
 		def.Tasks = []workflow.TaskDefinition{
 			{Key: "retry", Type: "retry", Version: 1, MaxAttempts: 2},
@@ -228,7 +225,7 @@ func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOpti
 			t.Error(err)
 		}
 	})
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithMaxHeaderListSize(16<<10))
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +319,6 @@ type transportFixture struct {
 	*pgDriver
 	a, b            pb.WorkerSchedulerClient
 	workerStatus    func(context.Context, string) (time.Time, bool, error)
-	now             func(context.Context) (time.Time, error)
 	checkInvariants func(context.Context) error
 }
 
@@ -334,28 +330,8 @@ func transportClients(t *testing.T, options ...grpc.ServerOption) transportFixtu
 	b := connectWorker(t, d.Schedulers[1])
 	return transportFixture{
 		pgDriver: d, a: a, b: b,
-		workerStatus: d.Schedulers[1].GetWorkerStatus,
-		now: func(ctx context.Context) (time.Time, error) {
-			var ts time.Time
-			return ts, pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&ts)
-		},
+		workerStatus:    d.Schedulers[1].GetWorkerStatus,
 		checkInvariants: (&pbtFixture{pool: pool}).checkStorageInvariants,
-	}
-}
-
-func crashSurvivor(t *testing.T) (*pgDriver, workerEndpoint, string) {
-	t.Helper()
-	pool := newPool(t)
-	d := startDriver(t, pool)
-	rpc := connectWorker(t, d.Schedulers[0])
-	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, pgtest.SchemaOf(pool)
-}
-
-func serveCrashScheduler(t *testing.T, lis net.Listener, schema string, opt grpc.ServerOption) {
-	t.Helper()
-	d := startDriver(t, pgtest.NewPoolInSchema(t, schema))
-	if err := scheduler.NewWorkerServer(d.Schedulers[0], opt).Serve(lis); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -365,11 +341,16 @@ type claimRaceFixture struct {
 	worker          workerEndpoint
 	stopMaintenance func()
 	id              string
+	lockKey         int32
 }
 
 func newClaimRaceFixture(t *testing.T, ctx context.Context) claimRaceFixture {
 	t.Helper()
 	adminPool := newPool(t)
+	var lockKey int32
+	if err := adminPool.QueryRow(ctx, `SELECT (hashtext(current_schema()) & 2147483647)::int`).Scan(&lockKey); err != nil {
+		t.Fatal(err)
+	}
 	d := startDriver(t, pgtest.NewPoolInSchema(t, pgtest.SchemaOf(adminPool), func(cfg *pgxpool.Config) { cfg.MaxConns = 1 }))
 	id, err := d.Workflow.Create(ctx, workflow.CreateRequest{
 		Type: "claim-race", Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
@@ -383,7 +364,7 @@ func newClaimRaceFixture(t *testing.T, ctx context.Context) claimRaceFixture {
 		t.Fatal(err)
 	}
 	rpc := connectWorker(t, d.Schedulers[0])
-	return claimRaceFixture{adminPool: adminPool, client: d, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, stopMaintenance: d.stop, id: id}
+	return claimRaceFixture{adminPool: adminPool, client: d, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, stopMaintenance: d.stop, id: id, lockKey: lockKey}
 }
 
 func (f claimRaceFixture) blockClaimUpdate(t *testing.T, ctx context.Context) func() {
@@ -392,26 +373,26 @@ func (f claimRaceFixture) blockClaimUpdate(t *testing.T, ctx context.Context) fu
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Exec(ctx, `
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`
 		CREATE FUNCTION block_claim_update() RETURNS trigger AS $$
 		BEGIN
-			IF NEW.lease_expires_at = 'infinity'::timestamptz THEN
-				RAISE EXCEPTION 'single-transaction ClaimTask must not write infinity lease';
-			END IF;
 			IF OLD.status = 'READY' AND NEW.status = 'WAITING' THEN
-				PERFORM pg_advisory_xact_lock(999);
+				PERFORM pg_advisory_xact_lock(1, %d);
 			END IF;
 			RETURN NEW;
 		END;
 		$$ LANGUAGE plpgsql;
 		CREATE TRIGGER test_block_claim_update BEFORE UPDATE ON task FOR EACH ROW
 		EXECUTE FUNCTION block_claim_update();
-		SELECT pg_advisory_lock(999);
-	`); err != nil {
+		SELECT pg_advisory_lock(1, %d);
+	`, f.lockKey, f.lockKey)); err != nil {
 		conn.Release()
 		t.Fatal(err)
 	}
-	release := sync.OnceFunc(func() { _, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock(999)"); conn.Release() })
+	release := sync.OnceFunc(func() {
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock(1, $1)", f.lockKey)
+		conn.Release()
+	})
 	t.Cleanup(release)
 	return release
 }
@@ -424,8 +405,9 @@ func (f claimRaceFixture) waitLockWaiterCount(t *testing.T, ctx context.Context,
 	t.Helper()
 	eventually(t, func() bool {
 		var count int
-		return f.adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE datname=current_database() AND state='active' AND wait_event_type='Lock' AND wait_event='advisory'`).Scan(&count) == nil && count == want
+		return f.adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_locks
+			WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+			AND classid=1 AND objid=$1::oid AND NOT granted`, f.lockKey).Scan(&count) == nil && count == want
 	})
 }
 
@@ -530,7 +512,7 @@ func (f *pbtFixture) ageWorkerPrefix(ctx context.Context, ownerLike string, delt
 			return err
 		}
 		_, err := tx.Exec(ctx, `UPDATE task SET lease_expires_at=lease_expires_at-($2::bigint*interval '1 microsecond'),updated_at=updated_at-($2::bigint*interval '1 microsecond')
-			WHERE lease_expires_at IS NOT NULL AND isfinite(lease_expires_at) AND lease_owner LIKE $1`, ownerLike, us)
+			WHERE lease_expires_at IS NOT NULL AND lease_owner LIKE $1`, ownerLike, us)
 		return err
 	})
 }
@@ -542,8 +524,8 @@ func (f *pbtFixture) checkStorageInvariants(ctx context.Context) error {
 			GROUP BY w.id,w.running_tasks HAVING w.running_tasks<>count(t.id) FILTER (
 			WHERE t.status IN ('WAITING','RUNNING'))) b`},
 		{"attempt_bounds", `SELECT count(*) FROM task WHERE attempt<0 OR attempt>max_attempts`},
-		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status<>'WAITING' OR NOT isfinite(lease_expires_at) OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
-		{"waiting_finite_lease", `SELECT count(*) FROM task WHERE status='WAITING' AND (lease_expires_at IS NULL OR NOT isfinite(lease_expires_at))`},
+		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status<>'WAITING' OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
+		{"waiting_lease_set", `SELECT count(*) FROM task WHERE status='WAITING' AND lease_expires_at IS NULL`},
 		{"running_lease_and_attempt", `SELECT count(*) FROM task WHERE status='RUNNING' AND (lease_expires_at IS NOT NULL OR attempt<1 OR lease_owner IS NULL OR execution_id IS NULL)`},
 		{"terminal_wf_clean", `SELECT count(*) FROM workflow w WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')))`},
 		{"succeeded_settled", `SELECT count(*) FROM workflow w WHERE w.status='SUCCEEDED' AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED')))`},

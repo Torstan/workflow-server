@@ -22,7 +22,7 @@ func TestClaimTaskRollsBackSingleTransactionOnCancel(t *testing.T) {
 	entered(t, ctx, f.client, f.id, "C", workflow.Ready)
 	f.stopMaintenance()
 
-	// Block the single-transaction READY->WAITING update and forbid any 'infinity' lease write.
+	// Block the single-transaction READY->WAITING update while cancelling PullTask.
 	releaseBlock := f.blockClaimUpdate(t, ctx)
 	pullCtx, cancelPull := context.WithCancel(ctx)
 	pullDone := make(chan error, 1)

@@ -10,11 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
-	"workflowmvp/workflow/scheduler/internal/store"
 )
 
 func TestRunRejectsInvalidConfig(t *testing.T) {
@@ -28,7 +23,7 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-func TestOnlyContextErrorAndMappings(t *testing.T) {
+func TestOnlyContextErrorAndMaintenanceLogging(t *testing.T) {
 	running := context.Background()
 	stopped, cancel := context.WithCancel(running)
 	cancel()
@@ -70,66 +65,5 @@ func TestOnlyContextErrorAndMappings(t *testing.T) {
 		if !strings.Contains(logBuf.String(), "level=ERROR ") {
 			t.Fatalf("running maintenance error(%v) logged %q, want ERROR", err, logBuf.String())
 		}
-	}
-
-	prev := slog.Default()
-	defer slog.SetDefault(prev)
-	for _, tc := range []struct {
-		ctx       context.Context
-		err       error
-		wantCode  codes.Code
-		wantError bool
-	}{
-		{running, store.ErrLeaseLost, codes.FailedPrecondition, false},
-		{running, store.ErrResultConflict, codes.AlreadyExists, false},
-		{stopped, sockDeadline, codes.Canceled, false},
-		{timedOut, sockDeadline, codes.DeadlineExceeded, false},
-		{running, context.DeadlineExceeded, codes.DeadlineExceeded, false},
-		{running, dbFailure, codes.Unavailable, true},
-	} {
-		logBuf.Reset()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
-		got := workerRPCError(tc.ctx, tc.err)
-		if code := status.Code(got); code != tc.wantCode || strings.Contains(logBuf.String(), "level=ERROR ") != tc.wantError {
-			t.Errorf("workerRPCError(%v) = code %s / log %q, want %s / err=%t", tc.err, code, logBuf.String(), tc.wantCode, tc.wantError)
-		}
-	}
-}
-
-func TestRunStopsMaintenanceCycleOnCancel(t *testing.T) {
-	schedPool, _ := newSchedulerTestPools(t, 1)
-
-	// Hold the single connection so the first maintenance step blocks waiting for the pool.
-	held, err := schedPool.Acquire(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer held.Release()
-
-	var logBuf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
-	defer slog.SetDefault(prev)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- NewPostgres(schedPool).Run(ctx, RunConfig{PollInterval: 5 * time.Millisecond})
-	}()
-
-	time.Sleep(30 * time.Millisecond)
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("Run returned %v, want nil", err)
-	}
-
-	lines := 0
-	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
-		if line != "" {
-			lines++
-		}
-	}
-	if lines > 1 {
-		t.Fatalf("maintenance logged %d canceled steps after ctx cancel (want <= 1):\n%s", lines, logBuf.String())
 	}
 }

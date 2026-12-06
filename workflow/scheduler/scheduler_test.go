@@ -56,14 +56,16 @@ func TestCreateRejectsInvalidCommandsBeforeStore(t *testing.T) {
 }
 
 func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
-	svc := &workerService{}
+	client := startTestWorkerRPC(t, &Scheduler{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
 	for _, req := range []*pb.PullTaskRequest{
 		{TaskType: "tp", TaskVersion: 1},
 		{InstanceId: "w", TaskVersion: 1},
 		{InstanceId: "w", TaskType: "tp", TaskVersion: 0},
 	} {
-		if _, err := svc.PullTask(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+		if _, err := client.PullTask(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("PullTask(%v) = %v, want InvalidArgument", req, err)
 		}
 	}
@@ -72,7 +74,7 @@ func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
 		{InstanceId: "w", ActiveExecutionIds: []string{""}},
 		{InstanceId: "w", ActiveExecutionIds: []string{"a", "a"}},
 	} {
-		if _, err := svc.Heartbeat(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+		if _, err := client.Heartbeat(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("Heartbeat(%v) = %v, want InvalidArgument", req, err)
 		}
 	}
@@ -83,7 +85,7 @@ func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
 		{InstanceId: "i", WorkflowId: "w", StepName: "s", ExecutionId: "e", Status: pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED, Output: &anypb.Any{Value: []byte("v")}},
 		{InstanceId: "i", WorkflowId: "w", StepName: "s", ExecutionId: "e", Status: pb.CompletionStatus_COMPLETION_STATUS_FAILED, Output: &anypb.Any{TypeUrl: "type.googleapis.com/x"}},
 	} {
-		if _, err := svc.ReportResult(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+		if _, err := client.ReportResult(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("ReportResult(%v) = %v, want InvalidArgument", req, err)
 		}
 	}

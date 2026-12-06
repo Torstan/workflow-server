@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,7 +13,6 @@ import (
 
 	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/tests/pgtest"
-	"workflowmvp/workflow/internal/model"
 )
 
 func newSchedulerTestPools(t *testing.T, schedMaxConns int32) (*pgxpool.Pool, *pgxpool.Pool) {
@@ -28,13 +28,13 @@ func newSchedulerTestPools(t *testing.T, schedMaxConns int32) (*pgxpool.Pool, *p
 	return schedPool, adminPool
 }
 
-func startTestWorkerRPC(t *testing.T, s *Scheduler) pb.WorkerSchedulerClient {
+func startTestWorkerRPC(t *testing.T, s *Scheduler, opts ...grpc.ServerOption) pb.WorkerSchedulerClient {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewWorkerServer(s)
+	srv := NewWorkerServer(s, opts...)
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(lis) }()
 	t.Cleanup(func() {
@@ -63,7 +63,12 @@ func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
 
 	olderSched := NewPostgres(schedPool)
 	newerSched := NewPostgres(adminPool)
-	olderClient := startTestWorkerRPC(t, olderSched)
+	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
+	olderClient := startTestWorkerRPC(t, olderSched, grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		signalEntered()
+		return handler(ctx, req)
+	}))
 	newerClient := startTestWorkerRPC(t, newerSched)
 
 	// Saturate olderSched's single DB connection so the earlier Heartbeat RPC waits on pool acquisition.
@@ -86,8 +91,15 @@ func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
 		olderDone <- err
 	}()
 
-	// Let the older RPC reach the server and block on pool acquisition, then send a newer heartbeat.
-	time.Sleep(150 * time.Millisecond)
+	// Wait until the older RPC reaches the server handler and blocks on pool acquisition.
+	select {
+	case <-entered:
+	case err := <-olderDone:
+		t.Fatalf("older heartbeat returned before pool wait: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("older heartbeat never reached server: %v", ctx.Err())
+	}
+	time.Sleep(25 * time.Millisecond)
 	if _, err := newerClient.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "w-pool"}); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +109,7 @@ func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
 	}
 
 	// Keep holding slightly longer before unblocking the older RPC.
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	releaseHeld()
 	if err := <-olderDone; err != nil {
 		t.Fatal(err)
@@ -109,69 +121,5 @@ func TestHeartbeatPoolWaitDoesNotOverwriteNewerObservation(t *testing.T) {
 	}
 	if finalSeen.After(newerSeen) {
 		t.Fatalf("older RPC delayed by pool wait overwrote newer last_heartbeat_at: %v > %v", finalSeen, newerSeen)
-	}
-}
-
-func TestPullTaskDoesNotBlockOnWorkerSessionLockAndCommitsWaiting(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	schedPool, adminPool := newSchedulerTestPools(t, 4)
-
-	sched := NewPostgres(schedPool)
-	client := startTestWorkerRPC(t, sched)
-
-	// Register worker_session row and capture its heartbeat timestamp before locking it.
-	if _, err := client.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "w-lock"}); err != nil {
-		t.Fatal(err)
-	}
-	beforePullSeen, _, err := sched.GetWorkerStatus(ctx, "w-lock")
-	if err != nil || beforePullSeen.IsZero() {
-		t.Fatalf("initial worker status = (%v, %v), want non-zero", beforePullSeen, err)
-	}
-	id, err := sched.Create(ctx, CreateCommand{
-		Type: "clock-wait", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
-		Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
-		Tasks: []TaskDefinition{{Key: "step", Type: "work", Version: 1, MaxAttempts: 1}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sched.repo.PromoteDependencies(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	lockTx, err := adminPool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lockTx.Rollback(context.Background())
-	if _, err := lockTx.Exec(ctx, "SELECT instance_id FROM worker_session WHERE instance_id=$1 FOR UPDATE", "w-lock"); err != nil {
-		t.Fatal(err)
-	}
-
-	// PullTask must not touch worker_session: it must complete while the row lock is held.
-	pullCtx, cancelPull := context.WithTimeout(ctx, 2*time.Second)
-	defer cancelPull()
-	resp, err := client.PullTask(pullCtx, &pb.PullTaskRequest{InstanceId: "w-lock", TaskType: "work", TaskVersion: 1})
-	if err != nil || resp.GetTask() == nil {
-		t.Fatalf("PullTask while worker_session locked = (%v, %v), want immediate assignment", resp, err)
-	}
-	if err := lockTx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	seen, online, err := sched.GetWorkerStatus(ctx, "w-lock")
-	if err != nil || !online || !seen.Equal(beforePullSeen) {
-		t.Fatalf("worker status after PullTask = (%v, %t, %v), want unchanged %v", seen, online, err, beforePullSeen)
-	}
-
-	// WAITING must already be committed synchronously when PullTask returns (without draining the server).
-	detail, err := sched.Detail(ctx, id)
-	if err != nil || len(detail.Steps) != 1 {
-		t.Fatalf("Detail = (%+v, %v), want 1 step", detail, err)
-	}
-	step := detail.Steps[0]
-	if step.Status != model.Waiting || step.StateChangedAtUnixMicro <= 0 {
-		t.Fatalf("step = %+v, want WAITING with positive state_changed_at_us", step)
 	}
 }

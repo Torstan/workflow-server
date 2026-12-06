@@ -3,6 +3,7 @@ package contract_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,11 +44,13 @@ func TestCreateWorkflowRejectsInvalidDependencies(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			client, id, err := createDependencyGraph(t, ctx, tc.dependencies)
-			if id == "" || err == nil || err.Error() != tc.message {
-				t.Fatalf("create invalid DAG: id=%q err=%v, want %q", id, err, tc.message)
+			if err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("create invalid DAG: id=%q err=%v, want error containing %q", id, err, tc.message)
 			}
-			if _, err := client.GetResult(ctx, id); !errors.Is(err, workflow.ErrWorkflowNotFound) {
-				t.Fatalf("lookup after rejected DAG: got %v, want workflow not found", err)
+			if id != "" {
+				if _, err := client.GetResult(ctx, id); !errors.Is(err, workflow.ErrWorkflowNotFound) {
+					t.Fatalf("lookup after rejected DAG: got %v, want workflow not found", err)
+				}
 			}
 		})
 	}

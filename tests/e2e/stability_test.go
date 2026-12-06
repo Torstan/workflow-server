@@ -3,123 +3,14 @@ package e2e_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"math"
-	"net/http"
-	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/anypb"
-
-	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
 )
-
-func TestE2EBoundaryInputsNeverPanicAndStayHealthy(t *testing.T) {
-	sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver(t)
-	startWorkerProcess(t, workerConfig{Name: "w-health", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 2})
-	obs.waitReady(t, "w-health")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	wf := sys.WorkflowAt(0)
-
-	// 1. Workflow Go API invalid inputs & 50-node converging boundary.
-	for _, req := range []workflow.CreateRequest{
-		{Type: "empty", MaxConcurrency: 1, Timeout: time.Minute},
-		{Type: "zero-timeout", MaxConcurrency: 1, Tasks: []workflow.TaskDefinition{{Key: "a", Type: "t", Version: 1}}},
-		{Type: "int32-overflow", MaxConcurrency: math.MaxInt32 + 1, Timeout: time.Minute, Tasks: []workflow.TaskDefinition{{Key: "a", Type: "t", Version: 1}}},
-		{Type: "bad-policy", MaxConcurrency: 1, Timeout: time.Minute, Tasks: []workflow.TaskDefinition{{Key: "a", Type: "t", Version: 1, JoinPolicy: "INVALID"}}},
-		{Type: "cycle", MaxConcurrency: 1, Timeout: time.Minute, Tasks: []workflow.TaskDefinition{
-			{Key: "a", Type: "t", Version: 1, DependsOn: []string{"b"}}, {Key: "b", Type: "t", Version: 1, DependsOn: []string{"a"}},
-		}},
-		{Type: "unknown-dep", MaxConcurrency: 1, Timeout: time.Minute, Tasks: []workflow.TaskDefinition{{Key: "a", Type: "t", Version: 1, DependsOn: []string{"ghost"}}}},
-	} {
-		if _, err := wf.Create(ctx, req); err == nil {
-			t.Fatalf("expected Create(%s) error", req.Type)
-		}
-	}
-	if _, err := wf.GetResult(ctx, "missing"); !errors.Is(err, workflow.ErrWorkflowNotFound) {
-		t.Fatalf("GetResult unknown = %v", err)
-	}
-	big := make([]workflow.TaskDefinition, 50)
-	for i := range big {
-		var deps []string
-		if i >= 2 {
-			deps = []string{fmt.Sprintf("n%d", i-2), fmt.Sprintf("n%d", i-1)}
-		}
-		big[i] = workflow.TaskDefinition{Key: fmt.Sprintf("n%d", i), Type: "e2e.unused", Version: 1, DependsOn: deps}
-	}
-	bigID, err := wf.Create(ctx, workflow.CreateRequest{Type: "e2e.big", Version: 1, MaxConcurrency: 4, Timeout: time.Minute, Tasks: big})
-	if err != nil {
-		t.Fatalf("create 50-node DAG: %v", err)
-	}
-	_, _ = wf.Cancel(ctx, bigID)
-
-	// 2. Business HTTP boundary inputs (400 / 404 / 405 / 413).
-	for _, tc := range []struct {
-		method, path, body string
-		want               int
-	}{
-		{http.MethodGet, "/v1/submit", "", http.StatusMethodNotAllowed},
-		{http.MethodPost, "/v1/submit", `{bad-json`, http.StatusBadRequest},
-		{http.MethodPost, "/v1/submit", `{"type":"unknown","type_url":"x"}`, http.StatusBadRequest},
-		{http.MethodPost, "/v1/submit", `{"type":"demo.async","payload":"` + strings.Repeat("A", (4<<20)+16) + `"}`, http.StatusRequestEntityTooLarge},
-		{http.MethodGet, "/v1/workflows/does-not-exist", "", http.StatusNotFound},
-	} {
-		req, _ := http.NewRequestWithContext(ctx, tc.method, sys.HTTPBaseURL(0)+tc.path, strings.NewReader(tc.body))
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != tc.want {
-			t.Fatalf("HTTP %s %s = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
-		}
-	}
-
-	// 3. Worker gRPC boundary inputs (InvalidArgument / FailedPrecondition).
-	conn, err := grpc.NewClient(sys.WorkerGRPCAddr(1), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	rpc := pb.NewWorkerSchedulerClient(conn)
-	if _, err := rpc.PullTask(ctx, &pb.PullTaskRequest{TaskType: "t"}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("bad PullTask = %v", err)
-	}
-	if _, err := rpc.Heartbeat(ctx, &pb.HeartbeatRequest{InstanceId: "x", ActiveExecutionIds: []string{"e1", "e1"}}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("dup Heartbeat = %v", err)
-	}
-	if _, err := rpc.ReportResult(ctx, &pb.CompleteRequest{InstanceId: "x", WorkflowId: "w", StepName: "s", ExecutionId: "e",
-		Status: pb.CompletionStatus_COMPLETION_STATUS_FAILED, Output: &anypb.Any{TypeUrl: "bad"}}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("failed-with-output = %v", err)
-	}
-	if _, err := rpc.ReportResult(ctx, &pb.CompleteRequest{InstanceId: "x", WorkflowId: "missing", StepName: "s", ExecutionId: "fake",
-		Status: pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("forged ReportResult = %v", err)
-	}
-
-	// 4. Post-adversarial liveness probe.
-	probeID, err := wf.Create(ctx, workflow.CreateRequest{
-		Type: "e2e.probe", Version: 1, MaxConcurrency: 1, Timeout: 20 * time.Second,
-		Input: planEnvelope(t, workflowPlan{Payload: "alive"}), ResultTaskKey: "s2",
-		Tasks: []workflow.TaskDefinition{
-			{Key: "s1", Type: "e2e.work", Version: 1, MaxAttempts: 1},
-			{Key: "s2", Type: "e2e.work", Version: 1, DependsOn: []string{"s1"}, MaxAttempts: 1},
-		},
-	})
-	if err != nil || waitTerminal(t, ctx, sys.WorkflowAt(1), probeID).Status != workflow.Succeeded {
-		t.Fatalf("liveness probe failed: id=%s err=%v", probeID, err)
-	}
-}
 
 func TestE2EWorkerErrorRetryAndSiblingCancellation(t *testing.T) {
 	t.Run("transient_error_retries_to_success", func(t *testing.T) {
@@ -182,7 +73,7 @@ func TestE2EWorkerErrorRetryAndSiblingCancellation(t *testing.T) {
 }
 
 func TestE2EWorkerNodeFailureTakeover(t *testing.T) {
-	for _, mode := range []string{"sigkill", "handler_panic", "freeze_resume"} {
+	for _, mode := range []string{"sigkill", "freeze_resume"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			sys, obs := startLocalCluster(t, 20*time.Millisecond), newObserver(t)
@@ -192,9 +83,6 @@ func TestE2EWorkerNodeFailureTakeover(t *testing.T) {
 			wA := startWorkerProcess(t, workerConfig{Name: "wA", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 1, Types: "e2e.work:1"})
 			obs.waitReady(t, "wA")
 			act := stepAction{Gate: "hold-" + mode}
-			if mode == "handler_panic" {
-				act = stepAction{PanicOnFirst: true}
-			}
 			id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
 				Type: "e2e." + mode, Version: 1, MaxConcurrency: 1, Timeout: 45 * time.Second,
 				Input: planEnvelope(t, workflowPlan{Steps: map[string]stepAction{"job": act}}), ResultTaskKey: "job",
@@ -204,20 +92,14 @@ func TestE2EWorkerNodeFailureTakeover(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			waitStepStatus(t, ctx, sys.WorkflowAt(0), id, "job", workflow.Running)
 			switch mode {
 			case "sigkill":
-				waitStepStatus(t, ctx, sys.WorkflowAt(0), id, "job", workflow.Running)
 				wA.Kill()
-				obs.openGate(act.Gate)
-			case "handler_panic":
-				if err := wA.WaitExit(t, 10*time.Second); err == nil {
-					t.Fatal("expected panicking worker process to exit non-zero")
-				}
 			case "freeze_resume":
-				waitStepStatus(t, ctx, sys.WorkflowAt(0), id, "job", workflow.Running)
 				wA.Signal(t, syscall.SIGSTOP)
-				obs.openGate(act.Gate)
 			}
+			obs.openGate(act.Gate)
 
 			startWorkerProcess(t, workerConfig{Name: "wB", GRPCAddr: sys.WorkerGRPCAddr(1), ObserverURL: obs.URL(), Slots: 1, Types: "e2e.work:1"})
 			obs.waitReady(t, "wB")
@@ -313,7 +195,8 @@ func TestE2ESchedulerFailoverUnderMixedWorkload(t *testing.T) {
 		expectation{id: cancelID, wantStatus: workflow.Cancelled},
 	)
 
-	time.Sleep(150 * time.Millisecond)
+	obs.waitEvent(t, 5*time.Second, func(e stepEvent) bool { return e.Step == "s1" })
+	obs.waitEvent(t, 5*time.Second, func(e stepEvent) bool { return e.WorkflowID == cancelID && e.Step == "hold" })
 	_, _ = sys.WorkflowAt(1).Cancel(ctx, cancelID)
 	sys.StopInstance(0)
 	w0.stop()

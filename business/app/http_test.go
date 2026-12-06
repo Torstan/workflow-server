@@ -65,20 +65,23 @@ func TestHTTPSubmitMapsValidationVsStorageErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects_unknown_type_trailing_json_and_oversized_bodies", func(t *testing.T) {
+	t.Run("rejects_invalid_method_malformed_json_unknown_type_and_oversized_bodies", func(t *testing.T) {
 		handler, calls := newTestSubmitHandler(nil, nil)
 		for _, tc := range []struct {
-			name string
-			body string
-			want int
+			name   string
+			method string
+			body   string
+			want   int
 		}{
-			{"unknown_type", `{"type":"unknown"}`, http.StatusBadRequest},
-			{"trailing_json", `{"type":"test"}{"trailing":true}`, http.StatusBadRequest},
-			{"oversized_payload", `{"type":"test","payload":"` + strings.Repeat("a", (4<<20)+1) + `"}`, http.StatusRequestEntityTooLarge},
-			{"oversized_padding", `{"type":"test"}` + strings.Repeat(" ", (4<<20)+1), http.StatusRequestEntityTooLarge},
+			{"wrong_method", http.MethodGet, "", http.StatusMethodNotAllowed},
+			{"malformed_json", http.MethodPost, `{bad-json`, http.StatusBadRequest},
+			{"unknown_type", http.MethodPost, `{"type":"unknown"}`, http.StatusBadRequest},
+			{"trailing_json", http.MethodPost, `{"type":"test"}{"trailing":true}`, http.StatusBadRequest},
+			{"oversized_payload", http.MethodPost, `{"type":"test","payload":"` + strings.Repeat("a", (4<<20)+1) + `"}`, http.StatusRequestEntityTooLarge},
+			{"oversized_padding", http.MethodPost, `{"type":"test"}` + strings.Repeat(" ", (4<<20)+1), http.StatusRequestEntityTooLarge},
 		} {
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/submit", strings.NewReader(tc.body)))
+			handler.ServeHTTP(rec, httptest.NewRequest(tc.method, "/v1/submit", strings.NewReader(tc.body)))
 			if rec.Code != tc.want {
 				t.Fatalf("%s returned HTTP %d, want %d: %s", tc.name, rec.Code, tc.want, rec.Body.String())
 			}

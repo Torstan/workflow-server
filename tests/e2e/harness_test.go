@@ -41,7 +41,7 @@ type dagSystem interface {
 
 type stepAction struct {
 	DelayMs, FailTimes, BarrierSize int
-	FailAlways, PanicOnFirst        bool
+	FailAlways                      bool
 	FailMsg, BarrierGroup, Gate     string
 }
 
@@ -271,16 +271,6 @@ func (w *workerProc) Signal(t *testing.T, sig os.Signal) {
 		t.Fatalf("signal %v to %s: %v", sig, w.name, err)
 	}
 }
-func (w *workerProc) WaitExit(t *testing.T, timeout time.Duration) error {
-	t.Helper()
-	select {
-	case <-w.done:
-		return w.err
-	case <-time.After(timeout):
-		t.Fatalf("worker %s did not exit within %v", w.name, timeout)
-		return nil
-	}
-}
 
 // TestE2EWorkerProcessHelper runs an isolated real workflow/worker.Run OS process.
 func TestE2EWorkerProcessHelper(t *testing.T) {
@@ -343,9 +333,6 @@ func handlerFor(typ, workerName, obsURL string) func(context.Context, *pb.Assign
 				defer cancel()
 				_ = postJSON(fCtx, obsURL+"/finish", map[string]any{"ExecutionID": task.ExecutionId, "Cancelled": ctx.Err() != nil}, nil)
 			}()
-		}
-		if act.PanicOnFirst && attempt == 1 {
-			panic("simulated worker crash")
 		}
 		if act.BarrierGroup != "" && obsURL != "" {
 			if err := postJSON(ctx, fmt.Sprintf("%s/barrier?group=%s&size=%d", obsURL, act.BarrierGroup, act.BarrierSize), nil, nil); err != nil {
