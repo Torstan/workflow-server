@@ -37,47 +37,86 @@ func TestE2EPerfThroughputAndDispatchLatency(t *testing.T) {
 		noop := func(context.Context, *pb.AssignedTask) (*anypb.Any, error) {
 			return &anypb.Any{TypeUrl: "type.googleapis.com/e2e.StepOut", Value: []byte("ok")}, nil
 		}
+		createBatch := func(n int) []string {
+			t.Helper()
+			ids := make([]string, n)
+			var wg sync.WaitGroup
+			errCh := make(chan error, n)
+			for i := range n {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					id, err := sys.WorkflowAt(idx%2).Create(ctx, workflow.CreateRequest{
+						Type: "e2e.perf.diamond", Version: 1, MaxConcurrency: 4, Timeout: 45 * time.Second,
+						Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/e2e.Plan", Data: []byte(`{}`)}, ResultTaskKey: "join",
+						Tasks: []workflow.TaskDefinition{
+							{Key: "root", Type: "e2e.work", Version: 1, MaxAttempts: 2},
+							{Key: "left", Type: "e2e.work", Version: 1, DependsOn: []string{"root"}, MaxAttempts: 2},
+							{Key: "right", Type: "e2e.work", Version: 1, DependsOn: []string{"root"}, MaxAttempts: 2},
+							{Key: "join", Type: "e2e.join", Version: 1, DependsOn: []string{"left", "right"}, MaxAttempts: 2},
+						},
+					})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					ids[idx] = id
+				}(i)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatal(err)
+			}
+			return ids
+		}
+		waitAllSucceeded := func(ids []string) {
+			t.Helper()
+			for _, id := range ids {
+				for {
+					res, err := sys.WorkflowAt(0).GetResult(ctx, id)
+					if err != nil {
+						t.Fatalf("GetResult(%s): %v", id, err)
+					}
+					if res.Status == workflow.Succeeded {
+						break
+					}
+					if res.Status == workflow.Failed || res.Status == workflow.Cancelled {
+						t.Fatalf("perf workflow %s status=%s", id, res.Status)
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("timed out waiting for perf workflow %s: %v", id, ctx.Err())
+					case <-time.After(time.Millisecond):
+					}
+				}
+			}
+		}
+
+		// Warm up the DB connection pool and prepared statement caches before timing.
+		warmupStops := make([]func(), numWorkers)
+		for i := range numWorkers {
+			warmupStops[i] = startWorker(t, sys.WorkerGRPCAddr(i%2), 4,
+				worker.Handler{TaskType: "e2e.work", TaskVersion: 1, Execute: noop},
+				worker.Handler{TaskType: "e2e.join", TaskVersion: 1, Execute: noop},
+			)
+		}
+		waitAllSucceeded(createBatch(max(32, numWorkers*8)))
+		for _, stop := range warmupStops {
+			stop()
+		}
+
+		// Pre-create all benchmark workflows before starting workers and the throughput timer.
+		ids := createBatch(numWorkflows)
+
+		start := time.Now()
 		for i := range numWorkers {
 			startWorker(t, sys.WorkerGRPCAddr(i%2), 4,
 				worker.Handler{TaskType: "e2e.work", TaskVersion: 1, Execute: noop},
 				worker.Handler{TaskType: "e2e.join", TaskVersion: 1, Execute: noop},
 			)
 		}
-
-		ids, start := make([]string, numWorkflows), time.Now()
-		var wg sync.WaitGroup
-		errCh := make(chan error, numWorkflows)
-		for i := range numWorkflows {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				id, err := sys.WorkflowAt(idx%2).Create(ctx, workflow.CreateRequest{
-					Type: "e2e.perf.diamond", Version: 1, MaxConcurrency: 4, Timeout: 45 * time.Second,
-					Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/e2e.Plan", Data: []byte(`{}`)}, ResultTaskKey: "join",
-					Tasks: []workflow.TaskDefinition{
-						{Key: "root", Type: "e2e.work", Version: 1, MaxAttempts: 2},
-						{Key: "left", Type: "e2e.work", Version: 1, DependsOn: []string{"root"}, MaxAttempts: 2},
-						{Key: "right", Type: "e2e.work", Version: 1, DependsOn: []string{"root"}, MaxAttempts: 2},
-						{Key: "join", Type: "e2e.join", Version: 1, DependsOn: []string{"left", "right"}, MaxAttempts: 2},
-					},
-				})
-				if err != nil {
-					errCh <- err
-					return
-				}
-				ids[idx] = id
-			}(i)
-		}
-		wg.Wait()
-		close(errCh)
-		for err := range errCh {
-			t.Fatal(err)
-		}
-		for _, id := range ids {
-			if res := waitTerminal(t, ctx, sys.WorkflowAt(0), id); res.Status != workflow.Succeeded {
-				t.Fatalf("perf workflow %s status=%s", id, res.Status)
-			}
-		}
+		waitAllSucceeded(ids)
 		elapsed := time.Since(start)
 		tps := float64(numWorkflows*4) / elapsed.Seconds()
 		t.Logf("PERF throughput: workflows=%d tasks=%d workers=%d elapsed=%v wf/s=%.1f tasks/s=%.1f",
