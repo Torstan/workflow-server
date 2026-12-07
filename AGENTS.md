@@ -6,9 +6,9 @@
 
 开始相关工作前，阅读并应用以下 skill；如果当前会话已提供完整内容，无需重复读取：
 
-- [go-rules](/Users/ginobili/.agents/skills/go-rules/SKILL.md)：Go 实现、错误处理、资源所有权、context、并发和测试。
-- [karpathy-guidelines](/Users/ginobili/.codex/skills/karpathy-guidelines/SKILL.md)：KISS、YAGNI、最小完整修改和可验证目标。
-- [software-design-practice](/Users/ginobili/.codex/skills/software-design-practice/SKILL.md)：模块职责、信息归属、对外契约和维护成本。
+- [go-rules](../../../../.agents/skills/go-rules/SKILL.md)：Go 实现、错误处理、资源所有权、context、并发和测试。
+- [karpathy-guidelines](../../../../.codex/skills/karpathy-guidelines/SKILL.md)：KISS、YAGNI、最小完整修改和可验证目标。
+- [software-design-practice](../../../../.codex/skills/software-design-practice/SKILL.md)：模块职责、信息归属、对外契约和维护成本。
 
 上述路径是本机 skill 位置；其他环境应查找同名 skill。不可用时说明限制，不假称已读取；本文件中的项目规则仍然适用。
 

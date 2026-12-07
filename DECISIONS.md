@@ -4,7 +4,7 @@
 
 ## D001 调度状态由 Scheduler 持有
 
-2026-12-02 修订。状态与事务的归属继续适用。下文描述的派发、步骤回调和租约恢复在 [D005](#d005-分两步替换步骤执行机制) 第一步移除。
+2026-12-06 修订。状态与事务的归属继续适用。下文描述的派发、步骤回调和租约恢复在 [D005](#d005-分两步替换步骤执行机制) 第一步移除。
 2026-12-07 修订。[D031](#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit) 将状态归属进一步收紧到进程部署边界：PostgreSQL 仅由调度服务进程直接访问，外部业务调用方与 Worker 均通过调度服务网络接口通信，进程内 `workflow.Service` 仅作为定制调度服务端进程的组装 API 与测试夹具入口。
 
 **状态归属已采纳。** 业务层提交 Workflow，公开 Go API 提供 Workflow／Step 语义。只有 Scheduler 所属代码读写 PostgreSQL 的工作流、步骤和依赖表。原实现中，步骤回调适配器校验消息形状后调用 Scheduler，由后者按 workflow → task 的顺序加锁，验证工作流状态、步骤状态、执行 ID 和期限。回调提交当前步骤，后续调度轮询推进下游。
@@ -15,7 +15,7 @@
 
 ## D002 Worker 派发与步骤回调用统一的 protobuf 契约
 
-2026-12-02 修订。[D005](#d005-分两步替换步骤执行机制) 第一步取代本决策的主动派发、接受和完成回调契约。以下是当时选择两阶段协议的依据。
+2026-12-06 修订。[D005](#d005-分两步替换步骤执行机制) 第一步取代本决策的主动派发、接受和完成回调契约。以下是当时选择两阶段协议的依据。
 
 **旧执行协议已被 D005 取代。** `de87ec6` 用 `ExecuteRequest`、`ExecuteResponse` 和 `CompleteRequest` 统一 HTTP 与 gRPC。异步接受通过 `Accepted` 表达，身份和回调地址由消息携带，完成时回传同一组标识。HTTP 使用二进制 protobuf，gRPC 使用生成的服务。后来 [D003](#d003-protobuf-使用无版本后缀的命名空间) 替换了原决策中的 `v1` 命名空间。[现存的通知与结果消息](proto/workflow/worker/worker.proto)
 
@@ -25,7 +25,7 @@
 
 ## D003 Protobuf 使用无版本后缀的命名空间
 
-2026-12-02 修订。命名空间继续适用。旧步骤方法和执行器配置的生命周期见 [D005](#d005-分两步替换步骤执行机制)。业务 gRPC 声明的移除见 [D011](#d011-移除未接入后端的业务-grpc-声明)。
+2026-12-06 修订。命名空间继续适用。旧步骤方法和执行器配置的生命周期见 [D005](#d005-分两步替换步骤执行机制)。业务 gRPC 声明的移除见 [D011](#d011-移除未接入后端的业务-grpc-声明)。
 
 **已采纳，当前生成代码及调用方已使用新命名。** `d5b29e6` 移除 proto 包、Go 生成目录和 RPC 方法路径中的 `v1`，采用 `demo`、`workflow.worker` 等包名。这样 proto 声明、Go 导入、完整 RPC 方法和业务消息名沿用同一套命名。这一选择替换 [D002](#d002-worker-派发与步骤回调用统一的-protobuf-契约) 中的原命名。保留旧命名可兼容既有类型 URL 和 RPC 路径。[Worker 协议](proto/workflow/worker/worker.proto) · [示例消息](proto/demo/demo.proto)
 
@@ -37,8 +37,8 @@
 
 原方案还允许配置 runtime `Reporter`，由调度器在汇报成功后标记 `SUCCEEDED`，当时的默认后端未启用该选项。当前业务回调在 2xx 后清理内存记录，失败在后续扫描重试。后端重启会丢失这些记录。若要求跨重启或跨实例恢复投递，需决定投递状态的持久化归属、与终态提交的关系，以及重复通知的确认方式。[调度运行时](workflow/scheduler/runtime/engine.go) · [当前实现边界](README.md#当前实现边界)
 
-2026-12-04 更新回调登记入口和 watcher 归属，见 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知)。
-2026-12-05 补充，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 为回调投递增加有界并发、指数退避、永久失败与上限淘汰策略。
+2026-12-06 更新回调登记入口和 watcher 归属，见 [D013](#d013-每个业务服务由一个-completionwatcher-投递通知)。
+2026-12-06 补充，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 为回调投递增加有界并发、指数退避、永久失败与上限淘汰策略。
 2026-12-06 替代，[D024](#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) 因进程内内存登记存在重启丢通知风险，已移除业务层主动回调机制，结果统一由主调按工作流 ID 查询持久化状态。
 
 ## D005 分两步替换步骤执行机制
@@ -79,12 +79,12 @@ worker 的业务执行和结果回执各有明确的结束条件。失去心跳�
 独立复核由未参与实现的审查者 `pull_independent_review` 完成，结论为通过。复核覆盖发送内容与 WAITING 匹配、提交前后暂停、双实例锁竞争、失败详情的一致快照，以及 worker 完全或部分断联后的结算和旧轮隔离。
 
 Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连接使用双向-tls)。
-2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将心跳与创建期限统一为 PostgreSQL `clock_timestamp()` 单一权威时钟源。
+2026-12-06 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将心跳与创建期限统一为 PostgreSQL `clock_timestamp()` 单一权威时钟源。
 2026-12-06 修订，[D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 将 `WAITING` 状态与 `worker_session` 活性登记由 `*stats.End` 异步 `FinishPull` 改为在 `ClaimTask` 内同步提交，部分替代本决策中发送入队后记录 `WAITING` 与未发立即释放的传输边界契约。
 2026-12-06 修订，[D025](#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消) 移除 `PullTask` 对 `worker_session` 的活性写入并将 Worker SDK 简化为单层 `execCtx` 与 `heartbeat` 单协程巡检，部分替代本决策中“成功 Pull 也登记实例在线”与“心跳失联后仍保留待结算执行上报中断”的契约。
 2026-12-06 修订，[D027](#d027-将-claimtask-收敛为先读后写的标准单事务并移除-infinity-预留与同步补偿) 将 `ClaimTask` 收敛为先读依赖、最后写 `WAITING` 与 20 秒有限首报期限的标准单事务，移除 `task.lease_expires_at='infinity'` 过渡态、batch 内显式 `COMMIT` 与未发释放补偿。
 
-**2026-12-03 补充，已实施。** 旧版在关闭工作流时会清除已接受的可重试失败回执。关闭事务现在保留该轮执行 ID、实例和失败原文，用可空的 `task.receipt_error_message` 区分原文与步骤详情的关闭原因。空字符串也是有效原文。仍在执行的步骤撤销授予。新领取继续覆盖旧轮回执。数据库先加列，所有重报接收端支持读取原文后再启用新的关闭写入。已被旧版清除的回执无法回填。[升级和回退顺序](README.md#升级失败回执存储)
+**2026-12-06 补充，已实施。** 旧版在关闭工作流时会清除已接受的可重试失败回执。关闭事务现在保留该轮执行 ID、实例和失败原文，用可空的 `task.receipt_error_message` 区分原文与步骤详情的关闭原因。空字符串也是有效原文。仍在执行的步骤撤销授予。新领取继续覆盖旧轮回执。数据库先加列，所有重报接收端支持读取原文后再启用新的关闭写入。已被旧版清除的回执无法回填。[升级和回退顺序](README.md#升级失败回执存储)
 
 创建工作流时，每个步骤的版本必须在 worker 协议可表达的正 `int32` 范围内。旧版允许版本为 0 或负数的步骤进入就绪状态。由创建入口拒绝整个无效 DAG，避免替业务方猜测 handler 的版本。存量步骤的版本若为 0 或负数，由业务方确定正确版本。
 
@@ -146,7 +146,7 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 **已采纳并实施，2026-12-03。** `workflow` 持有提交载荷和工作流结果的 Go 类型。业务提交直接使用 `workflow.ProtoEnvelope`，通知直接传递 `workflow.Result`，回调配置继续由 `business/contract.CallbackSpec` 表达。独立的业务结果结构会重复维护工作流状态和载荷类型，并要求提交、构建与通知逐层转换。HTTP 投递按 [D004](#d004-业务层按终态投递最终结果) 编码 `Any`，进程内配置的 gRPC 投递使用 gRPC 的消息编码。查询继续读取 [D009](#d009-业务方按工作流-id-查询状态和结果) 的持久化结果。
 
-2026-12-05 修订。[D019](#d019-收敛历史残留包死字段与跨层重复类型) 将 `CallbackKind`、`CallbackSpec` 并入 `business/app`，移除独立的 `business/contract` 包。
+2026-12-06 修订。[D019](#d019-收敛历史残留包死字段与跨层重复类型) 将 `CallbackKind`、`CallbackSpec` 并入 `business/app`，移除独立的 `business/contract` 包。
 
 这次移除重复的业务 Go 类型，调整 `app.Request.Payload` 的类型以及 `Service.Submission` 和 `Notifier.Send` 的签名。仓内调用方同步迁移。依赖原类型的仓外 Go 调用方可以固定旧版本，或改用 `workflow` 类型和 `CallbackSpec`。保留独立模型的理由应来自实际的业务结果语义，例如回调需要额外的业务数据。若需回退，可从 Git 恢复这些 Go 类型和调用点。
 
@@ -160,7 +160,7 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 在真实 PostgreSQL 的 race 回归中，直接 Go 提交用例由等待回调超时转为收到对应工作流的回调并清除登记。HTTP 用例验证了 202 前登记、失败后重试以及每次投递只读取一次结果。默认和自定义 gRPC 回调仍收到原始 `Any`。[通知回归](tests/contract_postgres/workflow_notification_test.go)
 
-2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将 `CompletionWatcher` 串行扫描调整为单轮有界并发与失败退避淘汰，并增加回调 URL 入口校验与连接生命周期上限。
+2026-12-06 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将 `CompletionWatcher` 串行扫描调整为单轮有界并发与失败退避淘汰，并增加回调 URL 入口校验与连接生命周期上限。
 2026-12-06 替代，[D024](#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) 移除 `CompletionWatcher`、`Notifier` 及内存待通知登记。
 
 ## D014 退役未接线的 workflow.api 协议与 Reporter 配置
@@ -181,9 +181,9 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 新增用例在原实现上复现了 panic 和越界写入，修复后通过。真实 PostgreSQL 的定向回归确认未知枚举和数值溢出提交为失败状态，同一个 Scheduler 随后还能领取输入绑定正确的工作流。Pull 和 Heartbeat 缺少上下文时返回 `Internal`，有效 worker 仍能领取原步骤。`make test` 通过，覆盖 Go race、vet、真实 PostgreSQL 契约和 Gobra。[字段回归](workflow/internal/protodata/protodata_test.go) · [Worker RPC 回归](tests/contract_postgres/pull_send_contract_test.go)
 
-2026-12-04 修订，已采纳并实施。直接按 32 位解析十进制文本会改变有效 `double` 来源在舍入中点的绑定结果，与保留既有转换的要求冲突。`float` 目标恢复按 64 位解析再窄化。有限值窄化为无穷时返回范围错误，合法值仍用 `ValueOfFloat32` 写入，保留动态消息所需的精确类型。舍入中点回归由写入 `1.0000001192092896` 修复为写入 `1`，动态消息写入和越界用例通过。`protodata` 与 Scheduler 相关包通过 race 和 vet。[转换实现](workflow/internal/protodata/protodata.go) · [舍入回归](workflow/internal/protodata/protodata_test.go)
+2026-12-06 修订，已采纳并实施。直接按 32 位解析十进制文本会改变有效 `double` 来源在舍入中点的绑定结果，与保留既有转换的要求冲突。`float` 目标恢复按 64 位解析再窄化。有限值窄化为无穷时返回范围错误，合法值仍用 `ValueOfFloat32` 写入，保留动态消息所需的精确类型。舍入中点回归由写入 `1.0000001192092896` 修复为写入 `1`，动态消息写入和越界用例通过。`protodata` 与 Scheduler 相关包通过 race 和 vet。[转换实现](workflow/internal/protodata/protodata.go) · [舍入回归](workflow/internal/protodata/protodata_test.go)
 
-2026-12-05 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧字段反射绑定，部分替代本决策中 `protodata.Get`/`Set` 转换契约；服务入口校验与 `Marshal`/`New` 契约继续适用。同日 [D019](#d019-收敛历史残留包死字段与跨层重复类型) 将 `protodata.Marshal`/`New` 直接内联进 [protobuf.go](workflow/protobuf.go)。
+2026-12-06 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧字段反射绑定，部分替代本决策中 `protodata.Get`/`Set` 转换契约；服务入口校验与 `Marshal`/`New` 契约继续适用。同日 [D019](#d019-收敛历史残留包死字段与跨层重复类型) 将 `protodata.Marshal`/`New` 直接内联进 [protobuf.go](workflow/protobuf.go)。
 2026-12-06 修订。[D023](#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交) 移除 `grpc.StatsHandler` 传输上下文依赖，替代本决策中 Pull/Heartbeat 校验传输上下文返回 `Internal` 的约束。
 
 ## D016 由条件分词结果确定输出引用
@@ -194,11 +194,11 @@ Worker 连接的部署与认证边界见 [D007](#d007-worker-grpc-跨主机连�
 
 真实 PostgreSQL 回归中，带引号的字面量用例在基线使下游进入 `FAILED`，修复后进入 `READY` 并可领取。缺少真正引用的输出仍导致失败，正常输出比较仍可就绪。四个两步场景在简化前后均通过。`make test` 通过，覆盖全仓 race、vet、真实 PostgreSQL 契约和 Gobra。[条件回归](tests/contract_postgres/step_condition_test.go)
 
-**2026-12-04 修订，已采纳并实施。** 依赖满足后，Scheduler 沿用一次批查读取条件和绑定所需的上游输出。条件求值只将自身引用的上游输出转成 ProtoJSON。条件为假时写入 `SKIPPED`。条件为真后才解码仅供绑定使用的输出并准备步骤输入。条件求值失败和需要绑定时的输入准备失败沿用原事务处理。工作流输入校验和持久化格式沿用现有契约。回退会重新暴露条件为假时的绑定解码错误。[步骤准备](workflow/scheduler/internal/store/postgres.go)
+**2026-12-06 修订，已采纳并实施。** 依赖满足后，Scheduler 沿用一次批查读取条件和绑定所需的上游输出。条件求值只将自身引用的上游输出转成 ProtoJSON。条件为假时写入 `SKIPPED`。条件为真后才解码仅供绑定使用的输出并准备步骤输入。条件求值失败和需要绑定时的输入准备失败沿用原事务处理。工作流输入校验和持久化格式沿用现有契约。回退会重新暴露条件为假时的绑定解码错误。[步骤准备](workflow/scheduler/internal/store/postgres.go)
 
 PostgreSQL 17.12 和真实 gRPC 的同一用例中，上游成功且没有输出，条件为假的下游由 `FAILED` 改为 `SKIPPED`，工作流最终成功。条件为真时，缺少绑定输出仍使步骤失败，合法输出绑定后由 worker 收到对应字节。[条件回归](tests/contract_postgres/step_condition_test.go)
 
-2026-12-05 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧条件求值与 `SKIPPED` 状态，替代本决策。
+2026-12-06 修订。[D018](#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) 移除调度侧条件求值与 `SKIPPED` 状态，替代本决策。
 
 ## D017 创建事务中按提交图校验依赖环
 
@@ -219,7 +219,7 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 
 协议契约用例 `TestAssignedTaskAndStepOutcomeFields` 在修改 `.proto` 前按预期失败，重新生成协议并完成实现后通过。真实 PostgreSQL 契约测试验证了未注册业务 Protobuf 类型的完整合并（`ALL_SUCCEEDED`）、失败快速终止、`ALL_SETTLED` 降级合并（失败不取消兄弟步骤、并发名额归还、失败回执幂等与冲突重报、双分支全失败终止工作流、混合下游 fail-fast）及非法 `JoinPolicy` 拒绝。全仓 `make test`（Gobra 0 errors、Go race/vet、真实 PostgreSQL 契约测试及 0 ERROR 日志门禁）通过；独立只读复核针对 `ClaimTask` 依赖读取合并进同批 `pgx.Batch` 与失败释放预留提出修复建议并已完成复核。[协议断言](tests/worker/surface_test.go) · [汇聚与降级契约](tests/contract_postgres/merge_and_settled_test.go)
 
-2026-12-05 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将 `ClaimTask` 依赖读取移入预留提交前事务以收窄提交后持锁窗口，并在 `SendBatch` 出错时无条件释放未发送预留。
+2026-12-06 修订，[D020](#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) 将 `ClaimTask` 依赖读取移入预留提交前事务以收窄提交后持锁窗口，并在 `SendBatch` 出错时无条件释放未发送预留。
 
 ## D019 收敛历史残留包、死字段与跨层重复类型
 
@@ -249,7 +249,7 @@ PostgreSQL 17.12 在 128 MiB 临时文件上限下，旧实现创建 38 步汇�
 
 ## D021 聚焦高价值纯决策核的 Gobra 验证并修复整数边界缺陷
 
-**2026-12-05 修订：** Gobra 形式化验证工具链已由 [D022](#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证) 退役，本决策修复的两处生产整数边界校验/截断（`Scheduler.Create` 的 PostgreSQL `int32` 上下界校验与 `workflow/worker` 的 `WorkflowRemainingMs` 饱和截断）继续保留并改由纯 Go 边界单测守护。
+**2026-12-06 修订：** Gobra 形式化验证工具链已由 [D022](#d022-收敛测试体系移除内存假实现镜像与-gobra-形式化验证) 退役，本决策修复的两处生产整数边界校验/截断（`Scheduler.Create` 的 PostgreSQL `int32` 上下界校验与 `workflow/worker` 的 `WorkflowRemainingMs` 饱和截断）继续保留并改由纯 Go 边界单测守护。
 
 **已采纳并实施，2026-12-05。** 在评估扩展 Gobra 形式化验证的收益与维护税后，确立以下收敛边界：
 
