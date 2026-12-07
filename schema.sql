@@ -118,7 +118,7 @@ COMMENT ON COLUMN task.error_message IS
 COMMENT ON COLUMN task.receipt_error_message IS
   '工作流关闭时保留的本轮已接受失败原文，供重报比对。空字符串代表 worker 上报空消息，NULL 表示没有这种回执。';
 COMMENT ON COLUMN task.created_at IS
-  '步骤创建时刻，参与依赖推进、领取和详情排序。必填时间戳，默认取创建事务的 now()。';
+  '步骤创建时刻，参与领取和详情排序。必填时间戳，默认取创建事务的 now()。';
 COMMENT ON COLUMN task.updated_at IS
   '最近一次领取步骤的时刻。必填时间戳，默认取创建事务的 now()，领取时更新。';
 COMMENT ON COLUMN task.completed_at IS
@@ -137,8 +137,7 @@ COMMENT ON COLUMN task_dependency.depends_on_task_id IS
 
 CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE status='RUNNING';
 
-CREATE INDEX IF NOT EXISTS idx_workflow_schedule ON workflow(priority DESC,last_scheduled_at ASC NULLS FIRST,created_at,id) WHERE status='RUNNING';
-CREATE INDEX IF NOT EXISTS idx_workflow_running_id ON workflow(id) WHERE status='RUNNING';
+CREATE INDEX IF NOT EXISTS idx_workflow_schedule ON workflow(priority DESC,last_scheduled_at ASC NULLS FIRST,created_at,id) WHERE status='RUNNING' AND running_tasks<max_concurrency;
 CREATE INDEX IF NOT EXISTS idx_workflow_completed ON workflow(completed_at,id) WHERE completed_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS worker_session (
@@ -154,8 +153,7 @@ CREATE INDEX IF NOT EXISTS idx_worker_session_heartbeat ON worker_session(last_h
 
 CREATE INDEX IF NOT EXISTS idx_task_pull ON task(task_type,task_version,workflow_id,priority DESC) WHERE status='READY' AND lease_expires_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_execution ON task(execution_id) WHERE execution_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_task_first_report ON task(lease_expires_at) WHERE lease_expires_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_task_running_owner ON task(lease_owner) WHERE status='RUNNING';
-CREATE INDEX IF NOT EXISTS idx_task_blocked ON task(workflow_id,created_at,id) WHERE status='BLOCKED';
+CREATE INDEX IF NOT EXISTS idx_task_first_report ON task(lease_expires_at,id) WHERE lease_expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_running_owner ON task(lease_owner,id) WHERE status='RUNNING';
 CREATE INDEX IF NOT EXISTS idx_task_open_workflow ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED','CANCELLED');
 CREATE INDEX IF NOT EXISTS idx_task_dependency_upstream ON task_dependency(depends_on_task_id,task_id);

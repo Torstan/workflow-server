@@ -143,9 +143,6 @@ func TestPruneExpiredWorkerSessionsAndConcurrentReturningWorker(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.PromoteDependencies(ctx); err != nil {
-			t.Fatal(err)
-		}
 		if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-" + wid, TaskVersion: 1}, execID); err != nil || assigned == nil {
 			t.Fatalf("ClaimTask: %v, %v", assigned, err)
 		}
@@ -215,70 +212,6 @@ func TestPruneExpiredWorkerSessionsAndConcurrentReturningWorker(t *testing.T) {
 	}
 }
 
-func TestReconcileWorkflowsCompletesDirectlyToSucceeded(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pool := newStoreTestPool(t)
-	s := &Postgres{DB: pool}
-
-	const (
-		wid     = "wf-reconcile-direct"
-		tid     = "task-reconcile-direct"
-		owner   = "reconcile-worker"
-		execID  = "exec-reconcile-direct"
-		outType = "type.googleapis.com/demo.Out"
-	)
-	outBytes := []byte("direct-result")
-	if err := s.CreateWorkflow(ctx, model.Workflow{
-		ID: wid, Type: "reconcile", Version: 1, MaxConcurrency: 1,
-		Input:         model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
-		ResultTaskKey: "s0",
-	}, time.Minute, []NewTask{{
-		ID: tid, Key: "s0", Type: "tp-reconcile", Version: 1,
-		JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.PromoteDependencies(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
-		InstanceId: owner, TaskType: "tp-reconcile", TaskVersion: 1,
-	}, execID); err != nil || assigned == nil {
-		t.Fatalf("ClaimTask: %v, %v", assigned, err)
-	}
-	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
-		InstanceId:  owner,
-		ExecutionId: execID,
-		WorkflowId:  wid,
-		StepName:    "s0",
-		Status:      workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
-		Output:      &anypb.Any{TypeUrl: outType, Value: outBytes},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := s.ReconcileWorkflows(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	var status string
-	var gotType *string
-	var gotData []byte
-	var completedAt *time.Time
-	if err := pool.QueryRow(ctx,
-		`SELECT status,result_type_url,result_data,completed_at FROM workflow WHERE id=$1`, wid,
-	).Scan(&status, &gotType, &gotData, &completedAt); err != nil {
-		t.Fatal(err)
-	}
-	if status != string(model.Succeeded) || completedAt == nil {
-		t.Fatalf("after single ReconcileWorkflows: status=%s completed_at=%v, want SUCCEEDED with non-nil completed_at", status, completedAt)
-	}
-	if gotType == nil || *gotType != outType || !bytes.Equal(gotData, outBytes) {
-		t.Fatalf("result = (%v, %q), want (%q, %q)", gotType, gotData, outType, outBytes)
-	}
-}
-
 func TestExpireWorkflowsSingleSQLBatchAndReceipts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -287,9 +220,6 @@ func TestExpireWorkflowsSingleSQLBatchAndReceipts(t *testing.T) {
 
 	mustClaim := func(owner, taskType, execID string) {
 		t.Helper()
-		if err := s.PromoteDependencies(ctx); err != nil {
-			t.Fatal(err)
-		}
 		if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
 			InstanceId: owner, TaskType: taskType, TaskVersion: 1,
 		}, execID); err != nil || assigned == nil {
@@ -364,7 +294,8 @@ func TestExpireWorkflowsSingleSQLBatchAndReceipts(t *testing.T) {
 		t.Fatalf("post-drain check: badCompleted=%d badTask=%d liveRunning=%d, want 0/0/1", badCompleted, badTask, liveRunning)
 	}
 
-	// 2. Zero-open-task workflow (all steps SUCCEEDED, awaiting reconcile) still expires with fallback.
+	// 2. Zero-open-task RUNNING workflow (e.g. deadline crossed right before final
+	// settlement) still expires with fallback.
 	if err := s.CreateWorkflow(ctx, model.Workflow{
 		ID: "wf-exp-zero-open", Type: "expire", Version: 1, MaxConcurrency: 1,
 		Input:    model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
@@ -375,11 +306,9 @@ func TestExpireWorkflowsSingleSQLBatchAndReceipts(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	mustClaim("w-zero", "tp-zero-open", "exec-zero")
-	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
-		InstanceId: "w-zero", ExecutionId: "exec-zero", WorkflowId: "wf-exp-zero-open", StepName: "s0",
-		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
-	}); err != nil {
+	if _, err := pool.Exec(ctx,
+		`UPDATE task SET status='SUCCEEDED',attempt=1,completed_at=clock_timestamp() WHERE id='task-exp-zero-open'`,
+	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE workflow SET deadline_at=clock_timestamp()-interval '1 second' WHERE id='wf-exp-zero-open'`); err != nil {
@@ -506,17 +435,18 @@ func TestExpireWorkflowsSingleSQLBatchAndReceipts(t *testing.T) {
 		).Scan(&wStatus, &running, &tStatus); err != nil {
 			t.Fatal(err)
 		}
+		if finishErr == nil && succeed {
+			if (wStatus != string(model.Succeeded) && wStatus != string(model.Failed)) || running != 0 || tStatus != string(model.Succeeded) {
+				t.Fatalf("race %d succeeded finish left (%s, running=%d, task=%s), want (SUCCEEDED|FAILED, 0, SUCCEEDED)", i, wStatus, running, tStatus)
+			}
+			continue
+		}
 		if wStatus != string(model.Failed) || running != 0 {
 			t.Fatalf("race %d workflow = (%s, running=%d), want (FAILED, 0)", i, wStatus, running)
 		}
 		if finishErr == nil {
-			if succeed && tStatus != string(model.Succeeded) {
-				t.Fatalf("race %d succeeded step overwritten to %s", i, tStatus)
-			}
-			if !succeed {
-				if err := s.FinishExecution(ctx, req); err != nil {
-					t.Fatalf("race %d accepted failure receipt lost after expiry: %v", i, err)
-				}
+			if err := s.FinishExecution(ctx, req); err != nil {
+				t.Fatalf("race %d accepted failure receipt lost after expiry: %v", i, err)
 			}
 		} else if tStatus != string(model.Cancelled) {
 			t.Fatalf("race %d rejected finish left task in %s, want CANCELLED", i, tStatus)
@@ -546,9 +476,6 @@ func TestCancelWorkflowAndDetailSingleSQLContracts(t *testing.T) {
 		{ID: "t-c1", Key: "retry-step", Type: "tp-c1", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2},
 		{ID: "t-c2", Key: "active-step", Type: "tp-c2", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2},
 	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.PromoteDependencies(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w-c", TaskType: "tp-c1", TaskVersion: 1}, "exec-c1"); err != nil {
@@ -583,7 +510,8 @@ func TestCancelWorkflowAndDetailSingleSQLContracts(t *testing.T) {
 		t.Fatalf("active lease not cleared on cancel: owner=%v exec=%v", c2Owner, c2Exec)
 	}
 
-	// Zero-open-task workflow (all steps SUCCEEDED, awaiting reconcile) can still be cancelled.
+	// Zero-open-task RUNNING workflow can still be cancelled, whereas an already
+	// settled SUCCEEDED workflow returns (false, nil).
 	if err := s.CreateWorkflow(ctx, model.Workflow{
 		ID: "wf-cancel-zero-open", Type: "cancel", Version: 1, MaxConcurrency: 1,
 		Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
@@ -592,16 +520,9 @@ func TestCancelWorkflowAndDetailSingleSQLContracts(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PromoteDependencies(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w-cz", TaskType: "tp-cz0", TaskVersion: 1}, "exec-cz0"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
-		InstanceId: "w-cz", ExecutionId: "exec-cz0", WorkflowId: "wf-cancel-zero-open", StepName: "s0",
-		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
-	}); err != nil {
+	if _, err := pool.Exec(ctx,
+		`UPDATE task SET status='SUCCEEDED',attempt=1,completed_at=clock_timestamp() WHERE id='t-cz0'`,
+	); err != nil {
 		t.Fatal(err)
 	}
 	if cancelled, err := s.CancelWorkflow(ctx, "wf-cancel-zero-open"); err != nil || !cancelled {
@@ -612,7 +533,7 @@ func TestCancelWorkflowAndDetailSingleSQLContracts(t *testing.T) {
 		t.Fatalf("WorkflowDetail(zero-open) = (%+v, %+v, %v), want CANCELLED with 1 SUCCEEDED step", w, steps, err)
 	}
 
-	// Multi-step succeeded workflow detail preserves Result.Data and created_at order.
+	// Multi-step succeeded workflow settles immediately on final step and preserves Result.Data and created_at order.
 	outBytes := []byte("detail-payload-bytes")
 	if err := s.CreateWorkflow(ctx, model.Workflow{
 		ID: "wf-detail-multi", Type: "detail", Version: 2, MaxConcurrency: 2,
@@ -627,9 +548,6 @@ func TestCancelWorkflowAndDetailSingleSQLContracts(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE task SET created_at=created_at+interval '1 second' WHERE id='t-d2'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PromoteDependencies(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w-d", TaskType: "tp-d1", TaskVersion: 1}, "exec-d1"); err != nil {
 		t.Fatal(err)
 	}
@@ -637,9 +555,6 @@ func TestCancelWorkflowAndDetailSingleSQLContracts(t *testing.T) {
 		InstanceId: "w-d", ExecutionId: "exec-d1", WorkflowId: "wf-detail-multi", StepName: "s1",
 		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
 	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.PromoteDependencies(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w-d", TaskType: "tp-d2", TaskVersion: 1}, "exec-d2"); err != nil {
@@ -652,8 +567,8 @@ func TestCancelWorkflowAndDetailSingleSQLContracts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReconcileWorkflows(ctx); err != nil {
-		t.Fatal(err)
+	if cancelled, err := s.CancelWorkflow(ctx, "wf-detail-multi"); err != nil || cancelled {
+		t.Fatalf("CancelWorkflow(succeeded) = (%t, %v), want (false, nil)", cancelled, err)
 	}
 	w, steps, err = s.WorkflowDetail(ctx, "wf-detail-multi")
 	if err != nil {
@@ -684,9 +599,6 @@ func TestHeartbeatFastPathReturningAndConcurrentConfirm(t *testing.T) {
 		{ID: "t-hb1", Key: "s1", Type: "tp-hb1", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2},
 		{ID: "t-hb2", Key: "s2", Type: "tp-hb2", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2},
 	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.PromoteDependencies(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w-fast", TaskType: "tp-hb1", TaskVersion: 1}, "exec-hb1"); err != nil {
@@ -728,9 +640,6 @@ func TestHeartbeatFastPathReturningAndConcurrentConfirm(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PromoteDependencies(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := pool.Exec(ctx,
 		`UPDATE worker_session SET last_heartbeat_at=clock_timestamp()-interval '25 seconds' WHERE instance_id='w-fast'`,
 	); err != nil {
@@ -769,9 +678,6 @@ func TestHeartbeatFastPathReturningAndConcurrentConfirm(t *testing.T) {
 			ID: tid, Key: "s0", Type: "tp-hb-race-" + wid, Version: 1,
 			JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
 		}}); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.PromoteDependencies(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-hb-race-" + wid, TaskVersion: 1}, execID); err != nil {
@@ -931,5 +837,545 @@ func TestPruneCompletedWorkflows(t *testing.T) {
 	}
 	if _, err := s.GetWorkflow(ctx, "wf-prn-000"); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("pruned workflow lookup err = %v, want pgx.ErrNoRows", err)
+	}
+}
+
+func TestFinishExecutionConcurrentSameWorkerShareLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool := newStoreTestPool(t)
+	s := &Postgres{DB: pool}
+
+	const owner = "w-share-lock"
+	if _, err := s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: owner}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ wid, tid, tp, execID string }{
+		{"wf-sh-1", "t-sh-1", "tp-sh-1", "exec-sh-1"},
+		{"wf-sh-2", "t-sh-2", "tp-sh-2", "exec-sh-2"},
+	} {
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: tc.wid, Type: "share", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Minute, []NewTask{{
+			ID: tc.tid, Key: "s0", Type: tc.tp, Version: 1,
+			JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
+			InstanceId: owner, TaskType: tc.tp, TaskVersion: 1,
+		}, tc.execID); err != nil || assigned == nil {
+			t.Fatalf("ClaimTask(%s): %v, %v", tc.wid, assigned, err)
+		}
+	}
+
+	// Hold wf-sh-1 FOR UPDATE so FinishExecution(wf-sh-1) acquires the worker_session
+	// lock and then waits on wf-sh-1.
+	lockTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback(ctx)
+	if _, err := lockTx.Exec(ctx, `SELECT id FROM workflow WHERE id='wf-sh-1' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- s.FinishExecution(ctx, &workerpb.CompleteRequest{
+			InstanceId: owner, ExecutionId: "exec-sh-1", WorkflowId: "wf-sh-1", StepName: "s0",
+			Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+		})
+	}()
+
+	// Wait until the first FinishExecution is actively blocked on wf-sh-1 (having already locked worker_session).
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for {
+		var waiting int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname=current_database() AND wait_event_type='Lock' AND wait_event='transactionid'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatal("timed out waiting for first FinishExecution to block on wf-sh-1")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Second FinishExecution from the SAME worker on an unrelated workflow must NOT block on worker_session.
+	secondCtx, cancelSecond := context.WithTimeout(ctx, 1*time.Second)
+	defer cancelSecond()
+	if err := s.FinishExecution(secondCtx, &workerpb.CompleteRequest{
+		InstanceId: owner, ExecutionId: "exec-sh-2", WorkflowId: "wf-sh-2", StepName: "s0",
+		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+	}); err != nil {
+		t.Fatalf("concurrent FinishExecution on unrelated workflow blocked on worker_session: %v", err)
+	}
+
+	// Release wf-sh-1 lock and verify the first FinishExecution also completes cleanly.
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first FinishExecution after unlock: %v", err)
+	}
+
+	// Also verify failWorkflow single-CTE path preserves a sibling accepted failure receipt.
+	if err := s.CreateWorkflow(ctx, model.Workflow{
+		ID: "wf-fail-cte", Type: "fail", Version: 1, MaxConcurrency: 2,
+		Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+	}, time.Minute, []NewTask{
+		{ID: "t-fc-1", Key: "retry-sib", Type: "tp-fc-1", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2},
+		{ID: "t-fc-2", Key: "fatal-step", Type: "tp-fc-2", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-fc-1", TaskVersion: 1}, "exec-fc-1"); err != nil {
+		t.Fatal(err)
+	}
+	sibReq := &workerpb.CompleteRequest{
+		InstanceId: owner, ExecutionId: "exec-fc-1", WorkflowId: "wf-fail-cte", StepName: "retry-sib",
+		Status: workerpb.CompletionStatus_COMPLETION_STATUS_FAILED, ErrorMessage: "sib transient",
+	}
+	if err := s.FinishExecution(ctx, sibReq); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-fc-2", TaskVersion: 1}, "exec-fc-2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+		InstanceId: owner, ExecutionId: "exec-fc-2", WorkflowId: "wf-fail-cte", StepName: "fatal-step",
+		Status: workerpb.CompletionStatus_COMPLETION_STATUS_FAILED, ErrorMessage: "fatal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var wfSt, sibSt string
+	var running int
+	if err := pool.QueryRow(ctx,
+		`SELECT w.status,w.running_tasks,t.status FROM workflow w JOIN task t ON t.workflow_id=w.id WHERE w.id='wf-fail-cte' AND t.id='t-fc-1'`,
+	).Scan(&wfSt, &running, &sibSt); err != nil {
+		t.Fatal(err)
+	}
+	if wfSt != string(model.Failed) || running != 0 || sibSt != string(model.Cancelled) {
+		t.Fatalf("after failWorkflow: wf=%s running=%d sib=%s, want FAILED/0/CANCELLED", wfSt, running, sibSt)
+	}
+	if err := s.FinishExecution(ctx, sibReq); err != nil {
+		t.Fatalf("sibling accepted failure receipt replay after failWorkflow: %v", err)
+	}
+}
+
+func TestWriteTimePromotionAndReconciliation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool := newStoreTestPool(t)
+	s := &Postgres{DB: pool}
+
+	const (
+		wid     = "wf-wt-diamond"
+		owner   = "w-wt"
+		outType = "type.googleapis.com/demo.Out"
+	)
+	outBytes := []byte("final-payload")
+	if err := s.CreateWorkflow(ctx, model.Workflow{
+		ID: wid, Type: "wt", Version: 1, MaxConcurrency: 4,
+		Input:         model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In", Data: []byte("seed-in")},
+		ResultTaskKey: "final",
+	}, time.Minute, []NewTask{
+		{ID: "t-wt-a", Key: "rootA", Type: "tp-wt-a", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		{ID: "t-wt-b", Key: "rootB", Type: "tp-wt-b", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		{ID: "t-wt-strict", Key: "strictChild", Type: "tp-wt-strict", Version: 1, DependsOn: []string{"rootA"}, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		{ID: "t-wt-settled", Key: "settledChild", Type: "tp-wt-settled", Version: 1, DependsOn: []string{"rootA", "rootB"}, JoinPolicy: model.JoinPolicyAllSettled, MaxAttempts: 1},
+		{ID: "t-wt-final", Key: "final", Type: "tp-wt-final", Version: 1, DependsOn: []string{"strictChild", "settledChild"}, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertTaskStatus := func(tid string, want model.Status) {
+		t.Helper()
+		var got string
+		if err := pool.QueryRow(ctx, `SELECT status FROM task WHERE id=$1`, tid).Scan(&got); err != nil {
+			t.Fatalf("read status(%s): %v", tid, err)
+		}
+		if got != string(want) {
+			t.Fatalf("task %s status = %s, want %s", tid, got, want)
+		}
+	}
+
+	// Root tasks must be READY immediately after CreateWorkflow without maintenance.
+	assertTaskStatus("t-wt-a", model.Ready)
+	assertTaskStatus("t-wt-b", model.Ready)
+	assertTaskStatus("t-wt-strict", model.Blocked)
+	assertTaskStatus("t-wt-settled", model.Blocked)
+	assertTaskStatus("t-wt-final", model.Blocked)
+
+	// Claim and finish rootA -> strictChild becomes READY immediately, settledChild stays BLOCKED.
+	if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-wt-a", TaskVersion: 1}, "exec-wt-a"); err != nil || assigned == nil {
+		t.Fatalf("ClaimTask(rootA): %v, %v", assigned, err)
+	}
+	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+		InstanceId: owner, ExecutionId: "exec-wt-a", WorkflowId: wid, StepName: "rootA",
+		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+		Output: &anypb.Any{TypeUrl: "type.googleapis.com/demo.StepA", Value: []byte("out-a")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertTaskStatus("t-wt-strict", model.Ready)
+	assertTaskStatus("t-wt-settled", model.Blocked)
+
+	// Claim rootB, confirm RUNNING, expire worker heartbeat -> ReclaimExpiredTasks marks rootB FAILED (handled by ALL_SETTLED)
+	// and immediately promotes settledChild to READY.
+	if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w-wt-dead", TaskType: "tp-wt-b", TaskVersion: 1}, "exec-wt-b"); err != nil || assigned == nil {
+		t.Fatalf("ClaimTask(rootB): %v, %v", assigned, err)
+	}
+	if _, err := s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: "w-wt-dead", ActiveExecutionIds: []string{"exec-wt-b"}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE worker_session SET last_heartbeat_at=clock_timestamp()-interval '30 seconds' WHERE instance_id='w-wt-dead'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertTaskStatus("t-wt-b", model.Failed)
+	assertTaskStatus("t-wt-settled", model.Ready)
+
+	// Claim settledChild and verify multi-dependency outcomes + single workflow input payload.
+	settled, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-wt-settled", TaskVersion: 1}, "exec-wt-settled")
+	if err != nil || settled == nil {
+		t.Fatalf("ClaimTask(settledChild): %v, %v", settled, err)
+	}
+	if string(settled.GetWorkflowInput().GetValue()) != "seed-in" || len(settled.Dependencies) != 2 ||
+		settled.Dependencies["rootA"].GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED ||
+		string(settled.Dependencies["rootA"].GetOutput().GetValue()) != "out-a" ||
+		settled.Dependencies["rootB"].GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_FAILED {
+		t.Fatalf("settledChild assignment mismatch: %+v", settled)
+	}
+	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+		InstanceId: owner, ExecutionId: "exec-wt-settled", WorkflowId: wid, StepName: "settledChild",
+		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertTaskStatus("t-wt-final", model.Blocked)
+
+	// Finish strictChild -> final immediately becomes READY.
+	if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-wt-strict", TaskVersion: 1}, "exec-wt-strict"); err != nil || assigned == nil {
+		t.Fatalf("ClaimTask(strictChild): %v, %v", assigned, err)
+	}
+	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+		InstanceId: owner, ExecutionId: "exec-wt-strict", WorkflowId: wid, StepName: "strictChild",
+		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertTaskStatus("t-wt-final", model.Ready)
+
+	// Finish final -> workflow immediately settles to SUCCEEDED with output and completed_at.
+	if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-wt-final", TaskVersion: 1}, "exec-wt-final"); err != nil || assigned == nil {
+		t.Fatalf("ClaimTask(final): %v, %v", assigned, err)
+	}
+	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+		InstanceId: owner, ExecutionId: "exec-wt-final", WorkflowId: wid, StepName: "final",
+		Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+		Output: &anypb.Any{TypeUrl: outType, Value: outBytes},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wfStatus string
+	var running int
+	var gotType *string
+	var gotData []byte
+	var completedAt *time.Time
+	if err := pool.QueryRow(ctx,
+		`SELECT status,running_tasks,result_type_url,result_data,completed_at FROM workflow WHERE id=$1`, wid,
+	).Scan(&wfStatus, &running, &gotType, &gotData, &completedAt); err != nil {
+		t.Fatal(err)
+	}
+	if wfStatus != string(model.Succeeded) || running != 0 || completedAt == nil ||
+		gotType == nil || *gotType != outType || !bytes.Equal(gotData, outBytes) {
+		t.Fatalf("post-final workflow = (status=%s running=%d completedAt=%v type=%v data=%q), want SUCCEEDED/0/non-nil/%s/%q",
+			wfStatus, running, completedAt, gotType, gotData, outType, outBytes)
+	}
+
+	// 10 consecutive empty ClaimTask calls (crossing PostgreSQL's 5-call generic-plan threshold) must stay clean.
+	for i := range 10 {
+		got, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-empty", TaskVersion: 1}, fmt.Sprintf("exec-empty-%d", i))
+		if err != nil || got != nil {
+			t.Fatalf("empty ClaimTask[%d] = (%v, %v), want (nil, nil)", i, got, err)
+		}
+	}
+
+	// Settling a workflow whose ResultTaskKey is empty or points to an ALL_SETTLED FAILED step writes NULL result.
+	for _, tc := range []struct {
+		wid, resultKey string
+	}{
+		{"wf-wt-no-res", ""},
+		{"wf-wt-failed-res", "failStep"},
+	} {
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: tc.wid, Type: "wt", Version: 1, MaxConcurrency: 1,
+			Input:         model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+			ResultTaskKey: tc.resultKey,
+		}, time.Minute, []NewTask{
+			{ID: tc.wid + "-t1", Key: "failStep", Type: "tp-" + tc.wid + "-1", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+			{ID: tc.wid + "-t2", Key: "after", Type: "tp-" + tc.wid + "-2", Version: 1, DependsOn: []string{"failStep"}, JoinPolicy: model.JoinPolicyAllSettled, MaxAttempts: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-" + tc.wid + "-1", TaskVersion: 1}, "exec-"+tc.wid+"-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+			InstanceId: owner, ExecutionId: "exec-" + tc.wid + "-1", WorkflowId: tc.wid, StepName: "failStep",
+			Status: workerpb.CompletionStatus_COMPLETION_STATUS_FAILED, ErrorMessage: "handled failure",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: owner, TaskType: "tp-" + tc.wid + "-2", TaskVersion: 1}, "exec-"+tc.wid+"-2"); err != nil || assigned == nil {
+			t.Fatalf("%s ClaimTask(after) = (%v, %v), want promoted step", tc.wid, assigned, err)
+		}
+		if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+			InstanceId: owner, ExecutionId: "exec-" + tc.wid + "-2", WorkflowId: tc.wid, StepName: "after",
+			Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var st string
+		var resType *string
+		var resData []byte
+		if err := pool.QueryRow(ctx, `SELECT status,result_type_url,result_data FROM workflow WHERE id=$1`, tc.wid).Scan(&st, &resType, &resData); err != nil {
+			t.Fatal(err)
+		}
+		if st != string(model.Succeeded) || resType != nil || resData != nil {
+			t.Fatalf("%s settled = (status=%s, type=%v, data=%v), want SUCCEEDED/nil/nil", tc.wid, st, resType, resData)
+		}
+	}
+}
+
+func TestReclaimExpiredTasksBatchAndOfflineSessionNoise(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := newStoreTestPool(t)
+	s := &Postgres{DB: pool}
+
+	// 1. Seed 105 expired WAITING tasks + 1 locked workflow with expired WAITING task.
+	const total = 105
+	for i := range total {
+		wid := fmt.Sprintf("wf-rcw-%03d", i)
+		tid := fmt.Sprintf("t-rcw-%03d", i)
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: wid, Type: "reclaim-w", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Hour, []NewTask{{
+			ID: tid, Key: "s0", Type: "tp-rcw", Version: 1,
+			JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`UPDATE task SET status='WAITING',lease_owner='w-rcw',execution_id=$2,
+			 lease_expires_at=clock_timestamp()-($3::int*interval '1 second') WHERE id=$1`,
+			tid, fmt.Sprintf("exec-rcw-%03d", i), total-i+5,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=1 WHERE id=$1`, wid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.CreateWorkflow(ctx, model.Workflow{
+		ID: "wf-rcw-locked", Type: "reclaim-w", Version: 1, MaxConcurrency: 1,
+		Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+	}, time.Hour, []NewTask{{
+		ID: "t-rcw-locked", Key: "s0", Type: "tp-rcw", Version: 1,
+		JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE task SET status='WAITING',lease_owner='w-rcw',execution_id='exec-rcw-locked',
+		 lease_expires_at=clock_timestamp()-interval '500 seconds' WHERE id='t-rcw-locked'`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=1 WHERE id='wf-rcw-locked'`); err != nil {
+		t.Fatal(err)
+	}
+
+	lockTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback(ctx)
+	if _, err := lockTx.Exec(ctx, `SELECT id FROM workflow WHERE id='wf-rcw-locked' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+
+	// First batch reclaims up to 100 unlocked tasks without blocking on wf-rcw-locked.
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var reclaimed, lockedStillWaiting int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM task WHERE id LIKE 't-rcw-%' AND id<>'t-rcw-locked' AND status='READY'),
+		(SELECT count(*) FROM task WHERE id='t-rcw-locked' AND status='WAITING')`,
+	).Scan(&reclaimed, &lockedStillWaiting); err != nil {
+		t.Fatal(err)
+	}
+	if reclaimed < 99 || reclaimed > 100 || lockedStillWaiting != 1 {
+		t.Fatalf("after first WAITING reclaim: reclaimed=%d lockedStillWaiting=%d, want 99..100 / 1", reclaimed, lockedStillWaiting)
+	}
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var remainingWaiting int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task WHERE id LIKE 't-rcw-%' AND status='WAITING'`).Scan(&remainingWaiting); err != nil || remainingWaiting != 0 {
+		t.Fatalf("remaining WAITING after second reclaim = %d (err=%v), want 0", remainingWaiting, err)
+	}
+
+	// 2. Seed 500 offline worker_session rows + 1 dead owner with 105 RUNNING tasks + 1 live owner with 1 RUNNING task.
+	if _, err := pool.Exec(ctx, `INSERT INTO worker_session(instance_id,last_heartbeat_at)
+		SELECT 'offline-noise-'||g, clock_timestamp()-interval '2 hours' FROM generate_series(1,500) g`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO worker_session(instance_id,last_heartbeat_at) VALUES
+		('dead-batch-owner', clock_timestamp()-interval '60 seconds'),
+		('live-batch-owner', clock_timestamp())`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range total {
+		wid := fmt.Sprintf("wf-rcr-%03d", i)
+		tid := fmt.Sprintf("t-rcr-%03d", i)
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: wid, Type: "reclaim-r", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Hour, []NewTask{{
+			ID: tid, Key: "s0", Type: "tp-rcr", Version: 1,
+			JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`UPDATE task SET status='RUNNING',attempt=1,lease_owner='dead-batch-owner',execution_id=$2 WHERE id=$1`,
+			tid, fmt.Sprintf("exec-rcr-%03d", i),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=1 WHERE id=$1`, wid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.CreateWorkflow(ctx, model.Workflow{
+		ID: "wf-rcr-live", Type: "reclaim-r", Version: 1, MaxConcurrency: 1,
+		Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+	}, time.Hour, []NewTask{{
+		ID: "t-rcr-live", Key: "s0", Type: "tp-rcr", Version: 1,
+		JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE task SET status='RUNNING',attempt=1,lease_owner='live-batch-owner',execution_id='exec-rcr-live' WHERE id='t-rcr-live'`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=1 WHERE id='wf-rcr-live'`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var deadReady, deadRunning, liveRunning int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM task WHERE id LIKE 't-rcr-%' AND id<>'t-rcr-live' AND status='READY'),
+		(SELECT count(*) FROM task WHERE id LIKE 't-rcr-%' AND id<>'t-rcr-live' AND status='RUNNING'),
+		(SELECT count(*) FROM task WHERE id='t-rcr-live' AND status='RUNNING')`,
+	).Scan(&deadReady, &deadRunning, &liveRunning); err != nil {
+		t.Fatal(err)
+	}
+	if deadReady != 100 || deadRunning != 5 || liveRunning != 1 {
+		t.Fatalf("after first RUNNING reclaim: deadReady=%d deadRunning=%d liveRunning=%d, want 100/5/1", deadReady, deadRunning, liveRunning)
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM task WHERE id LIKE 't-rcr-%' AND id<>'t-rcr-live' AND status='RUNNING'),
+		(SELECT count(*) FROM task WHERE id='t-rcr-live' AND status='RUNNING')`,
+	).Scan(&deadRunning, &liveRunning); err != nil || deadRunning != 0 || liveRunning != 1 {
+		t.Fatalf("after second RUNNING reclaim: deadRunning=%d liveRunning=%d (err=%v), want 0/1", deadRunning, liveRunning, err)
+	}
+	// 3. A locked dead worker_session is skipped via FOR UPDATE SKIP LOCKED without blocking another dead owner.
+	if _, err := pool.Exec(ctx, `INSERT INTO worker_session(instance_id,last_heartbeat_at) VALUES
+		('dead-locked-owner', clock_timestamp()-interval '90 seconds'),
+		('dead-free-owner', clock_timestamp()-interval '60 seconds')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ wid, tid, owner, execID string }{
+		{"wf-rcr-slock", "t-rcr-slock", "dead-locked-owner", "exec-rcr-slock"},
+		{"wf-rcr-sfree", "t-rcr-sfree", "dead-free-owner", "exec-rcr-sfree"},
+	} {
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: tc.wid, Type: "reclaim-r", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Hour, []NewTask{{
+			ID: tc.tid, Key: "s0", Type: "tp-rcr", Version: 1,
+			JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx,
+			`UPDATE task SET status='RUNNING',attempt=1,lease_owner=$2,execution_id=$3 WHERE id=$1`,
+			tc.tid, tc.owner, tc.execID,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=1 WHERE id=$1`, tc.wid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessLockTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessLockTx.Rollback(ctx)
+	if _, err := sessLockTx.Exec(ctx, `SELECT instance_id FROM worker_session WHERE instance_id='dead-locked-owner' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var lockedOwnerSt, freeOwnerSt string
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT status FROM task WHERE id='t-rcr-slock'),
+		(SELECT status FROM task WHERE id='t-rcr-sfree')`,
+	).Scan(&lockedOwnerSt, &freeOwnerSt); err != nil {
+		t.Fatal(err)
+	}
+	if lockedOwnerSt != string(model.Running) || freeOwnerSt != string(model.Ready) {
+		t.Fatalf("after dead-session skip lock: locked=%s free=%s, want RUNNING/READY", lockedOwnerSt, freeOwnerSt)
+	}
+	if err := sessLockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM task WHERE id='t-rcr-slock'`).Scan(&lockedOwnerSt); err != nil || lockedOwnerSt != string(model.Ready) {
+		t.Fatalf("after dead-session unlock reclaim: status=%s (err=%v), want READY", lockedOwnerSt, err)
+	}
+
+	// Final call with zero expired work must succeed cleanly.
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatalf("zero-expired ReclaimExpiredTasks: %v", err)
 	}
 }

@@ -42,10 +42,14 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout
 			return fmt.Errorf("duplicate task key %s", t.Key)
 		}
 		ids[t.Key] = t.ID
+		status := model.Ready
+		if len(t.DependsOn) > 0 {
+			status = model.Blocked
+		}
 		batch.Queue(`INSERT INTO task(
 			id,workflow_id,task_key,task_type,task_version,status,join_policy,priority,max_attempts
-		) VALUES($1,$2,$3,$4,$5,'BLOCKED',$6,$7,$8)`,
-			t.ID, w.ID, t.Key, t.Type, t.Version, t.JoinPolicy, t.Priority, t.MaxAttempts)
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			t.ID, w.ID, t.Key, t.Type, t.Version, status, t.JoinPolicy, t.Priority, t.MaxAttempts)
 	}
 	for _, t := range tasks {
 		for _, p := range t.DependsOn {
@@ -110,31 +114,6 @@ func validateAcyclic(tasks []NewTask) error {
 	return nil
 }
 
-const (
-	promoteEligibleTasksSQL = `SELECT t.id FROM workflow w JOIN task t ON t.workflow_id=w.id
-		WHERE t.status='BLOCKED' AND w.status='RUNNING' AND w.deadline_at>clock_timestamp()
-		AND NOT EXISTS (
-			SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id
-			WHERE d.task_id=t.id AND (
-				(t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED')
-				OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED'))
-			)
-		)
-		ORDER BY w.id,t.created_at,t.id LIMIT 100 FOR UPDATE OF w,t SKIP LOCKED`
-
-	reconcileReadyWorkflowsSQL = `SELECT w.id FROM workflow w
-		WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
-		AND EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id)
-		AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED'))
-		ORDER BY w.id LIMIT 100 FOR UPDATE OF w SKIP LOCKED`
-)
-
-func (s *Postgres) PromoteDependencies(ctx context.Context) error {
-	_, err := s.DB.Exec(ctx, `WITH eligible AS (`+promoteEligibleTasksSQL+`) UPDATE task SET status='READY',state_changed_at_us=`+stateTimeSQL+`
-		FROM eligible WHERE task.id=eligible.id`)
-	return err
-}
-
 // Callers hold the workflow row (alias t is required). A READY step with an
 // execution ID holds an accepted failure receipt. For other open steps the
 // subquery returns no row, clearing all three receipt fields and revoking any
@@ -145,18 +124,13 @@ const cancelOpenStepsSetSQL = `status='CANCELLED',completed_at=clock_timestamp()
 		SELECT t.lease_owner,t.execution_id,coalesce(t.error_message,'')
 		WHERE t.status='READY' AND t.lease_expires_at IS NULL AND t.execution_id IS NOT NULL)`
 
-func cancelOpenSteps(ctx context.Context, tx pgx.Tx, wid, reason string) error {
-	_, err := tx.Exec(ctx, `UPDATE task t SET `+cancelOpenStepsSetSQL+`
-		WHERE workflow_id=$2 AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`, reason, wid)
-	return err
-}
-
 func failWorkflow(ctx context.Context, tx pgx.Tx, wid string) error {
-	if err := cancelOpenSteps(ctx, tx, wid, "workflow failed"); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `UPDATE workflow SET status='FAILED',running_tasks=0,error_message='task failed',
-		completed_at=clock_timestamp() WHERE id=$1`, wid)
+	_, err := tx.Exec(ctx, `WITH failed AS (
+			UPDATE workflow SET status='FAILED',running_tasks=0,error_message='task failed',
+				completed_at=clock_timestamp() WHERE id=$2 RETURNING id
+		) UPDATE task t SET `+cancelOpenStepsSetSQL+`
+		FROM failed WHERE t.workflow_id=failed.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`,
+		"workflow failed", wid)
 	return err
 }
 
@@ -180,17 +154,6 @@ func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
 		) UPDATE task t SET `+cancelOpenStepsSetSQL+`
 		FROM expired WHERE t.workflow_id=expired.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`,
 		"workflow deadline exceeded")
-	return e
-}
-
-func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
-	_, e := s.DB.Exec(ctx, `WITH ready AS (`+reconcileReadyWorkflowsSQL+`) UPDATE workflow w SET status='SUCCEEDED',
-		completed_at=clock_timestamp(),
-		(result_type_url,result_data)=(
-			SELECT result_type_url,result_data FROM task
-			WHERE workflow_id=w.id AND task_key=w.result_task_key AND status='SUCCEEDED'
-		)
-		FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp()`)
 	return e
 }
 

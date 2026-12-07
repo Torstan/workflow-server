@@ -38,8 +38,6 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 	steps := []maintenanceStep{
 		{"expire workflows", s.repo.ExpireWorkflows},
 		{"reclaim worker executions", s.repo.ReclaimExpiredTasks},
-		{"promote dependencies", s.repo.PromoteDependencies},
-		{"reconcile workflows", s.repo.ReconcileWorkflows},
 		{"prune worker sessions", func(stepCtx context.Context) error {
 			return s.repo.PruneExpiredWorkerSessions(stepCtx, workerSessionRetention)
 		}},

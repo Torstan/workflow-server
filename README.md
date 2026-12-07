@@ -143,22 +143,70 @@ ALTER TABLE workflow
 
 ### 升级调度与汇聚索引
 
-已有数据库升级至当前版本时，按以下顺序在线创建新索引并重建对齐 `NULLS FIRST` 的调度排序索引，避免阻塞读写：[D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界)
+已有数据库升级至当前版本时，按以下顺序在线创建新索引并重建收紧后的调度与回收索引，避免阻塞读写：[D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [D028](DECISIONS.md#d028-加固数据库连接池与启动探活收紧开放任务索引并按完成时间清理终态工作流) · [D029](DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收)
 
 ```sql
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_schedule_v2
-  ON workflow(priority DESC, last_scheduled_at ASC NULLS FIRST, created_at, id) WHERE status='RUNNING';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_schedule_v3
+  ON workflow(priority DESC, last_scheduled_at ASC NULLS FIRST, created_at, id)
+  WHERE status='RUNNING' AND running_tasks<max_concurrency;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_completed
+  ON workflow(completed_at, id) WHERE completed_at IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_open_workflow_v2
+  ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED','CANCELLED');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_first_report_v2
+  ON task(lease_expires_at, id) WHERE lease_expires_at IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_running_owner_v2
+  ON task(lease_owner, id) WHERE status='RUNNING';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_dependency_upstream
+  ON task_dependency(depends_on_task_id, task_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_session_heartbeat
+  ON worker_session(last_heartbeat_at, instance_id);
+
+-- 滚动升级时待全部 Scheduler 实例升级至 D029 完毕后、删除旧索引前，先对旧实例遗留的在途 RUNNING 工作流执行以下一次性幂等追平（可重复执行直至均为 UPDATE 0）：
+WITH eligible AS (
+  SELECT t.id FROM workflow w JOIN task t ON t.workflow_id=w.id
+  WHERE t.status='BLOCKED' AND w.status='RUNNING' AND w.deadline_at>clock_timestamp()
+    AND NOT EXISTS (
+      SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id
+      WHERE d.task_id=t.id AND (
+        (t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED')
+        OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED'))
+      )
+    )
+  ORDER BY w.id, t.id
+  FOR UPDATE OF w, t SKIP LOCKED
+)
+UPDATE task SET status='READY', state_changed_at_us=(extract(epoch FROM clock_timestamp()) * 1000000)::bigint
+FROM eligible WHERE task.id=eligible.id;
+
+WITH ready AS (
+  SELECT w.id FROM workflow w
+  WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
+    AND EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id)
+    AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED'))
+  ORDER BY w.id
+  FOR UPDATE OF w SKIP LOCKED
+)
+UPDATE workflow w SET status='SUCCEEDED',
+  running_tasks=0,
+  completed_at=clock_timestamp(),
+  (result_type_url, result_data)=(
+    SELECT result_type_url, result_data FROM task
+    WHERE workflow_id=w.id AND task_key=w.result_task_key AND status='SUCCEEDED'
+  )
+FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp();
+
+-- 追平完成后删除旧索引并重命名：
 DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_schedule;
-ALTER INDEX idx_workflow_schedule_v2 RENAME TO idx_workflow_schedule;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_running_id ON workflow(id) WHERE status='RUNNING';
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_completed ON workflow(completed_at, id) WHERE completed_at IS NOT NULL;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_blocked ON task(workflow_id, created_at, id) WHERE status='BLOCKED';
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_open_workflow_v2 ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED','CANCELLED');
--- 滚动升级时待全部 Scheduler 实例升级完毕后再执行以下两行删除旧索引并重命名：
+ALTER INDEX idx_workflow_schedule_v3 RENAME TO idx_workflow_schedule;
 DROP INDEX CONCURRENTLY IF EXISTS idx_task_open_workflow;
 ALTER INDEX idx_task_open_workflow_v2 RENAME TO idx_task_open_workflow;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_dependency_upstream ON task_dependency(depends_on_task_id, task_id);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_session_heartbeat ON worker_session(last_heartbeat_at, instance_id);
+DROP INDEX CONCURRENTLY IF EXISTS idx_task_first_report;
+ALTER INDEX idx_task_first_report_v2 RENAME TO idx_task_first_report;
+DROP INDEX CONCURRENTLY IF EXISTS idx_task_running_owner;
+ALTER INDEX idx_task_running_owner_v2 RENAME TO idx_task_running_owner;
+DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_running_id;
+DROP INDEX CONCURRENTLY IF EXISTS idx_task_blocked;
 ```
 
 ## 验证

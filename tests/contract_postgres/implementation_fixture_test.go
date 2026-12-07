@@ -412,11 +412,10 @@ func (f claimRaceFixture) waitLockWaiterCount(t *testing.T, ctx context.Context,
 }
 
 type reconcileRaceFixture struct {
-	client     workflow.Service
-	worker     workerEndpoint
-	w1, w2     string
-	lockW1     func() func()
-	startMaint func()
+	client workflow.Service
+	worker workerEndpoint
+	w1, w2 string
+	lockW1 func() func()
 }
 
 func newReconcileRaceFixture(t *testing.T, ctx context.Context) reconcileRaceFixture {
@@ -451,7 +450,7 @@ func newReconcileRaceFixture(t *testing.T, ctx context.Context) reconcileRaceFix
 		t.Cleanup(release)
 		return release
 	}
-	return reconcileRaceFixture{client: d.Workflow, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, w1: w1, w2: w2, lockW1: lockW1, startMaint: func() { startDriver(t, pool) }}
+	return reconcileRaceFixture{client: d.Workflow, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, w1: w1, w2: w2, lockW1: lockW1}
 }
 
 type pbtStepSpec struct {
@@ -524,6 +523,7 @@ func (f *pbtFixture) checkStorageInvariants(ctx context.Context) error {
 			GROUP BY w.id,w.running_tasks HAVING w.running_tasks<>count(t.id) FILTER (
 			WHERE t.status IN ('WAITING','RUNNING'))) b`},
 		{"attempt_bounds", `SELECT count(*) FROM task WHERE attempt<0 OR attempt>max_attempts`},
+		{"ready_attempt_bounds", `SELECT count(*) FROM task WHERE status='READY' AND attempt>=max_attempts`},
 		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status<>'WAITING' OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
 		{"waiting_lease_set", `SELECT count(*) FROM task WHERE status='WAITING' AND lease_expires_at IS NULL`},
 		{"running_lease_and_attempt", `SELECT count(*) FROM task WHERE status='RUNNING' AND (lease_expires_at IS NOT NULL OR attempt<1 OR lease_owner IS NULL OR execution_id IS NULL)`},
