@@ -31,20 +31,49 @@ func TestCreateWorkflowWithConvergingDependencies(t *testing.T) {
 	}
 }
 
-func TestCreateWorkflowRejectsInvalidDependencies(t *testing.T) {
+func TestCreateWorkflowRejectsInvalidGraphsAndRollsBack(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		dependencies [][]int
-		message      string
+		name    string
+		tasks   []workflow.TaskDefinition
+		message string
 	}{
-		{"cycle", [][]int{{1}, {2}, {0}}, "dependency cycle"},
-		{"unknown_dependency", [][]int{{1}}, "unknown dependency step-1"},
+		{
+			name:    "cycle",
+			tasks:   []workflow.TaskDefinition{{Key: "s0", Type: "tp", Version: 1, DependsOn: []string{"s1"}}, {Key: "s1", Type: "tp", Version: 1, DependsOn: []string{"s2"}}, {Key: "s2", Type: "tp", Version: 1, DependsOn: []string{"s0"}}},
+			message: "dependency cycle",
+		},
+		{
+			name:    "unknown_dependency",
+			tasks:   []workflow.TaskDefinition{{Key: "s0", Type: "tp", Version: 1, DependsOn: []string{"missing"}}},
+			message: "unknown dependency missing",
+		},
+		{
+			name:  "empty_task_key",
+			tasks: []workflow.TaskDefinition{{Key: "", Type: "tp", Version: 1}},
+		},
+		{
+			name:  "duplicate_task_key",
+			tasks: []workflow.TaskDefinition{{Key: "dup", Type: "tp", Version: 1}, {Key: "dup", Type: "tp", Version: 1}},
+		},
+		{
+			name:  "self_dependency",
+			tasks: []workflow.TaskDefinition{{Key: "k1", Type: "tp", Version: 1, DependsOn: []string{"k1"}}},
+		},
+		{
+			name:  "duplicate_dependency",
+			tasks: []workflow.TaskDefinition{{Key: "k1", Type: "tp", Version: 1}, {Key: "k2", Type: "tp", Version: 1, DependsOn: []string{"k1", "k1"}}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			client, id, err := createDependencyGraph(t, ctx, tc.dependencies)
-			if err == nil || !strings.Contains(err.Error(), tc.message) {
+			client := newClient(t)
+			id, err := client.Create(ctx, workflow.CreateRequest{
+				Type: "invalid-dag", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
+				Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"},
+				Tasks: tc.tasks,
+			})
+			if err == nil || (tc.message != "" && !strings.Contains(err.Error(), tc.message)) {
 				t.Fatalf("create invalid DAG: id=%q err=%v, want error containing %q", id, err, tc.message)
 			}
 			if id != "" {
@@ -59,7 +88,7 @@ func TestCreateWorkflowRejectsInvalidDependencies(t *testing.T) {
 func TestUnknownWorkflowReturnsNotFoundWithoutDriverError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	svc := newClient(t).Workflow
+	svc := newClient(t)
 
 	check := func(op string, err error) {
 		t.Helper()

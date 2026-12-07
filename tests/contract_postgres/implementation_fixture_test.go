@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -18,8 +17,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	"workflowmvp/business/app"
-	"workflowmvp/business/demo"
 	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/tests/pgtest"
 	"workflowmvp/workflow"
@@ -45,8 +42,10 @@ type assignment struct {
 }
 
 type pgDriver struct {
+	workflow.Service
+	pool       *pgxpool.Pool
 	Schedulers [2]*scheduler.Scheduler
-	Workflow   workflow.Service
+	Services   [2]workflow.Service
 	stop       func()
 }
 
@@ -54,15 +53,16 @@ func startDriver(t *testing.T, pool *pgxpool.Pool) *pgDriver {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan error, 2)
-	d := &pgDriver{}
+	d := &pgDriver{pool: pool}
 	for i := range d.Schedulers {
 		s := scheduler.NewPostgres(pool)
 		d.Schedulers[i] = s
+		d.Services[i] = workflow.NewService(s)
 		go func() {
 			stopped <- s.Run(ctx, scheduler.RunConfig{PollInterval: 5 * time.Millisecond})
 		}()
 	}
-	d.Workflow = workflow.NewService(d.Schedulers[0])
+	d.Service = d.Services[0]
 	d.stop = sync.OnceFunc(func() {
 		cancel()
 		if err := errors.Join(<-stopped, <-stopped); err != nil {
@@ -71,19 +71,6 @@ func startDriver(t *testing.T, pool *pgxpool.Pool) *pgDriver {
 	})
 	t.Cleanup(d.stop)
 	return d
-}
-
-func (d *pgDriver) Detail(ctx context.Context, id string) (workflow.Detail, error) {
-	return d.Workflow.Detail(ctx, id)
-}
-
-func (d *pgDriver) GetResult(ctx context.Context, id string) (workflow.Result, error) {
-	return d.Workflow.GetResult(ctx, id)
-}
-
-func (d *pgDriver) Cancel(ctx context.Context, id string) error {
-	_, err := d.Workflow.Cancel(ctx, id)
-	return err
 }
 
 func (d *pgDriver) Submit(ctx context.Context, kind string, payload workflow.ProtoEnvelope) (string, error) {
@@ -116,7 +103,55 @@ func (d *pgDriver) Submit(ctx context.Context, kind string, payload workflow.Pro
 	default:
 		return "", fmt.Errorf("unsupported fixture request type %q", kind)
 	}
-	return d.Workflow.Create(ctx, def)
+	return d.Create(ctx, def)
+}
+
+func (d *pgDriver) ageWorkerPrefix(ctx context.Context, ownerLike string, delta time.Duration) error {
+	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		us := delta.Microseconds()
+		if _, err := tx.Exec(ctx, `UPDATE worker_session SET last_heartbeat_at=last_heartbeat_at-($2::bigint*interval '1 microsecond') WHERE instance_id LIKE $1`, ownerLike, us); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT id FROM workflow WHERE status='RUNNING' ORDER BY id FOR UPDATE`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE task SET lease_expires_at=lease_expires_at-($2::bigint*interval '1 microsecond'),updated_at=updated_at-($2::bigint*interval '1 microsecond')
+			WHERE lease_expires_at IS NOT NULL AND lease_owner LIKE $1`, ownerLike, us)
+		return err
+	})
+}
+
+func (d *pgDriver) checkStorageInvariants(ctx context.Context) error {
+	checks := [][2]string{
+		{"running_tasks_bounds", `SELECT count(*) FROM workflow WHERE running_tasks<0 OR running_tasks>max_concurrency`},
+		{"running_tasks_conservation", `SELECT count(*) FROM (SELECT w.id FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
+			GROUP BY w.id,w.running_tasks HAVING w.running_tasks<>count(t.id) FILTER (
+			WHERE t.status IN ('WAITING','RUNNING'))) b`},
+		{"attempt_bounds", `SELECT count(*) FROM task WHERE attempt<0 OR attempt>max_attempts`},
+		{"ready_attempt_bounds", `SELECT count(*) FROM task WHERE status='READY' AND attempt>=max_attempts`},
+		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status<>'WAITING' OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
+		{"waiting_lease_set", `SELECT count(*) FROM task WHERE status='WAITING' AND lease_expires_at IS NULL`},
+		{"running_lease_and_attempt", `SELECT count(*) FROM task WHERE status='RUNNING' AND (lease_expires_at IS NOT NULL OR attempt<1 OR lease_owner IS NULL OR execution_id IS NULL)`},
+		{"terminal_wf_clean", `SELECT count(*) FROM workflow w WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')))`},
+		{"running_wf_no_cancelled_tasks", `SELECT count(*) FROM workflow w JOIN task t ON t.workflow_id=w.id WHERE w.status='RUNNING' AND t.status='CANCELLED'`},
+		{"succeeded_settled", `SELECT count(*) FROM workflow w WHERE w.status='SUCCEEDED' AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED')))`},
+		{"dag_join_policy", `SELECT count(*) FROM task t JOIN task_dependency d ON d.task_id=t.id JOIN task p ON p.id=d.depends_on_task_id
+			WHERE t.status IN ('READY','WAITING','RUNNING','SUCCEEDED','FAILED') AND ((t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED') OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED')))`},
+		{"d018_failed_step_all_settled", `SELECT count(*) FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE w.status IN ('RUNNING','SUCCEEDED') AND t.status='FAILED'
+			AND (NOT EXISTS (SELECT 1 FROM task_dependency d WHERE d.depends_on_task_id=t.id) OR EXISTS (SELECT 1 FROM task_dependency d JOIN task c ON c.id=d.task_id WHERE d.depends_on_task_id=t.id AND c.join_policy<>'ALL_SETTLED'))`},
+	}
+	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		for _, c := range checks {
+			var bad int
+			if err := tx.QueryRow(ctx, c[1]).Scan(&bad); err != nil {
+				return fmt.Errorf("invariant %s: %w", c[0], err)
+			}
+			if bad != 0 {
+				return fmt.Errorf("storage invariant %q violated (%d rows)", c[0], bad)
+			}
+		}
+		return nil
+	})
 }
 
 type workerEndpoint struct {
@@ -258,7 +293,7 @@ func mergeWorkflow(t *testing.T, ctx context.Context, spec mergeSpec) (*pgDriver
 	if spec.strictChildOnA {
 		tasks = append(tasks, workflow.TaskDefinition{Key: "D", Type: "strict_d", Version: 1, DependsOn: []string{"A"}, JoinPolicy: workflow.JoinPolicyAllSucceeded, MaxAttempts: 1})
 	}
-	id, err := d.Workflow.Create(ctx, workflow.CreateRequest{
+	id, err := d.Create(ctx, workflow.CreateRequest{
 		Type: "merge", Version: 1, MaxConcurrency: spec.maxConcurrency, Timeout: time.Minute,
 		Input: mergeWorkflowInput(), ResultTaskKey: "C", Tasks: tasks,
 	})
@@ -280,32 +315,8 @@ func createDependencyGraph(t *testing.T, ctx context.Context, dependencies [][]i
 		}
 		req.Tasks = append(req.Tasks, step)
 	}
-	id, err := d.Workflow.Create(ctx, req)
+	id, err := d.Create(ctx, req)
 	return d, id, err
-}
-
-func workflowQueryFixtures(t *testing.T) (*pgDriver, func(int) *httptest.Server, workerEndpoint, string) {
-	t.Helper()
-	d := newClient(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	id, err := d.Workflow.Create(ctx, workflow.CreateRequest{
-		Type: "status-only", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
-		Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.EnrichInput"},
-		Tasks: []workflow.TaskDefinition{{Key: "work", Type: "status-only", Version: 1}},
-	})
-	if err != nil || d.Cancel(ctx, id) != nil {
-		t.Fatalf("seed cancelled workflow: %v", err)
-	}
-	rpc := connectWorker(t, d.Schedulers[1])
-	startHTTP := func(idx int) *httptest.Server {
-		b := app.New(workflow.NewService(d.Schedulers[idx]))
-		b.Register("demo.async", demo.AsyncBuilder{})
-		srv := httptest.NewServer((&app.HTTPServer{App: b}).Handler())
-		t.Cleanup(srv.Close)
-		return srv
-	}
-	return d, startHTTP, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[1]}, id
 }
 
 func workersWithPausableMaintenance(t *testing.T) (*pgDriver, [2]workerEndpoint, func(), func()) {
@@ -313,238 +324,4 @@ func workersWithPausableMaintenance(t *testing.T) (*pgDriver, [2]workerEndpoint,
 	pool := newPool(t)
 	d := startDriver(t, pool)
 	return d, workerEndpoints(t, d), d.stop, func() { startDriver(t, pool) }
-}
-
-type transportFixture struct {
-	*pgDriver
-	a, b            pb.WorkerSchedulerClient
-	workerStatus    func(context.Context, string) (time.Time, bool, error)
-	checkInvariants func(context.Context) error
-}
-
-func transportClients(t *testing.T, options ...grpc.ServerOption) transportFixture {
-	t.Helper()
-	pool := newPool(t)
-	d := startDriver(t, pool)
-	a := connectWorker(t, d.Schedulers[0], options...)
-	b := connectWorker(t, d.Schedulers[1])
-	return transportFixture{
-		pgDriver: d, a: a, b: b,
-		workerStatus:    d.Schedulers[1].GetWorkerStatus,
-		checkInvariants: (&pbtFixture{pool: pool}).checkStorageInvariants,
-	}
-}
-
-type claimRaceFixture struct {
-	adminPool       *pgxpool.Pool
-	client          *pgDriver
-	worker          workerEndpoint
-	stopMaintenance func()
-	id              string
-	lockKey         int32
-}
-
-func newClaimRaceFixture(t *testing.T, ctx context.Context) claimRaceFixture {
-	t.Helper()
-	adminPool := newPool(t)
-	var lockKey int32
-	if err := adminPool.QueryRow(ctx, `SELECT (hashtext(current_schema()) & 2147483647)::int`).Scan(&lockKey); err != nil {
-		t.Fatal(err)
-	}
-	d := startDriver(t, pgtest.NewPoolInSchema(t, pgtest.SchemaOf(adminPool), func(cfg *pgxpool.Config) { cfg.MaxConns = 1 }))
-	id, err := d.Workflow.Create(ctx, workflow.CreateRequest{
-		Type: "claim-race", Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
-		Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.Input", Data: []byte("seed")}, ResultTaskKey: "C",
-		Tasks: []workflow.TaskDefinition{
-			{Key: "A", Type: "fetch_a", Version: 1, MaxAttempts: 1},
-			{Key: "C", Type: "merge", Version: 1, DependsOn: []string{"A"}, MaxAttempts: 1},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rpc := connectWorker(t, d.Schedulers[0])
-	return claimRaceFixture{adminPool: adminPool, client: d, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, stopMaintenance: d.stop, id: id, lockKey: lockKey}
-}
-
-func (f claimRaceFixture) blockClaimUpdate(t *testing.T, ctx context.Context) func() {
-	t.Helper()
-	conn, err := f.adminPool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, fmt.Sprintf(`
-		CREATE FUNCTION block_claim_update() RETURNS trigger AS $$
-		BEGIN
-			IF OLD.status = 'READY' AND NEW.status = 'WAITING' THEN
-				PERFORM pg_advisory_xact_lock(1, %d);
-			END IF;
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;
-		CREATE TRIGGER test_block_claim_update BEFORE UPDATE ON task FOR EACH ROW
-		EXECUTE FUNCTION block_claim_update();
-		SELECT pg_advisory_lock(1, %d);
-	`, f.lockKey, f.lockKey)); err != nil {
-		conn.Release()
-		t.Fatal(err)
-	}
-	release := sync.OnceFunc(func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock(1, $1)", f.lockKey)
-		conn.Release()
-	})
-	t.Cleanup(release)
-	return release
-}
-
-func (f claimRaceFixture) checkInvariants(ctx context.Context) error {
-	return (&pbtFixture{pool: f.adminPool}).checkStorageInvariants(ctx)
-}
-
-func (f claimRaceFixture) waitLockWaiterCount(t *testing.T, ctx context.Context, want int) {
-	t.Helper()
-	eventually(t, func() bool {
-		var count int
-		return f.adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_locks
-			WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
-			AND classid=1 AND objid=$1::oid AND NOT granted`, f.lockKey).Scan(&count) == nil && count == want
-	})
-}
-
-type reconcileRaceFixture struct {
-	client workflow.Service
-	worker workerEndpoint
-	w1, w2 string
-	lockW1 func() func()
-}
-
-func newReconcileRaceFixture(t *testing.T, ctx context.Context) reconcileRaceFixture {
-	t.Helper()
-	pool := newPool(t)
-	d := startDriver(t, pool)
-	req := workflow.CreateRequest{
-		Type: "reconcile-race", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
-		Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.Input"}, ResultTaskKey: "step",
-		Tasks: []workflow.TaskDefinition{{Key: "step", Type: "work", Version: 1, MaxAttempts: 1}},
-	}
-	w1, err1 := d.Workflow.Create(ctx, req)
-	w2, err2 := d.Workflow.Create(ctx, req)
-	if err1 != nil || err2 != nil {
-		t.Fatalf("create reconcile workflows: %v / %v", err1, err2)
-	}
-	for _, id := range []string{w1, w2} {
-		entered(t, ctx, d, id, "step", workflow.Ready)
-	}
-	d.stop()
-	rpc := connectWorker(t, d.Schedulers[0])
-	lockW1 := func() func() {
-		tx, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.Exec(ctx, "SELECT id FROM workflow WHERE id=$1 FOR UPDATE", w1); err != nil {
-			_ = tx.Rollback(ctx)
-			t.Fatal(err)
-		}
-		release := sync.OnceFunc(func() { _ = tx.Rollback(context.Background()) })
-		t.Cleanup(release)
-		return release
-	}
-	return reconcileRaceFixture{client: d.Workflow, worker: workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, w1: w1, w2: w2, lockW1: lockW1}
-}
-
-type pbtStepSpec struct {
-	Key, Type                 string
-	Version, Priority, MaxAtt int
-	DependsOn                 []string
-	AllSettled                bool
-}
-
-type pbtDAGSpec struct {
-	Priority, MaxConcurrency int
-	Timeout                  time.Duration
-	Input, Fallback          workflow.ProtoEnvelope
-	ResultTaskKey            string
-	Steps                    []pbtStepSpec
-}
-
-type pbtFixture struct {
-	pool      *pgxpool.Pool
-	endpoints [2]workerEndpoint
-	wf        [2]workflow.Service
-}
-
-func newPBTFixture(t *testing.T) *pbtFixture {
-	t.Helper()
-	pool := newPool(t)
-	d := startDriver(t, pool)
-	return &pbtFixture{pool: pool, endpoints: workerEndpoints(t, d), wf: [2]workflow.Service{workflow.NewService(d.Schedulers[0]), workflow.NewService(d.Schedulers[1])}}
-}
-
-func (f *pbtFixture) createDAG(t *testing.T, ctx context.Context, schedIdx int, sp pbtDAGSpec) string {
-	t.Helper()
-	tasks := make([]workflow.TaskDefinition, len(sp.Steps))
-	for i, s := range sp.Steps {
-		p := workflow.JoinPolicyAllSucceeded
-		if s.AllSettled {
-			p = workflow.JoinPolicyAllSettled
-		}
-		tasks[i] = workflow.TaskDefinition{Key: s.Key, Type: s.Type, Version: s.Version, DependsOn: s.DependsOn, JoinPolicy: p, Priority: s.Priority, MaxAttempts: s.MaxAtt}
-	}
-	id, err := f.wf[schedIdx%2].Create(ctx, workflow.CreateRequest{
-		Type: "pbt.random", Version: 1, Priority: sp.Priority, MaxConcurrency: sp.MaxConcurrency,
-		Timeout: sp.Timeout, ResultTaskKey: sp.ResultTaskKey, Tasks: tasks, Input: sp.Input, Fallback: sp.Fallback,
-	})
-	if err != nil {
-		t.Fatalf("pbt createDAG: %v", err)
-	}
-	return id
-}
-
-func (f *pbtFixture) ageWorkerPrefix(ctx context.Context, ownerLike string, delta time.Duration) error {
-	return pgx.BeginTxFunc(ctx, f.pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		us := delta.Microseconds()
-		if _, err := tx.Exec(ctx, `UPDATE worker_session SET last_heartbeat_at=last_heartbeat_at-($2::bigint*interval '1 microsecond') WHERE instance_id LIKE $1`, ownerLike, us); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `SELECT id FROM workflow WHERE status='RUNNING' ORDER BY id FOR UPDATE`); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE task SET lease_expires_at=lease_expires_at-($2::bigint*interval '1 microsecond'),updated_at=updated_at-($2::bigint*interval '1 microsecond')
-			WHERE lease_expires_at IS NOT NULL AND lease_owner LIKE $1`, ownerLike, us)
-		return err
-	})
-}
-
-func (f *pbtFixture) checkStorageInvariants(ctx context.Context) error {
-	checks := [][2]string{
-		{"running_tasks_bounds", `SELECT count(*) FROM workflow WHERE running_tasks<0 OR running_tasks>max_concurrency`},
-		{"running_tasks_conservation", `SELECT count(*) FROM (SELECT w.id FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
-			GROUP BY w.id,w.running_tasks HAVING w.running_tasks<>count(t.id) FILTER (
-			WHERE t.status IN ('WAITING','RUNNING'))) b`},
-		{"attempt_bounds", `SELECT count(*) FROM task WHERE attempt<0 OR attempt>max_attempts`},
-		{"ready_attempt_bounds", `SELECT count(*) FROM task WHERE status='READY' AND attempt>=max_attempts`},
-		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status<>'WAITING' OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},
-		{"waiting_lease_set", `SELECT count(*) FROM task WHERE status='WAITING' AND lease_expires_at IS NULL`},
-		{"running_lease_and_attempt", `SELECT count(*) FROM task WHERE status='RUNNING' AND (lease_expires_at IS NOT NULL OR attempt<1 OR lease_owner IS NULL OR execution_id IS NULL)`},
-		{"terminal_wf_clean", `SELECT count(*) FROM workflow w WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')))`},
-		{"running_wf_no_cancelled_tasks", `SELECT count(*) FROM workflow w JOIN task t ON t.workflow_id=w.id WHERE w.status='RUNNING' AND t.status='CANCELLED'`},
-		{"succeeded_settled", `SELECT count(*) FROM workflow w WHERE w.status='SUCCEEDED' AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED')))`},
-		{"dag_join_policy", `SELECT count(*) FROM task t JOIN task_dependency d ON d.task_id=t.id JOIN task p ON p.id=d.depends_on_task_id
-			WHERE t.status IN ('READY','WAITING','RUNNING','SUCCEEDED','FAILED') AND ((t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED') OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED')))`},
-		{"d018_failed_step_all_settled", `SELECT count(*) FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE w.status IN ('RUNNING','SUCCEEDED') AND t.status='FAILED'
-			AND (NOT EXISTS (SELECT 1 FROM task_dependency d WHERE d.depends_on_task_id=t.id) OR EXISTS (SELECT 1 FROM task_dependency d JOIN task c ON c.id=d.task_id WHERE d.depends_on_task_id=t.id AND c.join_policy<>'ALL_SETTLED'))`},
-	}
-	return pgx.BeginTxFunc(ctx, f.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		for _, c := range checks {
-			var bad int
-			if err := tx.QueryRow(ctx, c[1]).Scan(&bad); err != nil {
-				return fmt.Errorf("invariant %s: %w", c[0], err)
-			}
-			if bad != 0 {
-				return fmt.Errorf("storage invariant %q violated (%d rows)", c[0], bad)
-			}
-		}
-		return nil
-	})
 }

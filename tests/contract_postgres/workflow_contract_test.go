@@ -35,7 +35,7 @@ func TestReadyStepRemainsAvailableUntilCancelled(t *testing.T) {
 	if res, err := c.GetResult(ctx, chain); err != nil || res.Status != workflow.Running || res.Output.TypeURL != "" || len(res.Output.Data) != 0 {
 		t.Fatalf("unexecuted workflow returned %+v, err=%v", res, err)
 	}
-	if err := c.Cancel(ctx, chain); err != nil {
+	if _, err := c.Cancel(ctx, chain); err != nil {
 		t.Fatal(err)
 	}
 	if got := cancellationOrDeadlineResult(t, ctx, c, chain); got != workflow.Cancelled {
@@ -57,7 +57,7 @@ func TestWorkflowTimeoutReturnsFallback(t *testing.T) {
 		t.Fatalf("expired workflow status = %s", got)
 	}
 	assertSteps(t, ctx, c, id, workflow.Failed, map[string]workflow.Status{"slow": workflow.Cancelled})
-	if err := c.Cancel(ctx, id); err != nil {
+	if _, err := c.Cancel(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := cancellationOrDeadlineResult(t, ctx, c, id); got != workflow.Failed {

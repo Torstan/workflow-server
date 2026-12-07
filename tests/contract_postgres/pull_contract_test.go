@@ -183,7 +183,7 @@ func TestFailedReceiptSurvivesWorkflowClosure(t *testing.T) {
 			entered(t, ctx, c, id, work.StepName, workflow.Ready)
 			switch tc.close {
 			case "cancel":
-				if err := c.Cancel(ctx, id); err != nil {
+				if _, err := c.Cancel(ctx, id); err != nil {
 					t.Fatal(err)
 				}
 			case "sibling":

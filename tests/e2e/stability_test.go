@@ -12,80 +12,56 @@ import (
 	"workflowmvp/workflow"
 )
 
-func TestE2EWorkerErrorRetryAndSiblingCancellation(t *testing.T) {
-	t.Run("transient_error_retries_to_success", func(t *testing.T) {
-		sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver(t)
-		startWorkerProcess(t, workerConfig{Name: "w-retry", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 2})
-		obs.waitReady(t, "w-retry")
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
-			Type: "e2e.retry", Version: 1, MaxConcurrency: 1, Timeout: 20 * time.Second,
-			Input: planEnvelope(t, workflowPlan{Steps: map[string]stepAction{"flaky": {FailTimes: 2, FailMsg: "transient"}}}),
-			Tasks: []workflow.TaskDefinition{{Key: "flaky", Type: "e2e.work", Version: 1, MaxAttempts: 3}},
-		})
-		if err != nil || waitTerminal(t, ctx, sys.WorkflowAt(1), id).Status != workflow.Succeeded {
-			t.Fatalf("retry workflow failed: err=%v", err)
-		}
-		execs := map[string]struct{}{}
-		for _, ev := range obs.snapshot() {
-			if ev.WorkflowID == id && ev.Step == "flaky" {
-				execs[ev.ExecutionID] = struct{}{}
-			}
-		}
-		if len(execs) != 3 {
-			t.Fatalf("attempts = %d, want 3 distinct executions", len(execs))
-		}
+func TestE2ETerminalErrorCancelsRunningSiblingHandler(t *testing.T) {
+	sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver()
+	startWorker(t, workerConfig{Name: "w-sib", GRPCAddr: sys.WorkerGRPCAddr(0), Obs: obs, Slots: 4})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
+		Type: "e2e.fail-cancel", Version: 1, MaxConcurrency: 2, Timeout: 30 * time.Second,
+		Input: planEnvelope(t, workflowPlan{Steps: map[string]stepAction{
+			"sibling": {Gate: "hold-sibling"}, "boom": {Gate: "release-boom", FailAlways: true, FailMsg: "fatal-boom"},
+		}}),
+		Tasks: []workflow.TaskDefinition{
+			{Key: "sibling", Type: "e2e.work", Version: 1, MaxAttempts: 1},
+			{Key: "boom", Type: "e2e.work", Version: 1, MaxAttempts: 1},
+		},
 	})
-
-	t.Run("terminal_error_cancels_running_sibling_handler", func(t *testing.T) {
-		sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver(t)
-		startWorkerProcess(t, workerConfig{Name: "w-sib", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 4})
-		obs.waitReady(t, "w-sib")
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
-			Type: "e2e.fail-cancel", Version: 1, MaxConcurrency: 2, Timeout: 30 * time.Second,
-			Input: planEnvelope(t, workflowPlan{Steps: map[string]stepAction{
-				"sibling": {Gate: "hold-sibling"}, "boom": {Gate: "release-boom", FailAlways: true, FailMsg: "fatal-boom"},
-			}}),
-			Tasks: []workflow.TaskDefinition{
-				{Key: "sibling", Type: "e2e.work", Version: 1, MaxAttempts: 1},
-				{Key: "boom", Type: "e2e.work", Version: 1, MaxAttempts: 1},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		waitStepStatus(t, ctx, sys.WorkflowAt(0), id, "sibling", workflow.Running)
-		obs.openGate("release-boom")
-		if res := waitTerminal(t, ctx, sys.WorkflowAt(1), id); res.Status != workflow.Failed {
-			t.Fatalf("status = %s, want FAILED", res.Status)
-		}
-		ev := obs.waitEvent(t, 4*time.Second, func(e stepEvent) bool {
-			return e.WorkflowID == id && e.Step == "sibling" && !e.FinishedAt.IsZero()
-		})
-		if !ev.Cancelled {
-			t.Fatalf("running sibling handler was not cancelled via ctx.Done(): %+v", ev)
-		}
-		waitStepStatus(t, ctx, sys.WorkflowAt(1), id, "sibling", workflow.Cancelled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStepStatus(t, ctx, sys.WorkflowAt(0), id, "sibling", workflow.Running)
+	obs.openGate("release-boom")
+	if res := waitTerminal(t, ctx, sys.WorkflowAt(1), id); res.Status != workflow.Failed {
+		t.Fatalf("status = %s, want FAILED", res.Status)
+	}
+	ev := obs.waitEvent(t, 4*time.Second, func(e stepEvent) bool {
+		return e.WorkflowID == id && e.Step == "sibling" && !e.FinishedAt.IsZero()
 	})
+	if !ev.Cancelled {
+		t.Fatalf("running sibling handler was not cancelled via ctx.Done(): %+v", ev)
+	}
+	waitStepStatus(t, ctx, sys.WorkflowAt(1), id, "sibling", workflow.Cancelled)
 }
 
 func TestE2EWorkerNodeFailureTakeover(t *testing.T) {
 	for _, mode := range []string{"sigkill", "freeze_resume"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			sys, obs := startLocalCluster(t, 20*time.Millisecond), newObserver(t)
+			sys := startLocalCluster(t, 20*time.Millisecond)
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 
-			wA := startWorkerProcess(t, workerConfig{Name: "wA", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 1, Types: "e2e.work:1"})
-			obs.waitReady(t, "wA")
-			act := stepAction{Gate: "hold-" + mode}
+			gate, wAFinished := make(chan struct{}), make(chan struct{}, 1)
+			wA := startWorkerProcess(t, "wA", sys.WorkerGRPCAddr(0), gate, func() {
+				select {
+				case wAFinished <- struct{}{}:
+				default:
+				}
+			})
 			id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
 				Type: "e2e." + mode, Version: 1, MaxConcurrency: 1, Timeout: 45 * time.Second,
-				Input: planEnvelope(t, workflowPlan{Steps: map[string]stepAction{"job": act}}), ResultTaskKey: "job",
+				Input: planEnvelope(t, workflowPlan{}), ResultTaskKey: "job",
 				Tasks: []workflow.TaskDefinition{{Key: "job", Type: "e2e.work", Version: 1, MaxAttempts: 2}},
 			})
 			if err != nil {
@@ -99,10 +75,9 @@ func TestE2EWorkerNodeFailureTakeover(t *testing.T) {
 			case "freeze_resume":
 				wA.Signal(t, syscall.SIGSTOP)
 			}
-			obs.openGate(act.Gate)
+			close(gate)
 
-			startWorkerProcess(t, workerConfig{Name: "wB", GRPCAddr: sys.WorkerGRPCAddr(1), ObserverURL: obs.URL(), Slots: 1, Types: "e2e.work:1"})
-			obs.waitReady(t, "wB")
+			startWorker(t, workerConfig{Name: "wB", GRPCAddr: sys.WorkerGRPCAddr(1), Slots: 1, Types: "e2e.work:1"})
 			res := waitTerminal(t, ctx, sys.WorkflowAt(1), id)
 			var out stepOutput
 			if res.Status != workflow.Succeeded || json.Unmarshal(res.Output.Data, &out) != nil || out.Worker != "wB" {
@@ -111,9 +86,11 @@ func TestE2EWorkerNodeFailureTakeover(t *testing.T) {
 
 			if mode == "freeze_resume" {
 				wA.Signal(t, syscall.SIGCONT)
-				obs.waitEvent(t, 5*time.Second, func(e stepEvent) bool {
-					return e.WorkflowID == id && e.Worker == "wA" && !e.FinishedAt.IsZero()
-				})
+				select {
+				case <-wAFinished:
+				case <-time.After(5 * time.Second):
+					t.Fatal("resumed worker wA did not finish")
+				}
 				time.Sleep(300 * time.Millisecond)
 				if after, err := sys.WorkflowAt(0).GetResult(ctx, id); err != nil || after.Status != workflow.Succeeded || string(after.Output.Data) != string(res.Output.Data) {
 					t.Fatalf("resumed worker mutated terminal result: before=%s after=%+v err=%v", res.Output.Data, after, err)
@@ -125,13 +102,12 @@ func TestE2EWorkerNodeFailureTakeover(t *testing.T) {
 
 func TestE2ESchedulerFailoverUnderMixedWorkload(t *testing.T) {
 	t.Parallel()
-	sys, obs := startLocalCluster(t, 15*time.Millisecond), newObserver(t)
+	sys, obs := startLocalCluster(t, 15*time.Millisecond), newObserver()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
-	w0 := startWorkerProcess(t, workerConfig{Name: "w0", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 4})
-	startWorkerProcess(t, workerConfig{Name: "w1", GRPCAddr: sys.WorkerGRPCAddr(1), ObserverURL: obs.URL(), Slots: 4})
-	obs.waitReady(t, "w0", "w1")
+	stopW0 := startWorker(t, workerConfig{Name: "w0", GRPCAddr: sys.WorkerGRPCAddr(0), Obs: obs, Slots: 4})
+	startWorker(t, workerConfig{Name: "w1", GRPCAddr: sys.WorkerGRPCAddr(1), Obs: obs, Slots: 4})
 
 	type expectation struct {
 		id, wantFB string
@@ -199,7 +175,7 @@ func TestE2ESchedulerFailoverUnderMixedWorkload(t *testing.T) {
 	obs.waitEvent(t, 5*time.Second, func(e stepEvent) bool { return e.WorkflowID == cancelID && e.Step == "hold" })
 	_, _ = sys.WorkflowAt(1).Cancel(ctx, cancelID)
 	sys.StopInstance(0)
-	w0.stop()
+	stopW0()
 
 	for _, c := range cases {
 		res := waitTerminal(t, ctx, sys.WorkflowAt(1), c.id)

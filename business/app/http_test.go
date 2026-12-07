@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -17,11 +18,16 @@ import (
 
 type stubWorkflowService struct {
 	workflow.Service
-	create func(context.Context, workflow.CreateRequest) (string, error)
+	create    func(context.Context, workflow.CreateRequest) (string, error)
+	getResult func(context.Context, string) (workflow.Result, error)
 }
 
 func (s stubWorkflowService) Create(ctx context.Context, req workflow.CreateRequest) (string, error) {
 	return s.create(ctx, req)
+}
+
+func (s stubWorkflowService) GetResult(ctx context.Context, id string) (workflow.Result, error) {
+	return s.getResult(ctx, id)
 }
 
 type stubBuilder struct{}
@@ -90,4 +96,60 @@ func TestHTTPSubmitMapsValidationVsStorageErrors(t *testing.T) {
 			t.Fatalf("rejected submits triggered %d Create calls, want 0", calls.Load())
 		}
 	})
+}
+
+func TestHTTPGetWorkflowMapsStatusesAndErrors(t *testing.T) {
+	results := map[string]struct {
+		res workflow.Result
+		err error
+	}{
+		"wf-running":   {res: workflow.Result{Status: workflow.Running}},
+		"wf-cancelled": {res: workflow.Result{Status: workflow.Cancelled, ErrorMessage: "workflow cancelled"}},
+		"wf-succeeded": {res: workflow.Result{Status: workflow.Succeeded, Output: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.Out", Data: []byte("ok")}}},
+		"wf-missing":   {err: workflow.ErrWorkflowNotFound},
+		"wf-db-err":    {err: errors.New("pgx: connection reset")},
+	}
+	handler := (&HTTPServer{App: New(stubWorkflowService{
+		getResult: func(_ context.Context, id string) (workflow.Result, error) {
+			return results[id].res, results[id].err
+		},
+	})}).Handler()
+
+	for _, tc := range []struct {
+		id         string
+		wantCode   int
+		wantStatus string
+		wantErrMsg string
+		wantResult bool
+	}{
+		{"wf-missing", http.StatusNotFound, "", "", false},
+		{"wf-db-err", http.StatusInternalServerError, "", "", false},
+		{"wf-running", http.StatusOK, "RUNNING", "", false},
+		{"wf-cancelled", http.StatusOK, "CANCELLED", "workflow cancelled", false},
+		{"wf-succeeded", http.StatusOK, "SUCCEEDED", "", true},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/workflows/"+tc.id, nil))
+		if rec.Code != tc.wantCode {
+			t.Fatalf("GET %s returned HTTP %d, want %d: %s", tc.id, rec.Code, tc.wantCode, rec.Body.String())
+		}
+		if tc.wantCode != http.StatusOK {
+			continue
+		}
+		var got struct {
+			WorkflowID   string `json:"workflow_id"`
+			Status       string `json:"status"`
+			ErrorMessage string `json:"error_message"`
+			Result       *struct {
+				TypeURL string `json:"type_url"`
+				Payload []byte `json:"payload"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+			t.Fatalf("decode %s: %v", tc.id, err)
+		}
+		if got.WorkflowID != tc.id || got.Status != tc.wantStatus || got.ErrorMessage != tc.wantErrMsg || (got.Result != nil) != tc.wantResult {
+			t.Fatalf("GET %s = %+v, want status=%s err=%q hasResult=%t", tc.id, got, tc.wantStatus, tc.wantErrMsg, tc.wantResult)
+		}
+	}
 }

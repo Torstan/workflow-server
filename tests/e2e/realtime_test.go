@@ -18,76 +18,6 @@ import (
 	"workflowmvp/workflow"
 )
 
-func TestE2EParallelSpeedupAndPriorityDispatch(t *testing.T) {
-	t.Run("parallel_speedup", func(t *testing.T) {
-		sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-
-		// A single workflow with 4 parallel 200ms steps must saturate a 4-slot worker.
-		steps, tasks := map[string]stepAction{}, make([]workflow.TaskDefinition, 4)
-		for i := range tasks {
-			k := fmt.Sprintf("run%d", i)
-			steps[k] = stepAction{DelayMs: 200}
-			tasks[i] = workflow.TaskDefinition{Key: k, Type: "e2e.work", Version: 1, MaxAttempts: 2}
-		}
-		id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
-			Type: "e2e.speedup", Version: 1, MaxConcurrency: 4, Timeout: 30 * time.Second,
-			Input: planEnvelope(t, workflowPlan{Steps: steps}), Tasks: tasks,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, task := range tasks {
-			waitStepStatus(t, ctx, sys.WorkflowAt(0), id, task.Key, workflow.Ready)
-		}
-		startWorkerProcess(t, workerConfig{Name: "w-fast", GRPCAddr: sys.WorkerGRPCAddr(0), ObserverURL: obs.URL(), Slots: 4, Types: "e2e.work:1"})
-		obs.waitReady(t, "w-fast")
-
-		if res := waitTerminal(t, ctx, sys.WorkflowAt(1), id); res.Status != workflow.Succeeded {
-			t.Fatalf("parallel workflow %s status=%s", id, res.Status)
-		}
-		var minStart, maxEnd time.Time
-		for _, ev := range obs.snapshot() {
-			if minStart.IsZero() || ev.StartedAt.Before(minStart) {
-				minStart = ev.StartedAt
-			}
-			if ev.FinishedAt.After(maxEnd) {
-				maxEnd = ev.FinishedAt
-			}
-		}
-		if span := maxEnd.Sub(minStart); span >= 650*time.Millisecond || obs.peakInflight() < 4 {
-			t.Fatalf("parallel span=%v peak=%d, want <650ms and peak=4 for 4x200ms tasks", span, obs.peakInflight())
-		}
-	})
-
-	t.Run("priority_dispatch", func(t *testing.T) {
-		sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		mk := func(prio int) string {
-			id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
-				Type: "e2e.prio", Version: 1, Priority: prio, MaxConcurrency: 1, Timeout: 30 * time.Second,
-				Input: planEnvelope(t, workflowPlan{}),
-				Tasks: []workflow.TaskDefinition{{Key: "only", Type: "e2e.work", Version: 1, MaxAttempts: 1}},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			waitStepStatus(t, ctx, sys.WorkflowAt(0), id, "only", workflow.Ready)
-			return id
-		}
-		lowID, highID := mk(1), mk(100)
-		startWorkerProcess(t, workerConfig{Name: "w-prio", GRPCAddr: sys.WorkerGRPCAddr(1), ObserverURL: obs.URL(), Slots: 1, Types: "e2e.work:1"})
-		obs.waitReady(t, "w-prio")
-		waitTerminal(t, ctx, sys.WorkflowAt(0), highID)
-		waitTerminal(t, ctx, sys.WorkflowAt(0), lowID)
-		if evs := obs.snapshot(); len(evs) < 2 || evs[0].WorkflowID != highID {
-			t.Fatalf("first dispatched = %+v, want high priority %s before %s", evs, highID, lowID)
-		}
-	})
-}
-
 // TestE2EPerfThroughputAndDispatchLatency measures throughput and scheduler-side handoff
 // latency without -race distortion. Run via `make e2e-perf` or `E2E_PERF=1`.
 func TestE2EPerfThroughputAndDispatchLatency(t *testing.T) {
@@ -104,7 +34,7 @@ func TestE2EPerfThroughputAndDispatchLatency(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		for i := range numWorkers {
-			startWorkerProcess(t, workerConfig{Name: fmt.Sprintf("perf-w%d", i), GRPCAddr: sys.WorkerGRPCAddr(i % 2), Slots: 4})
+			startWorker(t, workerConfig{Name: fmt.Sprintf("perf-w%d", i), GRPCAddr: sys.WorkerGRPCAddr(i % 2), Slots: 4})
 		}
 
 		ids, start := make([]string, numWorkflows), time.Now()

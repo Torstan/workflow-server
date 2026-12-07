@@ -28,7 +28,7 @@ type localInstance struct {
 
 type localCluster struct{ instances [2]*localInstance }
 
-func startLocalCluster(t *testing.T, pollInterval time.Duration) dagSystem {
+func startLocalCluster(t *testing.T, pollInterval time.Duration) *localCluster {
 	t.Helper()
 	if pollInterval <= 0 {
 		pollInterval = 10 * time.Millisecond

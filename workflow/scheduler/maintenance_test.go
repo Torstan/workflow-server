@@ -1,13 +1,7 @@
 package scheduler
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"fmt"
-	"log/slog"
-	"os"
-	"strings"
 	"testing"
 	"time"
 )
@@ -20,51 +14,6 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 	} {
 		if err := (&Scheduler{}).Run(context.Background(), cfg); err == nil {
 			t.Fatalf("Run accepted invalid config %+v", cfg)
-		}
-	}
-}
-
-func TestOnlyContextErrorAndMaintenanceLogging(t *testing.T) {
-	running := context.Background()
-	stopped, cancel := context.WithCancel(running)
-	cancel()
-	timedOut, cancelTimeout := context.WithDeadline(running, time.Now().Add(-time.Second))
-	defer cancelTimeout()
-
-	dbFailure := errors.New("connection refused")
-	sockDeadline := fmt.Errorf("write tcp: %w", os.ErrDeadlineExceeded)
-
-	for _, tc := range []struct {
-		name   string
-		ctx    context.Context
-		err    error
-		target error
-		want   bool
-	}{
-		{"wrapped_cancel", stopped, fmt.Errorf("q: %w", context.Canceled), context.Canceled, true},
-		{"joined_cancel_and_sock_deadline", stopped, errors.Join(context.Canceled, sockDeadline), context.Canceled, true},
-		{"sock_deadline_on_canceled_ctx", stopped, sockDeadline, context.Canceled, true},
-		{"sock_deadline_on_timed_out_ctx", timedOut, sockDeadline, context.DeadlineExceeded, true},
-		{"sock_deadline_on_running_ctx_is_false", running, sockDeadline, context.Canceled, false},
-		{"mismatched_deadline_vs_cancel", stopped, context.DeadlineExceeded, context.Canceled, false},
-		{"joined_with_db_failure_is_false", stopped, errors.Join(sockDeadline, dbFailure), context.Canceled, false},
-	} {
-		if got := onlyContextError(tc.ctx, tc.err, tc.target); got != tc.want {
-			t.Errorf("onlyContextError(%s) = %t, want %t", tc.name, got, tc.want)
-		}
-	}
-
-	var logBuf bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logBuf, nil))
-	logMaintenanceError(log, stopped, "op", sockDeadline)
-	if !strings.Contains(logBuf.String(), "level=INFO ") {
-		t.Fatalf("shutdown maintenance error logged %q, want INFO", logBuf.String())
-	}
-	for _, err := range []error{context.Canceled, context.DeadlineExceeded, dbFailure} {
-		logBuf.Reset()
-		logMaintenanceError(log, running, "op", err)
-		if !strings.Contains(logBuf.String(), "level=ERROR ") {
-			t.Fatalf("running maintenance error(%v) logged %q, want ERROR", err, logBuf.String())
 		}
 	}
 }

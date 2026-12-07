@@ -26,3 +26,27 @@ func TestPullPrefersUnclaimedWorkflowAtSamePriority(t *testing.T) {
 		t.Fatalf("pull with two ready candidates = %+v, %v, want unclaimed workflow %s", next, err, unclaimed)
 	}
 }
+
+func TestPullPrefersHigherWorkflowPriority(t *testing.T) {
+	c, endpoints := newWorkers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	mk := func(priority int) string {
+		id, err := c.Create(ctx, workflow.CreateRequest{
+			Type: "prio", Version: 1, Priority: priority, MaxConcurrency: 1, Timeout: time.Minute,
+			Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"},
+			Tasks: []workflow.TaskDefinition{{Key: "only", Type: "prio.work", Version: 1, MaxAttempts: 1}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	lowID, highID := mk(1), mk(100)
+	first := pull(t, ctx, endpoints[0], "w", "prio.work")
+	second := pull(t, ctx, endpoints[1], "w", "prio.work")
+	if first.WorkflowID != highID || second.WorkflowID != lowID {
+		t.Fatalf("dispatch order = [%s, %s], want [%s, %s]", first.WorkflowID, second.WorkflowID, highID, lowID)
+	}
+}

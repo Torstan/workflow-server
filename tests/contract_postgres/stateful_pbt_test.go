@@ -44,9 +44,9 @@ func pbtSeeds(t *testing.T, defaultCount int) []uint64 {
 	return seeds
 }
 
-func genRandomDAG(rng *rand.Rand, idx int, shortDeadline bool) pbtDAGSpec {
+func genRandomDAG(rng *rand.Rand, idx int, shortDeadline bool) workflow.CreateRequest {
 	n := 1 + rng.IntN(6)
-	steps := make([]pbtStepSpec, n)
+	steps := make([]workflow.TaskDefinition, n)
 	for i := range n {
 		var deps []string
 		for j := range i {
@@ -55,9 +55,13 @@ func genRandomDAG(rng *rand.Rand, idx int, shortDeadline bool) pbtDAGSpec {
 			}
 		}
 		p := pbtTaskTypes[rng.IntN(len(pbtTaskTypes))]
-		steps[i] = pbtStepSpec{
+		policy := workflow.JoinPolicyAllSucceeded
+		if len(deps) > 0 && rng.IntN(100) < 45 {
+			policy = workflow.JoinPolicyAllSettled
+		}
+		steps[i] = workflow.TaskDefinition{
 			Key: fmt.Sprintf("s%d", i), Type: p.typ, Version: int(p.ver), DependsOn: deps,
-			AllSettled: len(deps) > 0 && rng.IntN(100) < 45, Priority: rng.IntN(7) - 3, MaxAtt: 1 + rng.IntN(3),
+			JoinPolicy: policy, Priority: rng.IntN(7) - 3, MaxAttempts: 1 + rng.IntN(3),
 		}
 	}
 	resKey, timeout := "", 30*time.Second
@@ -67,8 +71,9 @@ func genRandomDAG(rng *rand.Rand, idx int, shortDeadline bool) pbtDAGSpec {
 	if shortDeadline {
 		timeout = time.Duration(120+rng.IntN(80)) * time.Millisecond
 	}
-	return pbtDAGSpec{
-		Priority: rng.IntN(5) - 2, MaxConcurrency: 1 + rng.IntN(3), Timeout: timeout, ResultTaskKey: resKey, Steps: steps,
+	return workflow.CreateRequest{
+		Type: "pbt.random", Version: 1, Priority: rng.IntN(5) - 2, MaxConcurrency: 1 + rng.IntN(3),
+		Timeout: timeout, ResultTaskKey: resKey, Tasks: steps,
 		Input:    workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.In", Data: []byte(fmt.Sprintf("in-%d-%d", idx, rng.Uint32()))},
 		Fallback: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Fb", Data: []byte(fmt.Sprintf("fb-%d-%d", idx, rng.Uint32()))},
 	}
@@ -87,9 +92,17 @@ func TestStatefulPBT(t *testing.T) {
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			rng, f := rand.New(rand.NewPCG(seed, seed^0xa5a5a5a5a5a5a5a5)), newPBTFixture(t)
-			specs := [2]pbtDAGSpec{genRandomDAG(rng, 0, false), genRandomDAG(rng, 1, rng.IntN(2) == 0)}
-			wfIDs := [2]string{f.createDAG(t, ctx, 0, specs[0]), f.createDAG(t, ctx, 1, specs[1])}
+			rng := rand.New(rand.NewPCG(seed, seed^0xa5a5a5a5a5a5a5a5))
+			d, endpoints := newWorkers(t)
+			specs := [2]workflow.CreateRequest{genRandomDAG(rng, 0, false), genRandomDAG(rng, 1, rng.IntN(2) == 0)}
+			var wfIDs [2]string
+			for i := range specs {
+				id, err := d.Services[i].Create(ctx, specs[i])
+				if err != nil {
+					t.Fatalf("pbt createDAG %d: %v", i, err)
+				}
+				wfIDs[i] = id
+			}
 
 			var mu sync.Mutex
 			seenExecs, terminalSeen := map[string]struct{}{}, map[string]workflow.Result{}
@@ -118,12 +131,12 @@ func TestStatefulPBT(t *testing.T) {
 					lrng, owner := rand.New(rand.NewPCG(seed+uint64(idx+1)*1009, uint64(idx+1))), fmt.Sprintf("storm-w%d", idx%3)
 					for stormCtx.Err() == nil {
 						sIdx, p := lrng.IntN(2), pbtTaskTypes[lrng.IntN(len(pbtTaskTypes))]
-						work, err := f.endpoints[sIdx].Pull(ctx, owner, p.typ, p.ver)
+						work, err := endpoints[sIdx].Pull(ctx, owner, p.typ, p.ver)
 						if fail(err) {
 							return
 						}
 						if work == nil {
-							if _, err := f.endpoints[sIdx].Heartbeat(ctx, owner); fail(err) {
+							if _, err := endpoints[sIdx].Heartbeat(ctx, owner); fail(err) {
 								return
 							}
 							time.Sleep(5 * time.Millisecond)
@@ -144,7 +157,7 @@ func TestStatefulPBT(t *testing.T) {
 							return
 						}
 						if lrng.IntN(2) == 0 {
-							if _, err := f.endpoints[1-sIdx].Heartbeat(ctx, owner, work.ExecutionID); fail(err) {
+							if _, err := endpoints[1-sIdx].Heartbeat(ctx, owner, work.ExecutionID); fail(err) {
 								return
 							}
 						}
@@ -152,11 +165,11 @@ func TestStatefulPBT(t *testing.T) {
 						if lrng.IntN(100) < 35 {
 							st, out, msg = workflow.Failed, nil, fmt.Sprintf("err-%d", lrng.Uint32())
 						}
-						if err := f.endpoints[lrng.IntN(2)].Report(ctx, owner, *work, st, out, msg); err == nil {
-							if rErr := f.endpoints[1-sIdx].Report(ctx, owner, *work, st, out, msg); rErr != nil && !errors.Is(rErr, errExecutionLost) && fail(fmt.Errorf("replay %s: %w", work.ExecutionID, rErr)) {
+						if err := endpoints[lrng.IntN(2)].Report(ctx, owner, *work, st, out, msg); err == nil {
+							if rErr := endpoints[1-sIdx].Report(ctx, owner, *work, st, out, msg); rErr != nil && !errors.Is(rErr, errExecutionLost) && fail(fmt.Errorf("replay %s: %w", work.ExecutionID, rErr)) {
 								return
 							}
-							if cErr := f.endpoints[sIdx].Report(ctx, owner, *work, workflow.Failed, nil, msg+"-conflict"); !errors.Is(cErr, errResultConflict) && !errors.Is(cErr, errExecutionLost) && fail(fmt.Errorf("conflict %s: %v", work.ExecutionID, cErr)) {
+							if cErr := endpoints[sIdx].Report(ctx, owner, *work, workflow.Failed, nil, msg+"-conflict"); !errors.Is(cErr, errResultConflict) && !errors.Is(cErr, errExecutionLost) && fail(fmt.Errorf("conflict %s: %v", work.ExecutionID, cErr)) {
 								return
 							}
 						} else if !errors.Is(err, errExecutionLost) && fail(err) {
@@ -172,7 +185,7 @@ func TestStatefulPBT(t *testing.T) {
 				lrng, cancelled := rand.New(rand.NewPCG(seed+99991, 42)), false
 				for stormCtx.Err() == nil {
 					for _, id := range wfIDs {
-						res, err := f.wf[0].GetResult(ctx, id)
+						res, err := d.Services[0].GetResult(ctx, id)
 						if fail(err) {
 							return
 						}
@@ -188,12 +201,12 @@ func TestStatefulPBT(t *testing.T) {
 							return
 						}
 					}
-					if fail(f.checkStorageInvariants(ctx)) || fail(f.ageWorkerPrefix(ctx, fmt.Sprintf("storm-w%d", lrng.IntN(3)), 21*time.Second)) {
+					if fail(d.checkStorageInvariants(ctx)) || fail(d.ageWorkerPrefix(ctx, fmt.Sprintf("storm-w%d", lrng.IntN(3)), 21*time.Second)) {
 						return
 					}
 					if !cancelled && specs[1].Timeout > time.Second && lrng.IntN(3) == 0 {
 						cancelled = true
-						if _, err := f.wf[lrng.IntN(2)].Cancel(ctx, wfIDs[1]); fail(err) {
+						if _, err := d.Services[lrng.IntN(2)].Cancel(ctx, wfIDs[1]); fail(err) {
 							return
 						}
 					}
@@ -206,16 +219,16 @@ func TestStatefulPBT(t *testing.T) {
 				t.Fatalf("seed=%d: %v\nrepro: WORKFLOW_PBT_SEED=%d make pbt", seed, stormErr, seed)
 			}
 
-			if err := f.ageWorkerPrefix(ctx, "storm-w%", 21*time.Second); err != nil {
+			if err := d.ageWorkerPrefix(ctx, "storm-w%", 21*time.Second); err != nil {
 				t.Fatalf("post-storm ageWorkerPrefix: %v", err)
 			}
 			var final [2]workflow.Result
 			for deadline, idle := time.Now().Add(8*time.Second), 0; time.Now().Before(deadline); {
 				var err error
-				if final[0], err = f.wf[1].GetResult(ctx, wfIDs[0]); err != nil {
+				if final[0], err = d.Services[1].GetResult(ctx, wfIDs[0]); err != nil {
 					t.Fatalf("drain GetResult(wf0): %v", err)
 				}
-				if final[1], err = f.wf[1].GetResult(ctx, wfIDs[1]); err != nil {
+				if final[1], err = d.Services[1].GetResult(ctx, wfIDs[1]); err != nil {
 					t.Fatalf("drain GetResult(wf1): %v", err)
 				}
 				if isWorkflowTerminal(final[0].Status) && isWorkflowTerminal(final[1].Status) {
@@ -223,14 +236,14 @@ func TestStatefulPBT(t *testing.T) {
 				}
 				progressed := false
 				for _, p := range pbtTaskTypes {
-					work, err := f.endpoints[0].Pull(ctx, "storm-drain", p.typ, p.ver)
+					work, err := endpoints[0].Pull(ctx, "storm-drain", p.typ, p.ver)
 					if err != nil {
 						t.Fatalf("drain Pull: %v", err)
 					}
 					if work != nil {
 						progressed = true
 						out := &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Out", Data: []byte("drain")}
-						if err := f.endpoints[1].Report(ctx, "storm-drain", *work, workflow.Succeeded, out, ""); err != nil && !errors.Is(err, errExecutionLost) {
+						if err := endpoints[1].Report(ctx, "storm-drain", *work, workflow.Succeeded, out, ""); err != nil && !errors.Is(err, errExecutionLost) {
 							t.Fatalf("drain Report: %v", err)
 						}
 					}
@@ -239,7 +252,7 @@ func TestStatefulPBT(t *testing.T) {
 					idle = 0
 				} else {
 					if idle++; idle >= 3 {
-						if err := f.ageWorkerPrefix(ctx, "storm-w%", 21*time.Second); err != nil {
+						if err := d.ageWorkerPrefix(ctx, "storm-w%", 21*time.Second); err != nil {
 							t.Fatalf("drain ageWorkerPrefix: %v", err)
 						}
 						idle = 0
@@ -259,31 +272,32 @@ func TestStatefulPBT(t *testing.T) {
 					t.Fatalf("seed=%d: task-failed workflow %s returned output %+v", seed, wfIDs[i], res.Output)
 				}
 			}
-			if err := f.checkStorageInvariants(ctx); err != nil {
+			if err := d.checkStorageInvariants(ctx); err != nil {
 				t.Fatalf("seed=%d: final %v\nrepro: WORKFLOW_PBT_SEED=%d make pbt", seed, err, seed)
 			}
 		})
 	}
 }
 
-func verifyAssignment(wf pbtDAGSpec, work *assignment) error {
+func verifyAssignment(wf workflow.CreateRequest, work *assignment) error {
 	if work.WorkflowInput.TypeURL != wf.Input.TypeURL || !bytes.Equal(work.WorkflowInput.Data, wf.Input.Data) {
 		return fmt.Errorf("workflow %s step %s input mismatch", work.WorkflowID, work.StepName)
 	}
-	for _, step := range wf.Steps {
+	for _, step := range wf.Tasks {
 		if step.Key != work.StepName {
 			continue
 		}
 		if len(work.Dependencies) != len(step.DependsOn) {
 			return fmt.Errorf("workflow %s step %s deps=%d want %d", work.WorkflowID, work.StepName, len(work.Dependencies), len(step.DependsOn))
 		}
+		allSettled := step.JoinPolicy == workflow.JoinPolicyAllSettled
 		for _, depKey := range step.DependsOn {
 			dep, ok := work.Dependencies[depKey]
 			if !ok {
 				return fmt.Errorf("workflow %s step %s missing dep %s", work.WorkflowID, work.StepName, depKey)
 			}
-			if (!step.AllSettled && dep.Status != workflow.Succeeded) || (step.AllSettled && dep.Status != workflow.Succeeded && dep.Status != workflow.Failed) || (dep.Status == workflow.Failed && dep.Output != nil) {
-				return fmt.Errorf("step %s dep %s invalid outcome %+v (allSettled=%t)", work.StepName, depKey, dep, step.AllSettled)
+			if (!allSettled && dep.Status != workflow.Succeeded) || (allSettled && dep.Status != workflow.Succeeded && dep.Status != workflow.Failed) || (dep.Status == workflow.Failed && dep.Output != nil) {
+				return fmt.Errorf("step %s dep %s invalid outcome %+v (allSettled=%t)", work.StepName, depKey, dep, allSettled)
 			}
 		}
 		return nil

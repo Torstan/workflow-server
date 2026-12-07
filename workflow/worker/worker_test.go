@@ -207,6 +207,10 @@ func TestWorkerKeepsUnacknowledgedResultAndCancelsOnlyRevokedExecution(t *testin
 	if active := receive(t, ctx, p.heartbeats); !slices.Equal(active, []string{"x"}) {
 		t.Fatalf("pending result missing from heartbeat: %v", active)
 	}
+	// A brief heartbeat outage must not discard the unacknowledged result.
+	p.heartbeatFailure.Store(true)
+	time.Sleep(1200 * time.Millisecond)
+	p.heartbeatFailure.Store(false)
 	p.ack.Store(true)
 	if retry := receive(t, ctx, p.reports); !proto.Equal(retry, report) {
 		t.Fatalf("result changed: %v -> %v", report, retry)
@@ -345,40 +349,6 @@ func TestWorkerCancelsAndReleasesSlotsOnHeartbeatLoss(t *testing.T) {
 			}
 			break
 		}
-	}
-}
-
-func TestWorkerRetriesResultAcrossBriefHeartbeatOutage(t *testing.T) {
-	t.Parallel()
-	p := newPeer()
-	p.offers <- offer("brief", time.Minute)
-	finish := make(chan struct{})
-	ctx := run(t, p, 1, func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
-		select {
-		case <-finish:
-			return anypb.New(wrapperspb.String("brief-ok"))
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	})
-	for len(receive(t, ctx, p.heartbeats)) != 1 {
-	}
-	p.heartbeatFailure.Store(true)
-	close(finish)
-	original := receive(t, ctx, p.reports)
-	if original.GetExecutionId() != "brief" || original.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		t.Fatalf("unexpected original result: %v", original)
-	}
-	time.Sleep(2 * time.Second)
-	p.heartbeatFailure.Store(false)
-	p.ack.Store(true)
-	for {
-		retry := receive(t, ctx, p.reports)
-		if proto.Equal(retry, original) {
-			break
-		}
-	}
-	for len(receive(t, ctx, p.heartbeats)) != 0 {
 	}
 }
 

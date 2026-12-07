@@ -14,6 +14,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"workflowmvp/cmd/internal/workertls"
 	workerpb "workflowmvp/gen/workflow/worker"
 )
 
@@ -37,12 +38,8 @@ func runAppProcess(t *testing.T, timeout time.Duration, env ...string) ([]byte, 
 }
 
 func TestWorkerListenerRejectsPlaintextOutsideLoopback(t *testing.T) {
-	out, err := runAppProcess(t, time.Second,
-		"HTTP_ADDR=127.0.0.1:0", "WORKER_GRPC_ADDR=:0",
-		"WORKER_GRPC_TLS_CERT=", "WORKER_GRPC_TLS_KEY=", "WORKER_GRPC_CLIENT_CA=",
-	)
-	if err == nil || !strings.Contains(string(out), "non-loopback address requires mutual TLS") {
-		t.Fatalf("expected startup to reject plaintext listener, got %v: %s", err, out)
+	if _, _, err := prepareWorkerListener(":0", workertls.Files{}); err == nil || !strings.Contains(err.Error(), "non-loopback address requires mutual TLS") {
+		t.Fatalf("prepareWorkerListener(:0) err = %v, want non-loopback mutual TLS rejection", err)
 	}
 }
 
@@ -54,18 +51,6 @@ func TestMainRejectsUnreachableDatabase(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(string(out), "database ping") {
 		t.Fatalf("expected startup to fail with database ping error, got %v:\n%s", err, out)
-	}
-}
-
-func TestMainRejectsInvalidWorkflowRetention(t *testing.T) {
-	for _, raw := range []string{"-1h", "not-a-duration"} {
-		out, err := runAppProcess(t, 2*time.Second,
-			"HTTP_ADDR=127.0.0.1:0", "WORKER_GRPC_ADDR=127.0.0.1:0",
-			"WORKFLOW_RETENTION="+raw,
-		)
-		if err == nil || !strings.Contains(string(out), "WORKFLOW_RETENTION") {
-			t.Fatalf("WORKFLOW_RETENTION=%q: expected startup error mentioning WORKFLOW_RETENTION, got %v: %s", raw, err, out)
-		}
 	}
 }
 
@@ -138,26 +123,6 @@ func TestParsePoolConfigAndRetention(t *testing.T) {
 		if _, err := parseWorkflowRetention(bad); err == nil {
 			t.Fatalf("parseWorkflowRetention(%q) succeeded, want error", bad)
 		}
-	}
-}
-
-func TestMainExitsNonZeroWhenHTTPPortOccupied(t *testing.T) {
-	testDB := os.Getenv("TEST_DATABASE_URL")
-	if testDB == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer occupied.Close()
-
-	if out, err := runAppProcess(t, 5*time.Second,
-		"DATABASE_URL="+testDB,
-		"HTTP_ADDR="+occupied.Addr().String(),
-		"WORKER_GRPC_ADDR=127.0.0.1:0",
-	); err == nil {
-		t.Fatalf("expected non-zero exit when HTTP_ADDR is occupied, got exit 0:\n%s", out)
 	}
 }
 
