@@ -3,6 +3,7 @@ package contract_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -16,53 +17,43 @@ func TestCreateWorkflowWithConvergingDependencies(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	// Both steps in a layer depend on both steps in the previous layer.
-	dependencies := make([][]int, 38)
-	for i := 2; i < len(dependencies); i += 2 {
-		prerequisites := []int{i - 2, i - 1}
-		dependencies[i], dependencies[i+1] = prerequisites, prerequisites
+	tasks := make([]workflow.TaskDefinition, 38)
+	for i := range tasks {
+		tasks[i] = workflow.TaskDefinition{Key: fmt.Sprintf("step-%d", i), Type: "prepare", Version: 1}
+		if i >= 2 {
+			base := (i/2 - 1) * 2
+			tasks[i].DependsOn = []string{fmt.Sprintf("step-%d", base), fmt.Sprintf("step-%d", base+1)}
+		}
 	}
-	client, id, err := createDependencyGraph(t, ctx, dependencies)
+	client := newClient(t)
+	id, err := client.Create(ctx, workflow.CreateRequest{
+		Type: "dependency-graph", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
+		Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"}, Tasks: tasks,
+	})
 	if err != nil || id == "" {
 		t.Fatalf("create converging DAG: id=%q err=%v", id, err)
 	}
 	detail, err := client.Detail(ctx, id)
-	if err != nil || detail.Info.ID != id || detail.Info.Status != workflow.Running || len(detail.Steps) != len(dependencies) {
+	if err != nil || detail.Info.ID != id || detail.Info.Status != workflow.Running || len(detail.Steps) != len(tasks) {
 		t.Fatalf("created workflow detail = %+v, err=%v", detail, err)
 	}
 }
 
 func TestCreateWorkflowRejectsInvalidGraphsAndRollsBack(t *testing.T) {
+	step := func(key string, deps ...string) workflow.TaskDefinition {
+		return workflow.TaskDefinition{Key: key, Type: "tp", Version: 1, DependsOn: deps}
+	}
 	for _, tc := range []struct {
 		name    string
 		tasks   []workflow.TaskDefinition
 		message string
 	}{
-		{
-			name:    "cycle",
-			tasks:   []workflow.TaskDefinition{{Key: "s0", Type: "tp", Version: 1, DependsOn: []string{"s1"}}, {Key: "s1", Type: "tp", Version: 1, DependsOn: []string{"s2"}}, {Key: "s2", Type: "tp", Version: 1, DependsOn: []string{"s0"}}},
-			message: "dependency cycle",
-		},
-		{
-			name:    "unknown_dependency",
-			tasks:   []workflow.TaskDefinition{{Key: "s0", Type: "tp", Version: 1, DependsOn: []string{"missing"}}},
-			message: "unknown dependency missing",
-		},
-		{
-			name:  "empty_task_key",
-			tasks: []workflow.TaskDefinition{{Key: "", Type: "tp", Version: 1}},
-		},
-		{
-			name:  "duplicate_task_key",
-			tasks: []workflow.TaskDefinition{{Key: "dup", Type: "tp", Version: 1}, {Key: "dup", Type: "tp", Version: 1}},
-		},
-		{
-			name:  "self_dependency",
-			tasks: []workflow.TaskDefinition{{Key: "k1", Type: "tp", Version: 1, DependsOn: []string{"k1"}}},
-		},
-		{
-			name:  "duplicate_dependency",
-			tasks: []workflow.TaskDefinition{{Key: "k1", Type: "tp", Version: 1}, {Key: "k2", Type: "tp", Version: 1, DependsOn: []string{"k1", "k1"}}},
-		},
+		{"cycle", []workflow.TaskDefinition{step("s0", "s1"), step("s1", "s2"), step("s2", "s0")}, "dependency cycle"},
+		{"unknown_dependency", []workflow.TaskDefinition{step("s0", "missing")}, "unknown dependency missing"},
+		{"empty_task_key", []workflow.TaskDefinition{step("")}, ""},
+		{"duplicate_task_key", []workflow.TaskDefinition{step("dup"), step("dup")}, ""},
+		{"self_dependency", []workflow.TaskDefinition{step("k1", "k1")}, ""},
+		{"duplicate_dependency", []workflow.TaskDefinition{step("k1"), step("k2", "k1", "k1")}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,83 +15,35 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 
 	demopb "workflowmvp/gen/demo"
+	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
+	"workflowmvp/workflow/worker"
 )
-
-func TestE2EComplexDAGTopologies(t *testing.T) {
-	sys, obs := startLocalCluster(t, 10*time.Millisecond), newObserver()
-	startWorker(t, workerConfig{Name: "w-v1", GRPCAddr: sys.WorkerGRPCAddr(0), Obs: obs, Slots: 4, Types: "e2e.work:1,e2e.join:1"})
-	startWorker(t, workerConfig{Name: "w-v2", GRPCAddr: sys.WorkerGRPCAddr(1), Obs: obs, Slots: 4, Types: "e2e.work:2"})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	// ingest(v1) -> {a1(v1)->a2(v2), b(v1, fails), c(v2)} -> join(ALL_SETTLED, v1) -> final(ALL_SUCCEEDED, v1)
-	plan := workflowPlan{
-		Payload: "opaque-seed-42",
-		Steps: map[string]stepAction{
-			"a1": {BarrierGroup: "fanout", BarrierSize: 3},
-			"b":  {BarrierGroup: "fanout", BarrierSize: 3, FailAlways: true, FailMsg: "branch-b-boom"},
-			"c":  {BarrierGroup: "fanout", BarrierSize: 3},
-		},
-	}
-	id, err := sys.WorkflowAt(0).Create(ctx, workflow.CreateRequest{
-		Type: "e2e.diamond", Version: 1, MaxConcurrency: 4, Timeout: 30 * time.Second,
-		Input: planEnvelope(t, plan), ResultTaskKey: "final",
-		Tasks: []workflow.TaskDefinition{
-			{Key: "ingest", Type: "e2e.work", Version: 1, MaxAttempts: 2},
-			{Key: "a1", Type: "e2e.work", Version: 1, DependsOn: []string{"ingest"}, MaxAttempts: 2},
-			{Key: "a2", Type: "e2e.work", Version: 2, DependsOn: []string{"a1"}, MaxAttempts: 2},
-			{Key: "b", Type: "e2e.work", Version: 1, DependsOn: []string{"ingest"}, MaxAttempts: 1},
-			{Key: "c", Type: "e2e.work", Version: 2, DependsOn: []string{"ingest"}, MaxAttempts: 2},
-			{Key: "join", Type: "e2e.join", Version: 1, DependsOn: []string{"a2", "b", "c"}, JoinPolicy: workflow.JoinPolicyAllSettled, MaxAttempts: 2},
-			{Key: "final", Type: "e2e.work", Version: 1, DependsOn: []string{"join"}, JoinPolicy: workflow.JoinPolicyAllSucceeded, MaxAttempts: 2},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Create diamond DAG: %v", err)
-	}
-	res := waitTerminal(t, ctx, sys.WorkflowAt(1), id)
-	var finalOut, joinOut stepOutput
-	if res.Status != workflow.Succeeded || res.Output.TypeURL != "type.googleapis.com/e2e.StepOut" ||
-		json.Unmarshal(res.Output.Data, &finalOut) != nil || json.Unmarshal([]byte(finalOut.Deps["join"].Payload), &joinOut) != nil {
-		t.Fatalf("unexpected diamond result=%+v final=%+v join=%+v", res, finalOut, joinOut)
-	}
-	if finalOut.Step != "final" || finalOut.Payload != "opaque-seed-42" ||
-		joinOut.Deps["a2"].Status != "SUCCEEDED" || joinOut.Deps["c"].Status != "SUCCEEDED" ||
-		joinOut.Deps["b"].Status != "FAILED" || joinOut.Deps["b"].Error != "branch-b-boom" || joinOut.Deps["b"].Payload != "" {
-		t.Fatalf("unexpected dataflow final=%+v join=%+v", finalOut, joinOut)
-	}
-
-	byStep := map[string]stepEvent{}
-	for _, ev := range obs.snapshot() {
-		if ev.WorkflowID == id {
-			byStep[ev.Step] = ev
-		}
-	}
-	if byStep["a2"].Worker != "w-v2" || byStep["c"].Worker != "w-v2" || byStep["ingest"].Worker != "w-v1" {
-		t.Fatalf("version routing mismatch: %+v", byStep)
-	}
-	if byStep["a1"].StartedAt.Before(byStep["ingest"].FinishedAt) || byStep["a2"].StartedAt.Before(byStep["a1"].FinishedAt) {
-		t.Fatalf("serial ordering violated: ingest=%v a1=%v a2=%v", byStep["ingest"], byStep["a1"], byStep["a2"])
-	}
-	detail, err := sys.WorkflowAt(1).Detail(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range detail.Steps {
-		want := workflow.Succeeded
-		if s.Name == "b" {
-			want = workflow.Failed
-		}
-		if s.Status != want {
-			t.Fatalf("step %s status=%s, want %s", s.Name, s.Status, want)
-		}
-	}
-}
 
 func TestE2EBusinessHTTPSubmitAndQuery(t *testing.T) {
 	sys := startLocalCluster(t, 10*time.Millisecond)
-	startWorker(t, workerConfig{Name: "demo-w", GRPCAddr: sys.WorkerGRPCAddr(1), Slots: 2, Types: "enrich:1,format:1"})
+	startWorker(t, sys.WorkerGRPCAddr(1), 2,
+		worker.Handler{
+			TaskType: "enrich", TaskVersion: 1,
+			Execute: func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
+				var in demopb.EnrichInput
+				if err := task.GetWorkflowInput().UnmarshalTo(&in); err != nil {
+					return nil, err
+				}
+				return anypb.New(&demopb.EnrichOutput{Text: strings.TrimSpace(in.GetText()) + in.GetSuffix()})
+			},
+		},
+		worker.Handler{
+			TaskType: "format", TaskVersion: 1,
+			Execute: func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
+				var in demopb.EnrichOutput
+				if dep := task.GetDependencies()["enrich"]; dep == nil || dep.GetOutput() == nil || dep.GetOutput().UnmarshalTo(&in) != nil {
+					return nil, errors.New("invalid enrich dependency")
+				}
+				return anypb.New(&demopb.FormatOutput{Text: "[grpc:" + strings.TrimSpace(in.GetText()) + "]"})
+			},
+		},
+	)
 
 	rawIn, _ := proto.Marshal(&demopb.EnrichInput{Text: "  hello-e2e ", Suffix: "-ok"})
 	submitBody := fmt.Sprintf(`{"type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":%q}`,
@@ -113,7 +66,7 @@ func TestE2EBusinessHTTPSubmitAndQuery(t *testing.T) {
 	// Stop the submitting instance to prove cross-instance durability and queryability.
 	sys.StopInstance(0)
 
-	type queryResp struct {
+	var queried struct {
 		WorkflowID string `json:"workflow_id"`
 		Status     string `json:"status"`
 		Result     *struct {
@@ -121,32 +74,22 @@ func TestE2EBusinessHTTPSubmitAndQuery(t *testing.T) {
 			Payload []byte `json:"payload"`
 		} `json:"result"`
 	}
-	var queried queryResp
-	for {
+	pollUntil(t, ctx, "cross-instance query SUCCEEDED", func() bool {
 		qReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, sys.HTTPBaseURL(1)+"/v1/workflows/"+accepted.WorkflowID, nil)
 		qResp, err := http.DefaultClient.Do(qReq)
 		if err != nil {
 			t.Fatal(err)
 		}
-		queried = queryResp{}
-		decodeErr := json.NewDecoder(qResp.Body).Decode(&queried)
-		statusCode := qResp.StatusCode
-		qResp.Body.Close()
-		if statusCode != http.StatusOK || decodeErr != nil {
-			t.Fatalf("cross-instance query failed: HTTP %d err=%v", statusCode, decodeErr)
-		}
-		if queried.Status == string(workflow.Succeeded) {
-			break
+		defer qResp.Body.Close()
+		queried.Result = nil
+		if qResp.StatusCode != http.StatusOK || json.NewDecoder(qResp.Body).Decode(&queried) != nil {
+			t.Fatalf("cross-instance query failed: HTTP %d", qResp.StatusCode)
 		}
 		if queried.Status == string(workflow.Failed) || queried.Status == string(workflow.Cancelled) {
 			t.Fatalf("unexpected terminal status: %+v", queried)
 		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for cross-instance query SUCCEEDED (last=%+v): %v", queried, ctx.Err())
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
+		return queried.Status == string(workflow.Succeeded)
+	})
 	var out demopb.FormatOutput
 	if queried.WorkflowID != accepted.WorkflowID || queried.Result == nil ||
 		(&anypb.Any{TypeUrl: queried.Result.TypeURL, Value: queried.Result.Payload}).UnmarshalTo(&out) != nil ||

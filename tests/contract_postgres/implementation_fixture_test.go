@@ -28,19 +28,6 @@ var (
 	errResultConflict = errors.New("a different result was already accepted")
 )
 
-type depOutcome struct {
-	Status       workflow.Status
-	Output       *workflow.ProtoEnvelope
-	ErrorMessage string
-}
-
-type assignment struct {
-	WorkflowID, StepName, ExecutionID string
-	WorkflowInput                     workflow.ProtoEnvelope
-	Dependencies                      map[string]depOutcome
-	WorkflowRemaining                 time.Duration
-}
-
 type pgDriver struct {
 	workflow.Service
 	pool       *pgxpool.Pool
@@ -88,7 +75,7 @@ func (d *pgDriver) Submit(ctx context.Context, kind string, payload workflow.Pro
 	case "contract.timeout", "contract.active-deadline":
 		def.Timeout = 40 * time.Millisecond
 		if kind == "contract.active-deadline" {
-			def.Timeout = 4 * time.Second
+			def.Timeout = 400 * time.Millisecond
 		}
 		def.ResultTaskKey = "slow"
 		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1}}
@@ -159,33 +146,9 @@ type workerEndpoint struct {
 	scheduler *scheduler.Scheduler
 }
 
-func (e workerEndpoint) Pull(ctx context.Context, instance, taskType string, version int32) (*assignment, error) {
+func (e workerEndpoint) Pull(ctx context.Context, instance, taskType string, version int32) (*pb.AssignedTask, error) {
 	resp, err := e.rpc.PullTask(ctx, &pb.PullTaskRequest{InstanceId: instance, TaskType: taskType, TaskVersion: version})
-	if err != nil || resp.GetTask() == nil {
-		return nil, err
-	}
-	job := resp.Task
-	var deps map[string]depOutcome
-	if len(job.GetDependencies()) > 0 {
-		deps = make(map[string]depOutcome, len(job.GetDependencies()))
-		for key, o := range job.GetDependencies() {
-			st := workflow.Succeeded
-			if o.GetStatus() == pb.CompletionStatus_COMPLETION_STATUS_FAILED {
-				st = workflow.Failed
-			}
-			dep := depOutcome{Status: st, ErrorMessage: o.GetErrorMessage()}
-			if o.GetOutput() != nil {
-				dep.Output = &workflow.ProtoEnvelope{TypeURL: o.GetOutput().GetTypeUrl(), Data: o.GetOutput().GetValue()}
-			}
-			deps[key] = dep
-		}
-	}
-	return &assignment{
-		WorkflowID: job.WorkflowId, StepName: job.StepName, ExecutionID: job.ExecutionId,
-		WorkflowInput:     workflow.ProtoEnvelope{TypeURL: job.GetWorkflowInput().GetTypeUrl(), Data: job.GetWorkflowInput().GetValue()},
-		Dependencies:      deps,
-		WorkflowRemaining: time.Duration(job.WorkflowRemainingMs) * time.Millisecond,
-	}, nil
+	return resp.GetTask(), err
 }
 
 func (e workerEndpoint) Heartbeat(ctx context.Context, instance string, active ...string) ([]string, error) {
@@ -193,9 +156,9 @@ func (e workerEndpoint) Heartbeat(ctx context.Context, instance string, active .
 	return resp.GetCancelExecutionIds(), err
 }
 
-func (e workerEndpoint) Report(ctx context.Context, instance string, work assignment, result workflow.Status, output *workflow.ProtoEnvelope, message string) error {
+func (e workerEndpoint) Report(ctx context.Context, instance string, work *pb.AssignedTask, result workflow.Status, output *workflow.ProtoEnvelope, message string) error {
 	req := &pb.CompleteRequest{
-		InstanceId: instance, WorkflowId: work.WorkflowID, StepName: work.StepName, ExecutionId: work.ExecutionID, ErrorMessage: message,
+		InstanceId: instance, WorkflowId: work.WorkflowId, StepName: work.StepName, ExecutionId: work.ExecutionId, ErrorMessage: message,
 		Status: pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
 	}
 	if result == workflow.Failed {
@@ -219,14 +182,9 @@ func (e workerEndpoint) WorkerStatus(ctx context.Context, instance string) (time
 	return e.scheduler.GetWorkerStatus(ctx, instance)
 }
 
-func newPool(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-	return pgtest.NewPool(t, "workflow_contract", "../../schema.sql")
-}
-
 func newClient(t *testing.T) *pgDriver {
 	t.Helper()
-	return startDriver(t, newPool(t))
+	return startDriver(t, pgtest.NewPool(t, "workflow_contract", "../../schema.sql"))
 }
 
 func newWorkers(t *testing.T) (*pgDriver, [2]workerEndpoint) {
@@ -239,89 +197,43 @@ func workerEndpoints(t *testing.T, d *pgDriver) [2]workerEndpoint {
 	t.Helper()
 	var ep [2]workerEndpoint
 	for i, s := range d.Schedulers {
-		ep[i] = workerEndpoint{rpc: connectWorker(t, s), scheduler: s}
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := scheduler.NewWorkerServer(s)
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(lis) }()
+		t.Cleanup(func() {
+			srv.Stop()
+			_ = lis.Close()
+			if err := <-done; err != nil && err != grpc.ErrServerStopped {
+				t.Error(err)
+			}
+		})
+		conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		ep[i] = workerEndpoint{rpc: pb.NewWorkerSchedulerClient(conn), scheduler: s}
 	}
 	return ep
 }
 
-func connectWorker(t *testing.T, s *scheduler.Scheduler, opts ...grpc.ServerOption) pb.WorkerSchedulerClient {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := scheduler.NewWorkerServer(s, opts...)
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(lis) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		_ = lis.Close()
-		if err := <-done; err != nil && err != grpc.ErrServerStopped {
-			t.Error(err)
-		}
-	})
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return pb.NewWorkerSchedulerClient(conn)
-}
-
-type mergeSpec struct {
-	allSettled     bool
-	maxConcurrency int
-	strictChildOnA bool
-}
-
-func mergeWorkflowInput() workflow.ProtoEnvelope {
-	return workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/unregistered.WorkflowInput", Data: []byte("wf-seed")}
-}
-
-func mergeWorkflow(t *testing.T, ctx context.Context, spec mergeSpec) (*pgDriver, workerEndpoint, string) {
-	t.Helper()
-	d := newClient(t)
-	policy := workflow.JoinPolicyAllSucceeded
-	if spec.allSettled {
-		policy = workflow.JoinPolicyAllSettled
-	}
-	tasks := []workflow.TaskDefinition{
-		{Key: "A", Type: "fetch_a", Version: 1, MaxAttempts: 1},
-		{Key: "B", Type: "fetch_b", Version: 1, MaxAttempts: 1},
-		{Key: "C", Type: "merge", Version: 1, DependsOn: []string{"A", "B"}, JoinPolicy: policy, MaxAttempts: 1},
-	}
-	if spec.strictChildOnA {
-		tasks = append(tasks, workflow.TaskDefinition{Key: "D", Type: "strict_d", Version: 1, DependsOn: []string{"A"}, JoinPolicy: workflow.JoinPolicyAllSucceeded, MaxAttempts: 1})
-	}
-	id, err := d.Create(ctx, workflow.CreateRequest{
-		Type: "merge", Version: 1, MaxConcurrency: spec.maxConcurrency, Timeout: time.Minute,
-		Input: mergeWorkflowInput(), ResultTaskKey: "C", Tasks: tasks,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rpc := connectWorker(t, d.Schedulers[0])
-	return d, workerEndpoint{rpc: rpc, scheduler: d.Schedulers[0]}, id
-}
-
-func createDependencyGraph(t *testing.T, ctx context.Context, dependencies [][]int) (*pgDriver, string, error) {
-	t.Helper()
-	d := newClient(t)
-	req := workflow.CreateRequest{Type: "dependency-graph", Version: 1, MaxConcurrency: 1, Timeout: time.Minute, Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"}}
-	for i, prereqs := range dependencies {
-		step := workflow.TaskDefinition{Key: fmt.Sprintf("step-%d", i), Type: "prepare", Version: 1}
-		for _, p := range prereqs {
-			step.DependsOn = append(step.DependsOn, fmt.Sprintf("step-%d", p))
-		}
-		req.Tasks = append(req.Tasks, step)
-	}
-	id, err := d.Create(ctx, req)
-	return d, id, err
-}
-
 func workersWithPausableMaintenance(t *testing.T) (*pgDriver, [2]workerEndpoint, func(), func()) {
 	t.Helper()
-	pool := newPool(t)
+	pool := pgtest.NewPool(t, "workflow_contract", "../../schema.sql")
 	d := startDriver(t, pool)
 	return d, workerEndpoints(t, d), d.stop, func() { startDriver(t, pool) }
+}
+
+func eventually(t *testing.T, f func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if f() {
+			return
+		}
+	}
+	t.Fatal("condition not satisfied")
 }

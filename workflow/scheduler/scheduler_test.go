@@ -3,10 +3,13 @@ package scheduler
 import (
 	"context"
 	"math"
+	"net"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -89,4 +92,28 @@ func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
 			t.Errorf("ReportResult(%v) = %v, want InvalidArgument", req, err)
 		}
 	}
+}
+
+func startTestWorkerRPC(t *testing.T, s *Scheduler) pb.WorkerSchedulerClient {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewWorkerServer(s)
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+		if err := <-done; err != nil && err != grpc.ErrServerStopped {
+			t.Error(err)
+		}
+	})
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return pb.NewWorkerSchedulerClient(conn)
 }

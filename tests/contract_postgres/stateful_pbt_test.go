@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
 )
 
@@ -143,21 +144,21 @@ func TestStatefulPBT(t *testing.T) {
 							continue
 						}
 						wfIdx := 0
-						if work.WorkflowID == wfIDs[1] {
+						if work.WorkflowId == wfIDs[1] {
 							wfIdx = 1
 						}
 						if fail(verifyAssignment(specs[wfIdx], work)) {
 							return
 						}
 						mu.Lock()
-						_, dup := seenExecs[work.ExecutionID]
-						seenExecs[work.ExecutionID] = struct{}{}
+						_, dup := seenExecs[work.ExecutionId]
+						seenExecs[work.ExecutionId] = struct{}{}
 						mu.Unlock()
-						if dup && fail(fmt.Errorf("duplicate execution_id %s", work.ExecutionID)) {
+						if dup && fail(fmt.Errorf("duplicate execution_id %s", work.ExecutionId)) {
 							return
 						}
 						if lrng.IntN(2) == 0 {
-							if _, err := endpoints[1-sIdx].Heartbeat(ctx, owner, work.ExecutionID); fail(err) {
+							if _, err := endpoints[1-sIdx].Heartbeat(ctx, owner, work.ExecutionId); fail(err) {
 								return
 							}
 						}
@@ -165,11 +166,11 @@ func TestStatefulPBT(t *testing.T) {
 						if lrng.IntN(100) < 35 {
 							st, out, msg = workflow.Failed, nil, fmt.Sprintf("err-%d", lrng.Uint32())
 						}
-						if err := endpoints[lrng.IntN(2)].Report(ctx, owner, *work, st, out, msg); err == nil {
-							if rErr := endpoints[1-sIdx].Report(ctx, owner, *work, st, out, msg); rErr != nil && !errors.Is(rErr, errExecutionLost) && fail(fmt.Errorf("replay %s: %w", work.ExecutionID, rErr)) {
+						if err := endpoints[lrng.IntN(2)].Report(ctx, owner, work, st, out, msg); err == nil {
+							if rErr := endpoints[1-sIdx].Report(ctx, owner, work, st, out, msg); rErr != nil && !errors.Is(rErr, errExecutionLost) && fail(fmt.Errorf("replay %s: %w", work.ExecutionId, rErr)) {
 								return
 							}
-							if cErr := endpoints[sIdx].Report(ctx, owner, *work, workflow.Failed, nil, msg+"-conflict"); !errors.Is(cErr, errResultConflict) && !errors.Is(cErr, errExecutionLost) && fail(fmt.Errorf("conflict %s: %v", work.ExecutionID, cErr)) {
+							if cErr := endpoints[sIdx].Report(ctx, owner, work, workflow.Failed, nil, msg+"-conflict"); !errors.Is(cErr, errResultConflict) && !errors.Is(cErr, errExecutionLost) && fail(fmt.Errorf("conflict %s: %v", work.ExecutionId, cErr)) {
 								return
 							}
 						} else if !errors.Is(err, errExecutionLost) && fail(err) {
@@ -243,7 +244,7 @@ func TestStatefulPBT(t *testing.T) {
 					if work != nil {
 						progressed = true
 						out := &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/pbt.Out", Data: []byte("drain")}
-						if err := endpoints[1].Report(ctx, "storm-drain", *work, workflow.Succeeded, out, ""); err != nil && !errors.Is(err, errExecutionLost) {
+						if err := endpoints[1].Report(ctx, "storm-drain", work, workflow.Succeeded, out, ""); err != nil && !errors.Is(err, errExecutionLost) {
 							t.Fatalf("drain Report: %v", err)
 						}
 					}
@@ -279,28 +280,29 @@ func TestStatefulPBT(t *testing.T) {
 	}
 }
 
-func verifyAssignment(wf workflow.CreateRequest, work *assignment) error {
-	if work.WorkflowInput.TypeURL != wf.Input.TypeURL || !bytes.Equal(work.WorkflowInput.Data, wf.Input.Data) {
-		return fmt.Errorf("workflow %s step %s input mismatch", work.WorkflowID, work.StepName)
+func verifyAssignment(wf workflow.CreateRequest, work *pb.AssignedTask) error {
+	if work.GetWorkflowInput().GetTypeUrl() != wf.Input.TypeURL || !bytes.Equal(work.GetWorkflowInput().GetValue(), wf.Input.Data) {
+		return fmt.Errorf("workflow %s step %s input mismatch", work.WorkflowId, work.StepName)
 	}
 	for _, step := range wf.Tasks {
 		if step.Key != work.StepName {
 			continue
 		}
-		if len(work.Dependencies) != len(step.DependsOn) {
-			return fmt.Errorf("workflow %s step %s deps=%d want %d", work.WorkflowID, work.StepName, len(work.Dependencies), len(step.DependsOn))
+		deps := work.GetDependencies()
+		if len(deps) != len(step.DependsOn) {
+			return fmt.Errorf("workflow %s step %s deps=%d want %d", work.WorkflowId, work.StepName, len(deps), len(step.DependsOn))
 		}
 		allSettled := step.JoinPolicy == workflow.JoinPolicyAllSettled
 		for _, depKey := range step.DependsOn {
-			dep, ok := work.Dependencies[depKey]
-			if !ok {
-				return fmt.Errorf("workflow %s step %s missing dep %s", work.WorkflowID, work.StepName, depKey)
-			}
-			if (!allSettled && dep.Status != workflow.Succeeded) || (allSettled && dep.Status != workflow.Succeeded && dep.Status != workflow.Failed) || (dep.Status == workflow.Failed && dep.Output != nil) {
+			dep := deps[depKey]
+			st := dep.GetStatus()
+			if dep == nil || (!allSettled && st != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED) ||
+				(allSettled && st != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED && st != pb.CompletionStatus_COMPLETION_STATUS_FAILED) ||
+				(st == pb.CompletionStatus_COMPLETION_STATUS_FAILED && dep.GetOutput() != nil) {
 				return fmt.Errorf("step %s dep %s invalid outcome %+v (allSettled=%t)", work.StepName, depKey, dep, allSettled)
 			}
 		}
 		return nil
 	}
-	return fmt.Errorf("workflow %s returned unknown step %q", work.WorkflowID, work.StepName)
+	return fmt.Errorf("workflow %s returned unknown step %q", work.WorkflowId, work.StepName)
 }

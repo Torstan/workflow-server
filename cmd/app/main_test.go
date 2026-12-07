@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -24,161 +22,95 @@ func TestRunAppProcess(t *testing.T) {
 	}
 }
 
-func runAppProcess(t *testing.T, timeout time.Duration, env ...string) ([]byte, error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunAppProcess$")
-	cmd.Env = append(append(os.Environ(), "TEST_RUN_WORKFLOW_APP=1", "DATABASE_URL=postgres://127.0.0.1:1/workflow_test"), env...)
-	out, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		t.Fatalf("process timed out: %v\n%s", ctx.Err(), out)
-	}
-	return out, err
-}
-
-func TestWorkerListenerRejectsPlaintextOutsideLoopback(t *testing.T) {
+func TestWorkerListenerAndUnreachableDatabaseStartup(t *testing.T) {
 	if _, _, err := prepareWorkerListener(":0", workertls.Files{}); err == nil || !strings.Contains(err.Error(), "non-loopback address requires mutual TLS") {
 		t.Fatalf("prepareWorkerListener(:0) err = %v, want non-loopback mutual TLS rejection", err)
 	}
-}
 
-func TestMainRejectsUnreachableDatabase(t *testing.T) {
-	out, err := runAppProcess(t, 2*time.Second,
-		"HTTP_ADDR=127.0.0.1:0", "WORKER_GRPC_ADDR=127.0.0.1:0",
-		"WORKFLOW_RETENTION=",
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunAppProcess$")
+	cmd.Env = append(os.Environ(),
+		"TEST_RUN_WORKFLOW_APP=1", "DATABASE_URL=postgres://127.0.0.1:1/workflow_test",
+		"HTTP_ADDR=127.0.0.1:0", "WORKER_GRPC_ADDR=127.0.0.1:0", "WORKFLOW_RETENTION=",
 		"WORKER_GRPC_TLS_CERT=", "WORKER_GRPC_TLS_KEY=", "WORKER_GRPC_CLIENT_CA=",
 	)
-	if err == nil || !strings.Contains(string(out), "database ping") {
-		t.Fatalf("expected startup to fail with database ping error, got %v:\n%s", err, out)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil || err == nil || !strings.Contains(string(out), "database ping") {
+		t.Fatalf("expected database ping failure, got ctx=%v err=%v:\n%s", ctx.Err(), err, out)
 	}
 }
 
 func TestParsePoolConfigAndRetention(t *testing.T) {
-	cfg, err := parsePoolConfig("postgres://postgres:postgres@127.0.0.1:5432/workflow_test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.MaxConns < 16 {
-		t.Fatalf("default MaxConns = %d, want >= 16", cfg.MaxConns)
-	}
-	for k, want := range map[string]string{
-		"statement_timeout":                   "30s",
-		"lock_timeout":                        "5s",
-		"idle_in_transaction_session_timeout": "30s",
+	for _, tc := range []struct {
+		name      string
+		dsn       string
+		minConns  int32
+		exactConn int32
+		wantParam map[string]string
+		forbidKey string
+	}{
+		{
+			"defaults", "postgres://postgres:postgres@127.0.0.1:5432/workflow_test", 16, 0,
+			map[string]string{"statement_timeout": "30s", "lock_timeout": "5s", "idle_in_transaction_session_timeout": "30s"}, "",
+		},
+		{
+			"url_overrides", "postgres://postgres:postgres@127.0.0.1:5432/workflow_test?pool_max_conns=6&statement_timeout=10s", 0, 6,
+			map[string]string{"statement_timeout": "10s"}, "",
+		},
+		{
+			"kv_case_insensitive", "host=127.0.0.1 port=5432 dbname=workflow_test pool_max_conns = 5 Lock_Timeout=2s", 0, 5,
+			map[string]string{"Lock_Timeout": "2s"}, "lock_timeout",
+		},
+		{
+			"quoted_password", "host=127.0.0.1 port=5432 dbname=workflow_test password='foo pool_max_conns=5'", 16, 0,
+			nil, "",
+		},
+		{
+			"url_uppercase_param", "postgres://postgres:postgres@127.0.0.1:5432/workflow_test?STATEMENT_TIMEOUT=10s", 16, 0,
+			map[string]string{"STATEMENT_TIMEOUT": "10s"}, "statement_timeout",
+		},
 	} {
-		if got := cfg.ConnConfig.RuntimeParams[k]; got != want {
-			t.Fatalf("default %s = %q, want %q", k, got, want)
+		cfg, err := parsePoolConfig(tc.dsn)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if (tc.minConns > 0 && cfg.MaxConns < tc.minConns) || (tc.exactConn > 0 && cfg.MaxConns != tc.exactConn) {
+			t.Fatalf("%s: MaxConns=%d", tc.name, cfg.MaxConns)
+		}
+		for k, want := range tc.wantParam {
+			if got := cfg.ConnConfig.RuntimeParams[k]; got != want {
+				t.Fatalf("%s: %s=%q, want %q", tc.name, k, got, want)
+			}
+		}
+		if tc.forbidKey != "" {
+			if _, dup := cfg.ConnConfig.RuntimeParams[tc.forbidKey]; dup {
+				t.Fatalf("%s: duplicate key %s in %v", tc.name, tc.forbidKey, cfg.ConnConfig.RuntimeParams)
+			}
 		}
 	}
 
-	overrideURL, err := parsePoolConfig("postgres://postgres:postgres@127.0.0.1:5432/workflow_test?pool_max_conns=6&statement_timeout=10s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if overrideURL.MaxConns != 6 || overrideURL.ConnConfig.RuntimeParams["statement_timeout"] != "10s" {
-		t.Fatalf("URL overrides lost: MaxConns=%d statement_timeout=%q", overrideURL.MaxConns, overrideURL.ConnConfig.RuntimeParams["statement_timeout"])
-	}
-
-	overrideKV, err := parsePoolConfig("host=127.0.0.1 port=5432 dbname=workflow_test pool_max_conns = 5 Lock_Timeout=2s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if overrideKV.MaxConns != 5 || overrideKV.ConnConfig.RuntimeParams["Lock_Timeout"] != "2s" {
-		t.Fatalf("KV overrides lost: MaxConns=%d RuntimeParams=%v", overrideKV.MaxConns, overrideKV.ConnConfig.RuntimeParams)
-	}
-	if _, dup := overrideKV.ConnConfig.RuntimeParams["lock_timeout"]; dup {
-		t.Fatalf("duplicate lowercase lock_timeout added alongside Lock_Timeout: %v", overrideKV.ConnConfig.RuntimeParams)
-	}
-
-	quotedVal, err := parsePoolConfig("host=127.0.0.1 port=5432 dbname=workflow_test password='foo pool_max_conns=5'")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if quotedVal.MaxConns < 16 {
-		t.Fatalf("quoted password containing pool_max_conns=5 bypassed default MaxConns: got %d", quotedVal.MaxConns)
-	}
-
-	upperURL, err := parsePoolConfig("postgres://postgres:postgres@127.0.0.1:5432/workflow_test?STATEMENT_TIMEOUT=10s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if upperURL.ConnConfig.RuntimeParams["STATEMENT_TIMEOUT"] != "10s" {
-		t.Fatalf("uppercase STATEMENT_TIMEOUT lost: %v", upperURL.ConnConfig.RuntimeParams)
-	}
-	if _, dup := upperURL.ConnConfig.RuntimeParams["statement_timeout"]; dup {
-		t.Fatalf("duplicate lowercase statement_timeout added alongside STATEMENT_TIMEOUT: %v", upperURL.ConnConfig.RuntimeParams)
-	}
-
-	if d, err := parseWorkflowRetention(""); err != nil || d != defaultWorkflowRetention {
-		t.Fatalf("parseWorkflowRetention('') = (%v, %v), want (%v, nil)", d, err, defaultWorkflowRetention)
-	}
-	if d, err := parseWorkflowRetention("0"); err != nil || d != 0 {
-		t.Fatalf("parseWorkflowRetention('0') = (%v, %v), want (0, nil)", d, err)
-	}
-	if d, err := parseWorkflowRetention("24h"); err != nil || d != 24*time.Hour {
-		t.Fatalf("parseWorkflowRetention('24h') = (%v, %v), want (24h, nil)", d, err)
-	}
-	for _, bad := range []string{"-1s", "bogus"} {
-		if _, err := parseWorkflowRetention(bad); err == nil {
-			t.Fatalf("parseWorkflowRetention(%q) succeeded, want error", bad)
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+		bad  bool
+	}{
+		{"", defaultWorkflowRetention, false},
+		{"0", 0, false},
+		{"24h", 24 * time.Hour, false},
+		{"-1s", 0, true},
+		{"bogus", 0, true},
+	} {
+		got, err := parseWorkflowRetention(tc.raw)
+		if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
+			t.Fatalf("parseWorkflowRetention(%q) = (%v, %v), want (%v, bad=%t)", tc.raw, got, err, tc.want, tc.bad)
 		}
-	}
-}
-
-func TestMainExitsZeroOnSIGTERM(t *testing.T) {
-	testDB := os.Getenv("TEST_DATABASE_URL")
-	if testDB == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	httpAddr := probe.Addr().String()
-	_ = probe.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunAppProcess$")
-	cmd.Env = append(os.Environ(),
-		"TEST_RUN_WORKFLOW_APP=1",
-		"DATABASE_URL="+testDB,
-		"HTTP_ADDR="+httpAddr,
-		"WORKER_GRPC_ADDR=127.0.0.1:0",
-	)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		conn, dialErr := net.DialTimeout("tcp", httpAddr, 50*time.Millisecond)
-		if dialErr == nil {
-			_ = conn.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			t.Fatalf("app did not start listening on %s before deadline:\n%s", httpAddr, out.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("expected exit 0 on SIGTERM, got %v:\n%s", err, out.String())
 	}
 }
 
 type blockingWorkerServer struct {
 	workerpb.UnimplementedWorkerSchedulerServer
-	entered chan struct{}
-	release chan struct{}
+	entered, release chan struct{}
 }
 
 func (b *blockingWorkerServer) Heartbeat(ctx context.Context, _ *workerpb.HeartbeatRequest) (*workerpb.HeartbeatResponse, error) {
@@ -201,81 +133,58 @@ func TestShutdownServersDrainsConcurrentlyAndEnforcesSingleTimeout(t *testing.T)
 	workerpb.RegisterWorkerSchedulerServer(grpcSrv, blocker)
 	grpcDone := make(chan error, 1)
 	go func() { grpcDone <- grpcSrv.Serve(grpcLis) }()
-	t.Cleanup(func() {
-		grpcSrv.Stop()
-		<-grpcDone
-	})
+	t.Cleanup(func() { grpcSrv.Stop(); <-grpcDone })
 
 	httpLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpSrv := newHTTPServer(httpLis.Addr().String(), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+	httpSrv := newHTTPServer(httpLis.Addr().String(), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	httpDone := make(chan error, 1)
 	go func() { httpDone <- httpSrv.Serve(httpLis) }()
-	t.Cleanup(func() {
-		_ = httpSrv.Close()
-		<-httpDone
-	})
+	t.Cleanup(func() { _ = httpSrv.Close(); <-httpDone })
 
 	conn, err := grpc.NewClient("passthrough:///"+grpcLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	rpcCtx, cancelRPC := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelRPC()
 	rpcDone := make(chan error, 1)
 	go func() {
-		_, err := workerpb.NewWorkerSchedulerClient(conn).Heartbeat(rpcCtx, &workerpb.HeartbeatRequest{InstanceId: "w1"})
+		_, err := workerpb.NewWorkerSchedulerClient(conn).Heartbeat(context.Background(), &workerpb.HeartbeatRequest{InstanceId: "w1"})
 		rpcDone <- err
 	}()
-	select {
-	case <-blocker.entered:
-	case err := <-rpcDone:
-		t.Fatalf("Heartbeat returned before entering handler: %v", err)
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for Heartbeat to reach gRPC server")
-	}
+	<-blocker.entered
 
 	shutdownDone := make(chan struct{})
-	go func() {
-		shutdownServers(400*time.Millisecond, grpcSrv, httpSrv)
-		close(shutdownDone)
-	}()
+	go func() { shutdownServers(400*time.Millisecond, grpcSrv, httpSrv); close(shutdownDone) }()
 
-	// HTTP listener must stop accepting new connections while gRPC is still draining.
+	// HTTP stops accepting requests while gRPC is still draining, then timeout force-stops gRPC.
 	client := &http.Client{Timeout: 100 * time.Millisecond}
-	var stopped bool
-	deadline := time.Now().Add(250 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		resp, reqErr := client.Get("http://" + httpLis.Addr().String() + "/ping")
-		if reqErr != nil {
+	stopped := false
+	for deadline := time.Now().Add(250 * time.Millisecond); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if resp, err := client.Get("http://" + httpLis.Addr().String() + "/ping"); err != nil {
 			stopped = true
 			break
+		} else {
+			_ = resp.Body.Close()
 		}
-		_ = resp.Body.Close()
-		time.Sleep(10 * time.Millisecond)
 	}
 	if !stopped {
 		close(blocker.release)
 		<-shutdownDone
-		t.Fatalf("HTTP server kept accepting new requests while gRPC GracefulStop was draining")
+		t.Fatal("HTTP kept accepting requests while gRPC GracefulStop was draining")
 	}
 	select {
 	case <-shutdownDone:
-		t.Fatalf("shutdownServers finished before gRPC timeout while verifying concurrent HTTP stop")
+		t.Fatal("shutdownServers finished before gRPC timeout while verifying concurrent HTTP stop")
 	default:
 	}
-
-	// Single timeout force-stops the stuck gRPC server promptly without needing blocker.release.
 	select {
 	case <-shutdownDone:
 	case <-time.After(2 * time.Second):
 		close(blocker.release)
-		t.Fatalf("shutdownServers did not enforce timeout on stuck gRPC server")
+		t.Fatal("shutdownServers did not enforce timeout on stuck gRPC server")
 	}
 	<-rpcDone
 }

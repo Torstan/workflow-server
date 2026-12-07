@@ -16,6 +16,7 @@ import (
 
 	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
+	"workflowmvp/workflow/worker"
 )
 
 // TestE2EPerfThroughputAndDispatchLatency measures throughput and scheduler-side handoff
@@ -33,8 +34,14 @@ func TestE2EPerfThroughputAndDispatchLatency(t *testing.T) {
 		sys := startLocalCluster(t, 10*time.Millisecond)
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
+		noop := func(context.Context, *pb.AssignedTask) (*anypb.Any, error) {
+			return &anypb.Any{TypeUrl: "type.googleapis.com/e2e.StepOut", Value: []byte("ok")}, nil
+		}
 		for i := range numWorkers {
-			startWorker(t, workerConfig{Name: fmt.Sprintf("perf-w%d", i), GRPCAddr: sys.WorkerGRPCAddr(i % 2), Slots: 4})
+			startWorker(t, sys.WorkerGRPCAddr(i%2), 4,
+				worker.Handler{TaskType: "e2e.work", TaskVersion: 1, Execute: noop},
+				worker.Handler{TaskType: "e2e.join", TaskVersion: 1, Execute: noop},
+			)
 		}
 
 		ids, start := make([]string, numWorkflows), time.Now()

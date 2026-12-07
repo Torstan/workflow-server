@@ -14,15 +14,15 @@ func TestPullPrefersUnclaimedWorkflowAtSamePriority(t *testing.T) {
 	defer cancel()
 
 	older := submit(t, ctx, c, "contract.parallel")
-	if first := pull(t, ctx, endpoints[0], "A", "peer"); first.WorkflowID != older {
-		t.Fatalf("initial pull got workflow %s, want %s", first.WorkflowID, older)
+	if first := pull(t, ctx, endpoints[0], "A", "peer"); first.WorkflowId != older {
+		t.Fatalf("initial pull got workflow %s, want %s", first.WorkflowId, older)
 	}
 	entered(t, ctx, c, older, "retry", workflow.Ready)
 
 	unclaimed := submit(t, ctx, c, "contract.parallel")
 	entered(t, ctx, c, unclaimed, "retry", workflow.Ready)
 	next, err := endpoints[1].Pull(ctx, "B", "retry", 1)
-	if err != nil || next == nil || next.WorkflowID != unclaimed {
+	if err != nil || next == nil || next.WorkflowId != unclaimed {
 		t.Fatalf("pull with two ready candidates = %+v, %v, want unclaimed workflow %s", next, err, unclaimed)
 	}
 }
@@ -46,7 +46,7 @@ func TestPullPrefersHigherWorkflowPriority(t *testing.T) {
 	lowID, highID := mk(1), mk(100)
 	first := pull(t, ctx, endpoints[0], "w", "prio.work")
 	second := pull(t, ctx, endpoints[1], "w", "prio.work")
-	if first.WorkflowID != highID || second.WorkflowID != lowID {
-		t.Fatalf("dispatch order = [%s, %s], want [%s, %s]", first.WorkflowID, second.WorkflowID, highID, lowID)
+	if first.WorkflowId != highID || second.WorkflowId != lowID {
+		t.Fatalf("dispatch order = [%s, %s], want [%s, %s]", first.WorkflowId, second.WorkflowId, highID, lowID)
 	}
 }

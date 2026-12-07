@@ -20,10 +20,9 @@ import (
 )
 
 type localInstance struct {
-	wf       workflow.Service
-	grpcAddr string
-	httpURL  string
-	stop     func()
+	wf                workflow.Service
+	grpcAddr, httpURL string
+	stop              func()
 }
 
 type localCluster struct{ instances [2]*localInstance }
@@ -42,7 +41,6 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) *localCluster {
 		mCtx, mCancel := context.WithCancel(context.Background())
 		mDone := make(chan error, 1)
 		go func() { mDone <- sched.Run(mCtx, scheduler.RunConfig{PollInterval: pollInterval}) }()
-
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			mCancel()
@@ -52,11 +50,9 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) *localCluster {
 		grpcSrv := scheduler.NewWorkerServer(sched)
 		gDone := make(chan error, 1)
 		go func() { gDone <- grpcSrv.Serve(lis) }()
-
 		biz := app.New(wf)
 		biz.Register("demo.async", demo.AsyncBuilder{})
 		httpSrv := httptest.NewServer((&app.HTTPServer{App: biz, Log: quiet}).Handler())
-
 		inst := &localInstance{
 			wf: wf, grpcAddr: lis.Addr().String(), httpURL: httpSrv.URL,
 			stop: sync.OnceFunc(func() {

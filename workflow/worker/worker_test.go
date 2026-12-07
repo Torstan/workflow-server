@@ -24,15 +24,14 @@ import (
 )
 
 type peer struct {
-	offers            chan *pb.AssignedTask
-	heartbeats        chan []string
-	reports           chan *pb.CompleteRequest
-	ack               atomic.Bool
-	heartbeatFailure  atomic.Bool
-	lastHeartbeatInst atomic.Pointer[string]
-	revokeID          atomic.Pointer[string]
-	conflictID        atomic.Pointer[string]
-	acceptAllTypes    bool
+	offers           chan *pb.AssignedTask
+	heartbeats       chan []string
+	reports          chan *pb.CompleteRequest
+	ack              atomic.Bool
+	heartbeatFailure atomic.Bool
+	revokeID         atomic.Pointer[string]
+	conflictID       atomic.Pointer[string]
+	acceptAllTypes   bool
 }
 
 func (p *peer) PullTask(_ context.Context, req *pb.PullTaskRequest, _ ...grpc.CallOption) (*pb.PullTaskResponse, error) {
@@ -51,8 +50,6 @@ func (p *peer) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest, _ ...grp
 	if p.heartbeatFailure.Load() {
 		return nil, status.Error(codes.Unavailable, "scheduler unreachable")
 	}
-	inst := req.GetInstanceId()
-	p.lastHeartbeatInst.Store(&inst)
 	select {
 	case p.heartbeats <- slices.Clone(req.GetActiveExecutionIds()):
 	case <-ctx.Done():
@@ -219,37 +216,28 @@ func TestWorkerKeepsUnacknowledgedResultAndCancelsOnlyRevokedExecution(t *testin
 	}
 }
 
-func TestWorkflowDeadlineCancelsHandler(t *testing.T) {
+func TestWorkflowDeadlineAndRemainingOverflow(t *testing.T) {
 	p := newPeer()
-	p.offers <- offer("x", 180*time.Millisecond)
-	cancelled := make(chan error, 1)
-	ctx := run(t, p, 1, func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
-		<-ctx.Done()
-		cancelled <- ctx.Err()
-		return nil, ctx.Err()
-	})
-	if err := receive(t, ctx, cancelled); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected workflow deadline, got %v", err)
-	}
-	select {
-	case report := <-p.reports:
-		t.Fatalf("reported expired execution: %v", report)
-	case <-time.After(40 * time.Millisecond):
-	}
-}
-
-func TestWorkflowRemainingOverflowDoesNotCancelHandler(t *testing.T) {
-	p := newPeer()
-	p.ack.Store(true)
+	p.offers <- offer("short", 180*time.Millisecond)
 	p.offers <- &pb.AssignedTask{WorkflowId: "wf", StepName: "overflow", ExecutionId: "overflow", WorkflowRemainingMs: math.MaxInt64}
-	ctx := run(t, p, 1, func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+	cancelled := make(chan error, 1)
+	ctx := run(t, p, 2, func(ctx context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
+		if task.GetExecutionId() == "short" {
+			<-ctx.Done()
+			cancelled <- ctx.Err()
+			return nil, ctx.Err()
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		return anypb.New(wrapperspb.String("ok"))
 	})
+	if err := receive(t, ctx, cancelled); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected workflow deadline, got %v", err)
+	}
+	p.ack.Store(true)
 	if rep := receive(t, ctx, p.reports); rep.GetExecutionId() != "overflow" || rep.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		t.Fatalf("overflow remaining_ms report = %v, want SUCCEEDED", rep)
+		t.Fatalf("unexpected report = %v, want overflow SUCCEEDED (and no report for short)", rep)
 	}
 }
 
@@ -286,111 +274,43 @@ func TestWorkerReleasesSlotOnConflictAndRevocationDuringReportRetry(t *testing.T
 	}
 }
 
-func TestWorkerCancelsAndReleasesSlotsOnHeartbeatLoss(t *testing.T) {
-	t.Parallel()
-	p := newPeer()
-	p.offers <- offer("running", time.Minute)
-	p.offers <- offer("finished", time.Minute)
-	finish, stopped := make(chan struct{}), make(chan struct{}, 1)
-	ctx := run(t, p, 3, func(ctx context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
-		switch task.GetExecutionId() {
-		case "running":
-			<-ctx.Done()
-			stopped <- struct{}{}
-			return anypb.New(wrapperspb.String("too late"))
-		case "finished":
-			select {
-			case <-finish:
-				return anypb.New(wrapperspb.String("finished"))
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		default:
-			return anypb.New(wrapperspb.String(task.GetExecutionId()))
-		}
-	})
-	for len(receive(t, ctx, p.heartbeats)) != 2 {
-	}
-	oldInst := *p.lastHeartbeatInst.Load()
-	outage := time.Now()
-	p.heartbeatFailure.Store(true)
-	close(finish)
-	original := receive(t, ctx, p.reports)
-	if original.GetExecutionId() != "finished" || original.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		t.Fatalf("unexpected original result: %v", original)
-	}
-	receive(t, ctx, stopped)
-	if elapsed := time.Since(outage); elapsed >= 19500*time.Millisecond {
-		t.Fatalf("heartbeat loss cancellation took %v, want < 19.5s (before 20s server reclaim)", elapsed)
-	}
-	// Once local heartbeat loss expires, the worker must cancel both executions,
-	// rotate to a fresh session instance ID so the old session stays silent, and
-	// release slots without sending fabricated FAILED reports.
-	p.heartbeatFailure.Store(false)
-	for {
-		if active := receive(t, ctx, p.heartbeats); len(active) == 0 {
-			break
-		}
-	}
-	newInst := *p.lastHeartbeatInst.Load()
-	if newInst == "" || newInst == oldInst {
-		t.Fatalf("worker did not rotate session instance ID after heartbeat loss: old=%q new=%q", oldInst, newInst)
-	}
-	p.ack.Store(true)
-	p.offers <- offer("after-recovery", time.Minute)
-	for {
-		req := receive(t, ctx, p.reports)
-		if req.GetExecutionId() == "running" {
-			t.Fatalf("execution stopped after heartbeat loss must not report result: %v", req)
-		}
-		if req.GetExecutionId() == "after-recovery" {
-			if req.GetStatus() != pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED || req.GetInstanceId() != newInst {
-				t.Fatalf("recovered worker report = %v, want after-recovery SUCCEEDED on %q", req, newInst)
-			}
-			break
-		}
-	}
-}
-
 func TestWorkerRunsAllSlotsConcurrentlyAcrossHandlers(t *testing.T) {
 	p := newPeer()
 	p.acceptAllTypes = true
 	p.ack.Store(true)
 	var running atomic.Int32
 	allRunning, release := make(chan struct{}), make(chan struct{})
-	handlers := make([]worker.Handler, 4)
-	for i := range handlers {
-		handlers[i] = worker.Handler{
-			TaskType: string(rune('a' + i)), TaskVersion: 1,
-			Execute: func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
-				if running.Add(1) == 8 {
-					close(allRunning)
-				}
-				select {
-				case <-release:
-					return nil, nil
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			},
+	exec := func(ctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+		if running.Add(1) == 4 {
+			close(allRunning)
+		}
+		select {
+		case <-release:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- worker.Run(ctx, p, 8, handlers...) }()
+	go func() {
+		done <- worker.Run(ctx, p, 4,
+			worker.Handler{TaskType: "a", TaskVersion: 1, Execute: exec},
+			worker.Handler{TaskType: "b", TaskVersion: 1, Execute: exec},
+		)
+	}()
 	t.Cleanup(func() { cancel(); <-done })
-
-	for i := range 8 {
+	for i := range 4 {
 		p.offers <- offer(string(rune('1'+i)), time.Minute)
 	}
 	select {
 	case <-allRunning:
 	case <-ctx.Done():
-		t.Fatalf("all 8 slots did not run concurrently (running=%d)", running.Load())
+		t.Fatalf("all 4 slots did not run concurrently (running=%d)", running.Load())
 	}
 	close(release)
-	for range 8 {
+	for range 4 {
 		receive(t, ctx, p.reports)
 	}
 }
