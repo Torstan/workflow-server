@@ -63,7 +63,7 @@ curl -i http://127.0.0.1:8080/v1/submit \
 curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"
 ```
 
-查询返回 HTTP 200 和 JSON `workflow_id`、`status`，处理中只返回这两个字段。`SUCCEEDED`、`FAILED` 或 `CANCELLED` 表示可以停止轮询。成功或失败时若有输出，`result` 包含 `type_url` 和 Base64 编码的 `payload`。工作流到期可同时返回 fallback 和 `error_message`。取消时可返回原因。未知 ID 返回 404，存储异常返回 500。若需查询步骤级实时状态与完整 DAG 依赖边（`depends_on`、`join_policy`），可调用 `GET /v1/workflows/{id}/detail`（同样携带 `Cache-Control: no-store`，未知 ID 返回 404，存储异常返回 500）。主动取消通过进程内 Go API 访问。[查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果) · [workflow.Service](workflow/service.go)
+查询返回 HTTP 200 和 JSON `workflow_id`、`status`，处理中只返回这两个字段。`SUCCEEDED`、`FAILED` 或 `CANCELLED` 表示可以停止轮询。成功或失败时若有输出，`result` 包含 `type_url` 和 Base64 编码的 `payload`。工作流到期可同时返回 fallback 和 `error_message`。取消时可返回原因。未知 ID 返回 404，存储异常返回 500。若需查询步骤级实时状态与完整 DAG 依赖边（`depends_on`、`join_policy`），可调用 `GET /v1/workflows/{id}/detail`；若需主动取消运行中的工作流及全部未完成步骤，可调用 `POST /v1/workflows/{id}/cancel`（返回 HTTP 200 与 `{"workflow_id","cancelled"}`，已终态幂等返回 `cancelled: false`，未知 ID 返回 404）；若需观测指定 Worker 实例活性，可调用 `GET /v1/workers/{instance_id}`（返回 HTTP 200 与 `{"instance_id","online","last_heartbeat_at"?}`，未知或已清理实例返回 `online: false` 并省略 `last_heartbeat_at`）。上述查询与取消路由均携带 `Cache-Control: no-store`，存储异常返回脱敏 500；进程内 Go API 同样提供 `workflow.Service.Cancel` 与 `Scheduler.GetWorkerStatus`。[查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果) · [workflow.Service](workflow/service.go)
 
 业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。`POST /v1/submit` 限制请求体上限为 4 MiB（超限返回 413），参数或载荷校验失败返回 400，底层存储故障返回通用 500。
 
@@ -143,12 +143,22 @@ ALTER TABLE workflow
 
 ### 升级调度与汇聚索引
 
-已有数据库升级至当前版本时，按以下顺序在线创建新索引并重建收紧后的调度与回收索引，避免阻塞读写：[D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [D028](DECISIONS.md#d028-加固数据库连接池与启动探活收紧开放任务索引并按完成时间清理终态工作流) · [D029](DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收)
+已有数据库升级至当前版本时，按以下顺序补齐 `task.workflow_priority`、在线创建新索引并重建收紧后的调度与回收索引，避免阻塞读写：[D020](DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界) · [D028](DECISIONS.md#d028-加固数据库连接池与启动探活收紧开放任务索引并按完成时间清理终态工作流) · [D029](DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收) · [D030](DECISIONS.md#d030-单表索引直拉-claimtask单句成功结算与-worker-按类型空拉冷却)
 
 ```sql
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_schedule_v3
-  ON workflow(priority DESC, last_scheduled_at ASC NULLS FIRST, created_at, id)
-  WHERE status='RUNNING' AND running_tasks<max_concurrency;
+-- 1. 升级实例前：先为 task 添加不可变 workflow_priority 列，按 workflow.id 升序分批幂等回填历史行（严格 workflow -> task 锁序，重复执行直至 UPDATE 0），再在线建立新版 idx_task_pull：
+ALTER TABLE task ADD COLUMN IF NOT EXISTS workflow_priority int NOT NULL DEFAULT 0;
+WITH batch AS (
+  SELECT w.id, w.priority FROM workflow w
+  WHERE EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.workflow_priority<>w.priority)
+  ORDER BY w.id LIMIT 100 FOR UPDATE OF w SKIP LOCKED
+)
+UPDATE task t SET workflow_priority=b.priority
+FROM batch b WHERE t.workflow_id=b.id AND t.workflow_priority<>b.priority;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_pull_v2
+  ON task(task_type, task_version, workflow_priority DESC, created_at, priority DESC, id)
+  WHERE status='READY' AND lease_expires_at IS NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_completed
   ON workflow(completed_at, id) WHERE completed_at IS NOT NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_open_workflow_v2
@@ -162,7 +172,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_dependency_upstream
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_session_heartbeat
   ON worker_session(last_heartbeat_at, instance_id);
 
--- 滚动升级时待全部 Scheduler 实例升级至 D029 完毕后、删除旧索引前，先对旧实例遗留的在途 RUNNING 工作流执行以下一次性幂等追平（可重复执行直至均为 UPDATE 0）：
+-- 2. 滚动升级全部 Scheduler 实例至当前版本完毕后（若由 D028 及更早版本升级，先执行一次性幂等追平直至均为 UPDATE 0）：
 WITH eligible AS (
   SELECT t.id FROM workflow w JOIN task t ON t.workflow_id=w.id
   WHERE t.status='BLOCKED' AND w.status='RUNNING' AND w.deadline_at>clock_timestamp()
@@ -196,9 +206,19 @@ UPDATE workflow w SET status='SUCCEEDED',
   )
 FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp();
 
--- 追平完成后删除旧索引并重命名：
+-- 3. 再次按 workflow.id 分批幂等回填滚动升级窗口内旧实例新建的 task（重复执行直至 UPDATE 0），随后切换索引并移除不再使用的 idx_workflow_schedule 与 last_scheduled_at：
+WITH batch AS (
+  SELECT w.id, w.priority FROM workflow w
+  WHERE EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.workflow_priority<>w.priority)
+  ORDER BY w.id LIMIT 100 FOR UPDATE OF w SKIP LOCKED
+)
+UPDATE task t SET workflow_priority=b.priority
+FROM batch b WHERE t.workflow_id=b.id AND t.workflow_priority<>b.priority;
+
+DROP INDEX CONCURRENTLY IF EXISTS idx_task_pull;
+ALTER INDEX idx_task_pull_v2 RENAME TO idx_task_pull;
 DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_schedule;
-ALTER INDEX idx_workflow_schedule_v3 RENAME TO idx_workflow_schedule;
+ALTER TABLE workflow DROP COLUMN IF EXISTS last_scheduled_at;
 DROP INDEX CONCURRENTLY IF EXISTS idx_task_open_workflow;
 ALTER INDEX idx_task_open_workflow_v2 RENAME TO idx_task_open_workflow;
 DROP INDEX CONCURRENTLY IF EXISTS idx_task_first_report;

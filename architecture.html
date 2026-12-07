@@ -136,7 +136,7 @@
     <div class="stage" tabindex="0" aria-label="架构总图，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 622" xmlns="http://www.w3.org/2000/svg" role="group" aria-labelledby="map-title" aria-describedby="map-desc">
         <title id="map-title">从业务提交到最终结果的分层架构</title>
-        <desc id="map-desc">提交经 Builder 构建工作流，事务提交后返回 202 和工作流 ID。查询按 ID 经 HTTPServer、workflow.Service.GetResult 和 Scheduler 的私有 Store 读取 PostgreSQL。Worker 通过 gRPC 领取、续报和结算步骤。工作流请求、维护循环及 Worker RPC 共用 Scheduler 的私有 Store。</desc>
+        <desc id="map-desc">提交经 Builder 构建工作流，事务提交后返回 202 和工作流 ID。查询与取消按 ID 经 HTTPServer、workflow.Service 和 Scheduler 的私有 Store 读写 PostgreSQL；Worker 在线观测经可选 WorkerStatusReader 读取 worker_session。Worker 通过 gRPC 领取、续报和结算步骤。工作流请求、维护循环及 Worker RPC 共用 Scheduler 的私有 Store。</desc>
         <rect class="boundary" x="99" y="104" width="965" height="414" rx="4"/>
         <text class="layer edge-label" x="117" y="109">cmd/app 进程</text>
         <rect class="module-boundary" x="110" y="371" width="944" height="136" rx="4"/>
@@ -164,6 +164,7 @@
         <path class="edge" d="M530 171 V206"/>
         <path class="edge" d="M530 254 V290"/>
         <path class="edge main" d="M668 161 H689 V303 H668"/>
+        <path class="edge main" d="M668 141 H910 V386 H630 V401"/>
         <path class="edge main" d="M530 338 V401"/>
         <path class="edge main" d="M668 425 H751"/>
         <path class="edge main" d="M963 449 V545"/>
@@ -173,11 +174,12 @@
         <text class="edge-label" x="439" y="486">处理期限、回收执行与清理</text>
         <text class="edge-label mono" x="443" y="79">POST /v1/submit</text>
         <text class="edge-label mono" x="443" y="98">202 + WorkflowID</text>
-        <text class="edge-label mono query-label" x="662" y="79">GET /v1/workflows/{id}[/detail]</text>
-        <text class="edge-label query-label" x="662" y="98">200 + 状态/结果或 DAG 步骤详情</text>
+        <text class="edge-label mono query-label" x="662" y="79">GET /v1/workflows/{id}[/detail] · /v1/workers/{id}</text>
+        <text class="edge-label query-label" x="662" y="98">POST /v1/workflows/{id}/cancel · 200 状态/取消/活性</text>
         <text class="edge-label mono" x="543" y="194">Submit</text>
         <text class="edge-label mono" x="543" y="277">Create</text>
-        <text class="edge-label mono query-label" x="697" y="277">GetResult / Detail</text>
+        <text class="edge-label mono query-label" x="697" y="277">GetResult / Detail / Cancel</text>
+        <text class="edge-label mono query-label" x="918" y="277">GetWorkerStatus</text>
         <text class="edge-label" x="543" y="357">创建、查询、取消</text>
         <text class="edge-label" x="710" y="415" text-anchor="middle">工作流读写</text>
         <text class="edge-label" x="969" y="536">读写调度状态</text>
@@ -187,10 +189,10 @@
           <text class="node-title" x="408" y="32">业务调用方</text>
           <text class="sub" x="408" y="53">保存 WorkflowID</text>
         </a>
-        <a class="node" href="#submission" aria-label="HTTPServer，查看业务提交和查询入口">
+        <a class="node" href="#submission" aria-label="HTTPServer，查看业务提交、查询、取消和 Worker 观测入口">
           <rect x="392" y="123" width="276" height="48" rx="4"/>
           <text class="node-title mono" x="408" y="143">HTTPServer</text>
-          <text class="sub" x="408" y="164">提交工作流 · 按 ID 查询</text>
+          <text class="sub" x="408" y="164">提交 · 查询 · 取消 · Worker 观测</text>
         </a>
         <a class="node" href="#submission" aria-label="业务服务和 Builder，查看 DAG 定义">
           <rect x="392" y="206" width="276" height="48" rx="4"/>
@@ -220,7 +222,7 @@
         <a class="node core" href="#scheduler" aria-label="Scheduler，查看状态与调度">
           <rect x="392" y="401" width="276" height="48" rx="4"/>
           <text class="node-title" x="408" y="421">Scheduler 请求入口</text>
-          <text class="sub" x="408" y="442">工作流操作</text>
+          <text class="sub" x="408" y="442">工作流操作 · Worker 活性观测</text>
         </a>
         <a href="#scheduler" aria-label="PostgreSQL，查看持久化表">
           <path class="db" d="M751 555h292v46c0 14-292 14-292 0z"/><ellipse class="db" cx="897" cy="555" rx="146" ry="10"/>
@@ -243,7 +245,7 @@
 
 <section id="submission" tabindex="-1">
   <h2>提交工作流并按 ID 查询</h2>
-  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型和 Base64 编码的 protobuf 业务消息。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>，随后可通过 <code>GET /v1/workflows/{id}</code> 查询持久化状态与结果，或通过 <code>GET /v1/workflows/{id}/detail</code> 查询包含步骤状态、前置依赖边（<code>depends_on</code>）与汇聚策略（<code>join_policy</code>）的完整 DAG 快照。</p>
+  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型和 Base64 编码的 protobuf 业务消息。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>，随后可通过 <code>GET /v1/workflows/{id}</code> 查询持久化状态与结果，通过 <code>GET /v1/workflows/{id}/detail</code> 查询包含步骤状态、前置依赖边（<code>depends_on</code>）与汇聚策略（<code>join_policy</code>）的完整 DAG 快照，通过 <code>POST /v1/workflows/{id}/cancel</code> 原子取消运行中的工作流及未完成步骤，或通过 <code>GET /v1/workers/{instance_id}</code> 观测 Worker 最近心跳与在线状态。</p>
   <figure>
     <div class="stage" tabindex="0" aria-label="工作流创建路径，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 172" role="img" aria-labelledby="submit-title" xmlns="http://www.w3.org/2000/svg">
@@ -374,22 +376,22 @@
     <figcaption><span class="fig">图 4</span><code>PullTask</code> 返回前同步独占名额并将步骤记为 <code>WAITING</code>（附带 20 秒首报期限）。首报可直接是结果。最终失败记 FAILED（若全部直接下游均为 <code>ALL_SETTLED</code> 则释放名额并由下游汇聚，否则关闭工作流），工作流关闭将其他未完成步骤记 CANCELLED。</figcaption>
   </figure>
   <div class="notes">
-    <div><h3>依赖推进与透传</h3><p>无依赖根步骤创建即写入 <code>READY</code>；有依赖步骤在直接前置进入终态时由 <code>execution.finish</code> 沿 <code>idx_task_dependency_upstream</code> 同步推进（<code>ALL_SUCCEEDED</code> 等待全部前置成功，<code>ALL_SETTLED</code> 等待全部前置进入 <code>SUCCEEDED</code> 或 <code>FAILED</code> 终态）。Scheduler 不解码业务 protobuf，领取时直接向 worker 透传 <code>workflow_input</code> 和所有直接前置步骤的终态、输出与错误消息。 <a href="DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚">汇聚与透传决策 D018</a> · <a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">高活跃调优决策 D029</a> · <a href="workflow/scheduler/internal/store/pull.go">领取与结算事务</a></p></div>
+    <div><h3>依赖推进与透传</h3><p>无依赖根步骤创建即写入 <code>READY</code>；有依赖步骤在直接前置进入终态时由成功上报单批结算 CTE 或失败路径 <code>execution.finishFailure</code> 沿 <code>idx_task_dependency_upstream</code> 同步推进（<code>ALL_SUCCEEDED</code> 等待全部前置成功，<code>ALL_SETTLED</code> 等待全部前置进入 <code>SUCCEEDED</code> 或 <code>FAILED</code> 终态）。Scheduler 不解码业务 protobuf，领取时直接向 worker 透传 <code>workflow_input</code> 和所有直接前置步骤的终态、输出与错误消息。 <a href="DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚">汇聚与透传决策 D018</a> · <a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">高活跃调优决策 D029</a> · <a href="DECISIONS.md#d030-单表索引直拉-claimtask单句成功结算与-worker-按类型空拉冷却">D030</a> · <a href="workflow/scheduler/internal/store/pull.go">领取与结算事务</a></p></div>
     <div><h3>工作流期限与取消</h3><p>先锁工作流，再关闭未完成步骤。关闭事务撤销在途执行，保留尚未再次领取的失败回执。步骤详情显示关闭原因，原 worker 仍可原样重报。到期时写入创建时配置的 fallback。</p></div>
-    <div><h3>汇总终态</h3><p>最后一个步骤成功且工作流仍未到期时，<code>execution.finish</code> 在已持工作流锁的同一事务内检查 <code>idx_task_open_workflow</code> 无剩余开放步骤后直接将工作流结算为 <code>SUCCEEDED</code>，并写入处于 <code>SUCCEEDED</code> 的结果步骤输出与完成时间，供业务方按工作流 ID 查询。<a href="DECISIONS.md#d026-移除-reporting-过渡态与-claimbatch-并收敛后端并行优雅停机">单步收尾决策 D026</a> · <a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">D029</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">D024</a></p></div>
+    <div><h3>汇总终态</h3><p>最后一个步骤成功且工作流仍未到期时，成功上报单次 <code>pgx.Batch</code> 隐式事务（1 RTT，保序 <code>worker_session → workflow →</code> 持锁后新鲜快照结算 CTE）在检查无剩余开放步骤后直接将工作流结算为 <code>SUCCEEDED</code>，并写入处于 <code>SUCCEEDED</code> 的结果步骤输出与完成时间，供业务方按工作流 ID 查询。<a href="DECISIONS.md#d026-移除-reporting-过渡态与-claimbatch-并收敛后端并行优雅停机">单步收尾决策 D026</a> · <a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">D029</a> · <a href="DECISIONS.md#d030-单表索引直拉-claimtask单句成功结算与-worker-按类型空拉冷却">D030</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">D024</a></p></div>
   </div>
   <div class="table-wrap">
     <table>
       <thead><tr><th scope="col">状态归属</th><th scope="col">数据与用途</th></tr></thead>
       <tbody>
         <tr><td><code>workflow</code></td><td>输入、终态、结果、fallback、总期限和工作流并发计数；开启 <code>WorkflowRetention</code> 后按 <code>completed_at</code> 定期级联清理（<code>cmd/app</code> 默认 7 天，超期后查询返回 404）。</td></tr>
-        <tr><td><code>task</code></td><td>业务定义、汇聚策略（<code>join_policy</code>）、当前状态与 Unix 微秒、当前执行 ID、领取者、首报截止、已确认尝试数与结果。</td></tr>
+        <tr><td><code>task</code></td><td>业务定义、不可变 <code>workflow_priority</code> 副本、汇聚策略（<code>join_policy</code>）、当前状态与 Unix 微秒、当前执行 ID、领取者、首报截止、已确认尝试数与结果。</td></tr>
         <tr><td><code>worker_session</code></td><td>每个活跃进程一行，由 <code>Heartbeat</code> 唯一写入最后一次有效心跳接收时间；离线超过 24 小时且无 <code>RUNNING</code> 任务后由维护循环清理。</td></tr>
         <tr><td><code>task_dependency</code></td><td>工作流内部的依赖边，供调度推进与详情 DAG 查询读取。</td></tr>
       </tbody>
     </table>
   </div>
-  <p class="refs"><a href="workflow/scheduler/scheduler.go">Scheduler.Run</a><a href="workflow/scheduler/maintenance.go">维护循环</a><a href="workflow/scheduler/internal/store/postgres.go">Postgres Store</a><a href="schema.sql">数据库结构</a><a href="DECISIONS.md#d001-调度状态由-scheduler-持有">状态归属决策</a><a href="DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发">回收决策 D008</a><a href="DECISIONS.md#d028-加固数据库连接池与启动探活收紧开放任务索引并按完成时间清理终态工作流">韧性与清理决策 D028</a><a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">高活跃调优决策 D029</a></p>
+  <p class="refs"><a href="workflow/scheduler/scheduler.go">Scheduler.Run</a><a href="workflow/scheduler/maintenance.go">维护循环</a><a href="workflow/scheduler/internal/store/postgres.go">Postgres Store</a><a href="schema.sql">数据库结构</a><a href="DECISIONS.md#d001-调度状态由-scheduler-持有">状态归属决策</a><a href="DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发">回收决策 D008</a><a href="DECISIONS.md#d028-加固数据库连接池与启动探活收紧开放任务索引并按完成时间清理终态工作流">韧性与清理决策 D028</a><a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">高活跃调优决策 D029</a><a href="DECISIONS.md#d030-单表索引直拉-claimtask单句成功结算与-worker-按类型空拉冷却">单表直拉与单句结算决策 D030</a></p>
 </section>
 
 <section id="worker" tabindex="-1">
@@ -413,14 +415,14 @@
     </svg></div>
     <figcaption>未首报的任务单独计时，已确认的任务共用实例心跳。两种回收门槛均为 20 秒。全局回收由维护循环触发，接管还需下一次匹配的 Pull。新领取生成新执行 ID，迟到的旧心跳收到定向取消。</figcaption>
   </figure>
-  <p><code>PullTask</code> 不写 <code>worker_session</code>（空拉纯只读），以单条自提交 SQL CTE + <code>pgx.QueryExecModeExec</code>（空拉与命中均 1 RTT，避免 Generic Plan 退化）按 <code>workflow → task</code> 锁序先物化读取前置依赖，再同步提交 <code>WAITING</code> 与有限 20 秒首报期限（时间均以 PostgreSQL 数据库时钟为准，提交前取消或失败由数据库原生回滚释放）。<code>Heartbeat</code> 是 <code>worker_session</code> 实例活性的唯一写入口；Worker 空闲槽位共享单探测令牌抑制空轮询放大，心跳协程单协程巡检在途执行（本地 19 秒失联阈值），撤销或工作流到期时取消对应单层 <code>execCtx</code>，连续失联触及本地阈值时取消当前会话全部在途执行并轮换新 <code>instance_id</code>（使旧会话静默交由服务端 20 秒回收）。短时抖动或心跳正常期间，已产出的结果原样重报直到获得确定答复；若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
-  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 入口</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交">同步领取决策 D023</a><a href="DECISIONS.md#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消">单写续活决策 D025</a><a href="DECISIONS.md#d027-将-claimtask-收敛为先读后写的标准单事务并移除-infinity-预留与同步补偿">单事务领取决策 D027</a><a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">高活跃调优决策 D029</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
+  <p><code>PullTask</code> 不写 <code>worker_session</code>（空拉纯只读），直接由 <code>task</code> 单表 <code>idx_task_pull</code> 驱动并以单条自提交 Prepared SQL CTE（1 RTT，零重规划，不更新 <code>workflow</code> 索引列以保持 HOT Update）按 <code>workflow → task</code> 锁序先物化读取前置依赖，再同步提交 <code>WAITING</code> 与有限 20 秒首报期限（时间均以 PostgreSQL 数据库时钟为准，提交前取消或失败由数据库原生回滚释放）。<code>ReportResult</code> 成功热路径走单次 <code>pgx.Batch</code> 隐式事务（1 RTT，保序 <code>worker_session FOR SHARE → workflow FOR UPDATE →</code> 持锁后新鲜快照结算 CTE），失败路径走显式事务。<code>Heartbeat</code> 是 <code>worker_session</code> 实例活性的唯一写入口；Worker SDK 按 handler 独立空拉冷却（20ms，冷态单探针抑制空轮询放大、热态允许空闲槽位并发拉取），心跳协程单协程巡检在途执行（本地 19 秒失联阈值），撤销或工作流到期时取消对应单层 <code>execCtx</code>，连续失联触及本地阈值时取消当前会话全部在途执行并轮换新 <code>instance_id</code>（使旧会话静默交由服务端 20 秒回收）。短时抖动或心跳正常期间，已产出的结果原样重报直到获得确定答复；若已重新授予，旧轮返回 FailedPrecondition。handler 响应 context 取消，外部写入按工作流 ID、步骤名和操作键去重。</p>
+  <p class="refs"><a href="proto/workflow/worker/worker.proto">gRPC 协议</a><a href="workflow/scheduler/worker.go">gRPC 入口</a><a href="workflow/scheduler/internal/store/pull.go">所有权与结果事务</a><a href="workflow/worker">Worker SDK</a><a href="tests/contract_postgres/pull_contract_test.go">双实例契约</a><a href="DECISIONS.md#d007-worker-grpc-跨主机连接使用双向-tls">连接决策 D007</a><a href="DECISIONS.md#d023-将-pulltask-的-waiting-与-worker-活性记录改为同步提交">同步领取决策 D023</a><a href="DECISIONS.md#d025-收口-worker_session-为-heartbeat-唯一写入口并简化-worker-sdk-为单层取消">单写续活决策 D025</a><a href="DECISIONS.md#d027-将-claimtask-收敛为先读后写的标准单事务并移除-infinity-预留与同步补偿">单事务领取决策 D027</a><a href="DECISIONS.md#d029-写时推进依赖与结算工作流收敛-claimtask-单句-cte-及无锁探针批量回收">高活跃调优决策 D029</a><a href="DECISIONS.md#d030-单表索引直拉-claimtask单句成功结算与-worker-按类型空拉冷却">单表直拉与单句结算决策 D030</a><a href="README.md#跨主机运行-worker">证书配置</a></p>
 </section>
 
 <section id="sources" tabindex="-1">
   <h2>源码、契约与运行边界</h2>
   <ul class="source-list">
-    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code>、<code>GET /v1/workflows/{id}/detail</code> 和三个 worker gRPC 方法，不维护进程内主动回调队列。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供取消能力。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">D014</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">移除回调决策 D024</a></li>
+    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code>、<code>GET /v1/workflows/{id}/detail</code>、<code>POST /v1/workflows/{id}/cancel</code>、<code>GET /v1/workers/{instance_id}</code> 和三个 worker gRPC 方法，不维护进程内主动回调队列。业务 HTTP 面向可信调用方；<code>GET /v1/workers/{instance_id}</code> 通过可选 <code>WorkerStatusReader</code> 接口委托给 <code>Scheduler.GetWorkerStatus</code>。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="workflow/scheduler/worker.go">Worker 活性查询</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">D014</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">移除回调决策 D024</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006，近期包与类型收敛见 D019。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="DECISIONS.md#d019-收敛历史残留包死字段与跨层重复类型">收敛决策 D019</a> · <a href="README.md">工作流运行与配置</a></li>
     <li>仓库通过真实 PostgreSQL 双实例契约测试与随机状态机属性测试验证调度与协议行为。 <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/stateful_pbt_test.go">状态机属性测试</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
     <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/submit</code> 向 A 提交，随后关闭 A 的 HTTP 入口。用例通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对结果字节。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/contract_postgres/workflow_query_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>

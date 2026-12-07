@@ -114,6 +114,7 @@ func (d *pgDriver) checkStorageInvariants(ctx context.Context) error {
 		{"running_tasks_conservation", `SELECT count(*) FROM (SELECT w.id FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
 			GROUP BY w.id,w.running_tasks HAVING w.running_tasks<>count(t.id) FILTER (
 			WHERE t.status IN ('WAITING','RUNNING'))) b`},
+		{"task_workflow_priority_match", `SELECT count(*) FROM task t JOIN workflow w ON w.id=t.workflow_id WHERE t.workflow_priority<>w.priority`},
 		{"attempt_bounds", `SELECT count(*) FROM task WHERE attempt<0 OR attempt>max_attempts`},
 		{"ready_attempt_bounds", `SELECT count(*) FROM task WHERE status='READY' AND attempt>=max_attempts`},
 		{"pending_lease_fields", `SELECT count(*) FROM task WHERE lease_expires_at IS NOT NULL AND (status<>'WAITING' OR attempt>=max_attempts OR lease_owner IS NULL OR execution_id IS NULL)`},

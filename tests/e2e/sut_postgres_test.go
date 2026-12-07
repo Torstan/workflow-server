@@ -52,7 +52,7 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) *localCluster {
 		go func() { gDone <- grpcSrv.Serve(lis) }()
 		biz := app.New(wf)
 		biz.Register("demo.async", demo.AsyncBuilder{})
-		httpSrv := httptest.NewServer((&app.HTTPServer{App: biz, Log: quiet}).Handler())
+		httpSrv := httptest.NewServer((&app.HTTPServer{App: biz, WorkerStatus: sched, Log: quiet}).Handler())
 		inst := &localInstance{
 			wf: wf, grpcAddr: lis.Addr().String(), httpURL: httpSrv.URL,
 			stop: sync.OnceFunc(func() {

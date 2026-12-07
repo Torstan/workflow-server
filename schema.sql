@@ -5,7 +5,6 @@ CREATE TABLE IF NOT EXISTS workflow (
   priority int NOT NULL DEFAULT 0,
   max_concurrency int NOT NULL DEFAULT 1 CHECK(max_concurrency > 0),
   running_tasks int NOT NULL DEFAULT 0 CHECK(running_tasks >= 0),
-  last_scheduled_at timestamptz,
   status varchar(16) NOT NULL CHECK(status IN ('RUNNING','SUCCEEDED','FAILED','CANCELLED')),
   input_type_url text NOT NULL,
   input_data bytea NOT NULL,
@@ -31,8 +30,6 @@ COMMENT ON COLUMN workflow.max_concurrency IS
   '单个工作流可以同时占用的执行名额上限，包含待首报和运行中的步骤。取值为 1 至 2147483647 的整数，默认 1，不可为 NULL。';
 COMMENT ON COLUMN workflow.running_tasks IS
   '当前已占用的执行名额数。数据库允许 0 至 2147483647 的整数，默认 0，不可为 NULL。调度器在工作流事务内保证它不超过 max_concurrency。';
-COMMENT ON COLUMN workflow.last_scheduled_at IS
-  '最近一次领取步骤的数据库时间，首次领取前为 NULL。同优先级时先选 NULL，再按时间从早到晚选择。';
 COMMENT ON COLUMN workflow.status IS
   '工作流生命周期状态。必填，允许 RUNNING（运行中）、SUCCEEDED（成功）、FAILED（失败）、CANCELLED（取消）。';
 COMMENT ON COLUMN workflow.input_type_url IS
@@ -54,7 +51,7 @@ COMMENT ON COLUMN workflow.deadline_at IS
 COMMENT ON COLUMN workflow.error_message IS
   '工作流失败或取消时的原因，供状态和结果查询。允许文本或 NULL，NULL 表示未记录原因。';
 COMMENT ON COLUMN workflow.created_at IS
-  '工作流创建时刻，参与领取排序。必填时间戳，默认取创建事务的 now()。';
+  '工作流创建时刻。必填时间戳，默认取创建事务的 now()。';
 COMMENT ON COLUMN workflow.updated_at IS
   '工作流更新时间。必填时间戳，默认取创建事务的 now()，当前仅在取消时显式更新。';
 COMMENT ON COLUMN workflow.completed_at IS
@@ -72,6 +69,7 @@ CREATE TABLE IF NOT EXISTS task (
   join_policy varchar(16) NOT NULL DEFAULT 'ALL_SUCCEEDED' CHECK(join_policy IN ('ALL_SUCCEEDED','ALL_SETTLED')),
   result_type_url text,
   result_data bytea,
+  workflow_priority int NOT NULL DEFAULT 0,
   priority int NOT NULL DEFAULT 0, attempt int NOT NULL DEFAULT 0,
   max_attempts int NOT NULL DEFAULT 3 CHECK(max_attempts > 0),
   lease_owner text, lease_expires_at timestamptz,
@@ -103,8 +101,10 @@ COMMENT ON COLUMN task.result_type_url IS
   'worker 成功上报的输出类型 URL，供下游依赖透传、工作流汇总和同轮重报校验。有输出时为非空文本，无输出时为 NULL。';
 COMMENT ON COLUMN task.result_data IS
   'worker 上报的原始 protobuf 输出字节，供下游依赖透传、工作流汇总和同轮重报校验。允许空字节串或 NULL，下一次领取时清空。';
+COMMENT ON COLUMN task.workflow_priority IS
+  '所属工作流的不可变优先级冗余副本（创建时拷贝 workflow.priority，永不修改），供 idx_task_pull 单表按工作流优先级与创建时间顺序直拉。取值为 -2147483648 至 2147483647 的整数，默认 0，不可为 NULL。';
 COMMENT ON COLUMN task.priority IS
-  '同一工作流内匹配相同类型和版本的就绪步骤的领取优先级，值越大越优先。取值为 -2147483648 至 2147483647 的整数，默认 0，不可为 NULL。';
+  '同一工作流（及相同创建时间）内匹配相同类型和版本的就绪步骤的领取优先级，值越大越优先。取值为 -2147483648 至 2147483647 的整数，默认 0，不可为 NULL。';
 COMMENT ON COLUMN task.attempt IS
   '已消耗的尝试次数，首次有效任务心跳或首报即结果时计一次。列为非 NULL 整数，默认 0。调度器保证取值为 0 至 max_attempts。';
 COMMENT ON COLUMN task.max_attempts IS
@@ -136,8 +136,6 @@ COMMENT ON COLUMN task_dependency.depends_on_task_id IS
   '依赖边的前置步骤 ID。ALL_SUCCEEDED 下前置成功后满足此依赖，ALL_SETTLED 下前置成功或失败均满足此依赖并透传结果。必填，必须引用已存在的 task.id，且不能等于 task_id。调度器只在同一工作流内建立依赖。';
 
 CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE status='RUNNING';
-
-CREATE INDEX IF NOT EXISTS idx_workflow_schedule ON workflow(priority DESC,last_scheduled_at ASC NULLS FIRST,created_at,id) WHERE status='RUNNING' AND running_tasks<max_concurrency;
 CREATE INDEX IF NOT EXISTS idx_workflow_completed ON workflow(completed_at,id) WHERE completed_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS worker_session (
@@ -151,7 +149,7 @@ COMMENT ON COLUMN worker_session.last_heartbeat_at IS
   '最近一次有效 Heartbeat 的接收时刻（Heartbeat 是该列的唯一写入口）。必填时间戳，只在接收时刻更晚时更新。满 20 秒未更新时，该实例的已确认执行可被回收。';
 CREATE INDEX IF NOT EXISTS idx_worker_session_heartbeat ON worker_session(last_heartbeat_at,instance_id);
 
-CREATE INDEX IF NOT EXISTS idx_task_pull ON task(task_type,task_version,workflow_id,priority DESC) WHERE status='READY' AND lease_expires_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_task_pull ON task(task_type,task_version,workflow_priority DESC,created_at,priority DESC,id) WHERE status='READY' AND lease_expires_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_execution ON task(execution_id) WHERE execution_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_task_first_report ON task(lease_expires_at,id) WHERE lease_expires_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_task_running_owner ON task(lease_owner,id) WHERE status='RUNNING';

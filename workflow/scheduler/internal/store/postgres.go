@@ -47,9 +47,9 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout
 			status = model.Blocked
 		}
 		batch.Queue(`INSERT INTO task(
-			id,workflow_id,task_key,task_type,task_version,status,join_policy,priority,max_attempts
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-			t.ID, w.ID, t.Key, t.Type, t.Version, status, t.JoinPolicy, t.Priority, t.MaxAttempts)
+			id,workflow_id,task_key,task_type,task_version,status,join_policy,workflow_priority,priority,max_attempts
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+			t.ID, w.ID, t.Key, t.Type, t.Version, status, t.JoinPolicy, w.Priority, t.Priority, t.MaxAttempts)
 	}
 	for _, t := range tasks {
 		for _, p := range t.DependsOn {

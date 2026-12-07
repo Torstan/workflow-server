@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,9 +15,15 @@ import (
 
 const maxSubmitBodyBytes = 4 << 20
 
+// WorkerStatusReader queries worker session liveness from the scheduler.
+type WorkerStatusReader interface {
+	GetWorkerStatus(ctx context.Context, instanceID string) (lastHeartbeat time.Time, online bool, err error)
+}
+
 type HTTPServer struct {
-	App *Service
-	Log *slog.Logger
+	App          *Service
+	WorkerStatus WorkerStatusReader // optional; nil leaves GET /v1/workers/{instance_id} unregistered
+	Log          *slog.Logger
 }
 
 func (s *HTTPServer) logger() *slog.Logger {
@@ -61,6 +68,17 @@ type httpWorkflowStep struct {
 	DependsOn               []string            `json:"depends_on"`
 	JoinPolicy              workflow.JoinPolicy `json:"join_policy"`
 	StateChangedAtUnixMicro int64               `json:"state_changed_at_unix_micro"`
+}
+
+type httpWorkflowCancel struct {
+	WorkflowID string `json:"workflow_id"`
+	Cancelled  bool   `json:"cancelled"`
+}
+
+type httpWorkerStatus struct {
+	InstanceID      string     `json:"instance_id"`
+	Online          bool       `json:"online"`
+	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
 }
 
 func (s *HTTPServer) Handler() http.Handler {
@@ -112,6 +130,10 @@ func (s *HTTPServer) Handler() http.Handler {
 	})
 	m.HandleFunc("GET /v1/workflows/{id}", s.getWorkflow)
 	m.HandleFunc("GET /v1/workflows/{id}/detail", s.getWorkflowDetail)
+	m.HandleFunc("POST /v1/workflows/{id}/cancel", s.cancelWorkflow)
+	if s.WorkerStatus != nil {
+		m.HandleFunc("GET /v1/workers/{instance_id}", s.getWorkerStatus)
+	}
 	return m
 }
 
@@ -179,6 +201,47 @@ func (s *HTTPServer) getWorkflowDetail(w http.ResponseWriter, r *http.Request) {
 		DeadlineAt:   detail.Info.DeadlineAt,
 		ErrorMessage: detail.Info.ErrorMessage,
 		Steps:        steps,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *HTTPServer) cancelWorkflow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id := r.PathValue("id")
+	cancelled, err := s.App.Workflow.Cancel(r.Context(), id)
+	if errors.Is(err, workflow.ErrWorkflowNotFound) {
+		http.Error(w, "workflow not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.logger().ErrorContext(r.Context(), "cancel workflow", "workflow_id", id, "err", err)
+		http.Error(w, "workflow cancel failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(httpWorkflowCancel{
+		WorkflowID: id,
+		Cancelled:  cancelled,
+	})
+}
+
+func (s *HTTPServer) getWorkerStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	instanceID := r.PathValue("instance_id")
+	seen, online, err := s.WorkerStatus.GetWorkerStatus(r.Context(), instanceID)
+	if err != nil {
+		s.logger().ErrorContext(r.Context(), "get worker status", "instance_id", instanceID, "err", err)
+		http.Error(w, "worker status query failed", http.StatusInternalServerError)
+		return
+	}
+	out := httpWorkerStatus{
+		InstanceID: instanceID,
+		Online:     online,
+	}
+	if !seen.IsZero() {
+		utc := seen.UTC()
+		out.LastHeartbeatAt = &utc
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)

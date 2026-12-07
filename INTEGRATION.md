@@ -68,6 +68,12 @@ curl -s "http://127.0.0.1:8080/v1/workflows/<WorkflowID>"
 
 # 查询步骤级实时进展与完整 DAG 依赖边
 curl -s "http://127.0.0.1:8080/v1/workflows/<WorkflowID>/detail"
+
+# 主动取消运行中的工作流及未完成步骤
+curl -s -X POST "http://127.0.0.1:8080/v1/workflows/<WorkflowID>/cancel"
+
+# 查询指定 Worker 实例在线状态与最近心跳时间
+curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
 ```
 
 相关演示源码见 [cmd/app/main.go](cmd/app/main.go)、[cmd/demo/pull-worker/main.go](cmd/demo/pull-worker/main.go) 和 [cmd/demo/async-client/main.go](cmd/demo/async-client/main.go)。
@@ -80,12 +86,12 @@ curl -s "http://127.0.0.1:8080/v1/workflows/<WorkflowID>/detail"
 
 | 维度 | 模式 A：统一 HTTP 入口（`cmd/app` + `business/app.Builder`） | 模式 B：进程内嵌入 Go API（`workflow.Service`） |
 | --- | --- | --- |
-| 适用场景 | 跨语言调用方、多业务共用统一调度网关、前端查询实时 DAG | Go 业务服务需要动态拼装 DAG 或主动取消工作流 |
+| 适用场景 | 跨语言调用方、多业务共用统一调度网关、前端查询实时 DAG 与运维观测 | Go 业务服务需要按请求动态拼装 DAG 或进程内直接调用 |
 | 提交方式 | `POST /v1/submit`（JSON + Base64 Protobuf） | `wf.Create(ctx, workflow.CreateRequest{...})` |
 | 查询状态与结果 | `GET /v1/workflows/{id}` | `wf.Get` / `wf.GetResult` |
 | 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail` | `wf.Detail(ctx, id)` 返回每个步骤状态、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）与状态变更时间 |
-| 主动取消工作流 | 不直接暴露（可按需自行扩展路由） | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤 |
-| Worker 在线观测 | — | `sched.GetWorkerStatus(ctx, instanceID)` |
+| 主动取消工作流 | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤 | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤 |
+| Worker 在线观测 | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态 | `sched.GetWorkerStatus(ctx, instanceID)` |
 
 ---
 
@@ -555,7 +561,58 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
   - 可用两趟遍历直接生成前端图库（React Flow / Dagre / Cytoscape / ECharts 等）所需的节点与有向边：每个 `step` 作为节点（`id = step.name`，按 `step.status` 着色、按 `step.join_policy` 标注汇聚规则、按 `step.message` 展示失败/取消原因）；对每个 `dep ∈ step.depends_on` 生成一条有向边 `dep -> step.name`。
   - `404 Not Found` 表示工作流 ID 不存在或已超过保留期被清理；`500` 表示数据库查询异常（错误细节仅记录在服务端日志，不向响应体泄露）。
 
-### 5.3 通过进程内 Go API 查询步骤级实时进展与取消工作流
+### 5.3 通过 HTTP 主动取消工作流
+
+接口：`POST /v1/workflows/{id}/cancel`（无需请求体，响应自带 `Cache-Control: no-store`，可向共享同一 PostgreSQL 的任意后端发起调用）。底层直接调用 `workflow.Service.Cancel`，在单条 SQL 事务内原子将运行中的工作流及全部未完成步骤置为 `CANCELLED`；正在执行中的 Worker 会在下一次 `Heartbeat` 收到取消指令并中止 `ctx`。
+
+- **成功取消运行中工作流（HTTP 200）**：
+  ```json
+  {
+    "workflow_id": "a1b2c3d4e5f6...",
+    "cancelled": true
+  }
+  ```
+- **工作流已处于终态（`SUCCEEDED` / `FAILED` / `CANCELLED`），幂等无状态变更（HTTP 200）**：
+  ```json
+  {
+    "workflow_id": "a1b2c3d4e5f6...",
+    "cancelled": false
+  }
+  ```
+- **其他状态码**：`404 Not Found` 表示工作流 ID 不存在或已超过保留期被清理；`405 Method Not Allowed` 表示请求方法不是 `POST`；`500` 表示数据库操作异常（错误细节仅记录在服务端日志）。
+
+### 5.4 通过 HTTP 观测 Worker 在线状态
+
+接口：`GET /v1/workers/{instance_id}`（响应自带 `Cache-Control: no-store`，可向共享同一 PostgreSQL 的任意后端查询；自建组装 `app.HTTPServer` 时需通过 `WorkerStatus: sched` 注入后启用，`cmd/app` 默认启用）。底层直接调用 `sched.GetWorkerStatus`，实时查询 `worker_session` 表中该实例最近一次被接受的 `Heartbeat` 时间与 20 秒活性判定。
+
+- **在线 Worker（HTTP 200）**：
+  ```json
+  {
+    "instance_id": "worker-host-1796594400000000-a1b2c3d4",
+    "online": true,
+    "last_heartbeat_at": "2026-12-07T06:05:00.123456Z"
+  }
+  ```
+- **曾上报心跳但已失联（距上次心跳满 20 秒且尚未超过 24 小时清理期，HTTP 200）**：
+  ```json
+  {
+    "instance_id": "worker-host-1796594400000000-a1b2c3d4",
+    "online": false,
+    "last_heartbeat_at": "2026-12-07T06:04:00.123456Z"
+  }
+  ```
+- **未知实例、仅做过空拉或离线超 24 小时已被清理（HTTP 200）**：
+  ```json
+  {
+    "instance_id": "unknown-worker",
+    "online": false
+  }
+  ```
+- **字段与状态码约定**：
+  - `last_heartbeat_at` 统一以 UTC RFC3339 时间戳序列化；未知或已清理实例省略该字段，调用方可根据该字段是否存在区分「从未上报/已清理」与「曾上报但已失联」。
+  - `405 Method Not Allowed` 表示请求方法不是 `GET`/`HEAD`；`500` 表示数据库查询异常（错误细节仅记录在服务端日志）。
+
+### 5.5 通过进程内 Go API 查询步骤级实时进展与取消工作流
 
 `workflow.Service` 提供以下接口（见 [workflow/service.go](workflow/service.go)）：
 - `Get(ctx, id)`：返回工作流摘要（状态、`DeadlineAt`、`ErrorMessage`）。
@@ -812,7 +869,7 @@ export WORKFLOW_RETENTION='168h'
 
 > **安全边界提示**：
 > - **Worker gRPC**：受 `WORKER_GRPC_CLIENT_CA` 信任的任意客户端证书均可领取任意类型的就绪步骤，请使用**专用 Worker CA**，不要与泛用企业根 CA 混用。
-> - **业务 HTTP**：`POST /v1/submit`、`GET /v1/workflows/{id}` 和 `GET /v1/workflows/{id}/detail` 面向可信调用方；跨信任边界暴露时，应在网关层增加身份认证、租户隔离和工作流归属校验。
+> - **业务 HTTP**：`POST /v1/submit`、`GET /v1/workflows/{id}`、`GET /v1/workflows/{id}/detail`、`POST /v1/workflows/{id}/cancel` 和 `GET /v1/workers/{instance_id}` 面向可信调用方；跨信任边界暴露时，应在网关层增加身份认证、租户隔离和工作流归属校验（尤其需保护 `POST /v1/workflows/{id}/cancel` 写操作与运维观测接口）。
 
 #### 3. 高可用、扩缩容与优雅停机
 

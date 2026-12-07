@@ -72,9 +72,9 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 		host:       host,
 		instanceID: initialID,
 		active:     make(map[string]*execution),
-		probe:      make(chan struct{}, 1),
+		handlers:   make([]handlerState, len(handlers)),
+		wake:       make(chan struct{}),
 	}
-	r.probe <- struct{}{}
 	ctx, stop := context.WithCancel(ctx)
 	stopped := make(chan error)
 	go func() { stopped <- r.heartbeat(ctx) }()
@@ -91,14 +91,21 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 	return err
 }
 
+type handlerState struct {
+	empty         bool
+	probing       bool
+	cooldownUntil time.Time
+}
+
 type runner struct {
 	client     pb.WorkerSchedulerClient
 	host       string
-	probe      chan struct{}
-	next       int // guarded by probe token
 	mu         sync.Mutex
 	instanceID string                // guarded by mu; rotated on local lease expiry
 	active     map[string]*execution // guarded by mu; executions for current instanceID
+	next       int                   // guarded by mu; round-robin cursor across handlers
+	handlers   []handlerState        // guarded by mu; per-handler empty/probe/cooldown state
+	wake       chan struct{}         // guarded by mu; closed and replaced to broadcast wakeups
 }
 
 type execution struct {
@@ -115,52 +122,103 @@ func (r *runner) currentInstanceID() string {
 }
 
 // A slot stays with the same goroutine through Pull, Execute and result receipt.
-// Idle slots share one probe token so empty polling stays O(handlers) rather than O(slots*handlers).
+// Hot handlers are pulled concurrently across free slots, while each empty
+// handler cools down independently with a single probe token so idle polling
+// stays O(handlers) without starving busy handlers.
 func (r *runner) pull(ctx context.Context, handlers []Handler) error {
 	for ctx.Err() == nil {
-		select {
-		case <-r.probe:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		task, handler, instID, start, err := r.probeOnce(ctx, handlers)
-		if err != nil {
-			r.probe <- struct{}{}
-			return err
-		}
-		if task == nil {
-			pause(ctx, emptyPollInterval)
-			r.probe <- struct{}{}
+		idx, probed, wait, wake := r.acquireHandler(time.Now())
+		if idx < 0 {
+			waitOrWake(ctx, wait, wake)
 			continue
 		}
-		r.probe <- struct{}{}
-		if err := r.execute(ctx, handler, task, instID, start); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-func (r *runner) probeOnce(ctx context.Context, handlers []Handler) (*pb.AssignedTask, Handler, string, time.Time, error) {
-	for range handlers {
-		if err := ctx.Err(); err != nil {
-			return nil, Handler{}, "", time.Time{}, err
-		}
-		h := handlers[r.next]
-		r.next = (r.next + 1) % len(handlers)
+		h := handlers[idx]
 		instID := r.currentInstanceID()
 		start := time.Now()
 		call, cancel := context.WithTimeout(ctx, lossTimeout)
 		reply, err := r.client.PullTask(call, &pb.PullTaskRequest{InstanceId: instID, TaskType: h.TaskType, TaskVersion: h.TaskVersion})
 		cancel()
 		if err != nil && !transient(err) {
-			return nil, Handler{}, "", time.Time{}, fmt.Errorf("pull %s: %w", h.TaskType, err)
+			r.recordPullResult(idx, probed, false)
+			return fmt.Errorf("pull %s: %w", h.TaskType, err)
 		}
-		if err == nil && reply.GetTask() != nil {
-			return reply.GetTask(), h, instID, start, nil
+		task := reply.GetTask()
+		if err != nil || task == nil {
+			r.recordPullResult(idx, probed, false)
+			continue
+		}
+		r.recordPullResult(idx, probed, true)
+		if err := r.execute(ctx, h, task, instID, start); err != nil {
+			return err
 		}
 	}
-	return nil, Handler{}, "", time.Time{}, nil
+	return ctx.Err()
+}
+
+func (r *runner) acquireHandler(now time.Time) (int, bool, time.Duration, <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := len(r.handlers)
+	var minWait time.Duration
+	for off := range n {
+		i := (r.next + off) % n
+		st := &r.handlers[i]
+		if !st.empty {
+			r.next = (i + 1) % n
+			return i, false, 0, nil
+		}
+		if st.probing {
+			if minWait == 0 || emptyPollInterval < minWait {
+				minWait = emptyPollInterval
+			}
+			continue
+		}
+		if wait := st.cooldownUntil.Sub(now); wait > 0 {
+			if minWait == 0 || wait < minWait {
+				minWait = wait
+			}
+			continue
+		}
+		st.probing = true
+		r.next = (i + 1) % n
+		return i, true, 0, nil
+	}
+	if minWait <= 0 {
+		minWait = emptyPollInterval
+	}
+	return -1, false, minWait, r.wake
+}
+
+func (r *runner) recordPullResult(idx int, probed, found bool) {
+	r.mu.Lock()
+	st := &r.handlers[idx]
+	if probed {
+		st.probing = false
+	}
+	if found {
+		wasEmpty := st.empty
+		st.empty = false
+		st.cooldownUntil = time.Time{}
+		if wasEmpty {
+			close(r.wake)
+			r.wake = make(chan struct{})
+		}
+		r.mu.Unlock()
+		return
+	}
+	st.empty = true
+	st.cooldownUntil = time.Now().Add(emptyPollInterval)
+	r.mu.Unlock()
+}
+
+func waitOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-wake:
+	case <-ctx.Done():
+	}
 }
 
 const (
