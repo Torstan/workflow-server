@@ -19,9 +19,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	"workflowmvp/examples/order"
-	workerpb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/worker"
+	"workflow-server/examples/order"
+	workerpb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/worker"
 )
 
 const (

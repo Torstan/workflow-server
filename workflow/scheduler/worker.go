@@ -11,8 +11,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/scheduler/internal/store"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/scheduler/internal/store"
 )
 
 type workerService struct {

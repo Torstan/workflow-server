@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"time"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 const (

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/worker"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/worker"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"

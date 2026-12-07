@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	workerpb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/internal/model"
+	workerpb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/internal/model"
 )
 
 var (

@@ -1,4 +1,4 @@
-module workflowmvp
+module workflow-server
 
 go 1.23
 

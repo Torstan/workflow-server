@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"workflowmvp/workflow/internal/model"
+	"workflow-server/workflow/internal/model"
 )
 
 // ErrInvalidWorkflow marks caller-provided workflow definition or DAG errors.

@@ -9,8 +9,8 @@ import (
 
 	"google.golang.org/protobuf/types/known/anypb"
 
-	workerpb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/worker"
+	workerpb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/worker"
 )
 
 // PipelineHandlers returns worker handlers covering all 6 steps of BuildDynamicOrderDAG.

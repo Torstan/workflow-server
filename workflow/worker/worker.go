@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	pb "workflowmvp/gen/workflow/worker"
+	pb "workflow-server/gen/workflow/worker"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"

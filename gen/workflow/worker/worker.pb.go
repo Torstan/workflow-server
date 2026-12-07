@@ -564,7 +564,7 @@ const file_workflow_worker_worker_proto_rawDesc = "" +
 	"\x0fWorkerScheduler\x12O\n" +
 	"\bPullTask\x12 .workflow.worker.PullTaskRequest\x1a!.workflow.worker.PullTaskResponse\x12R\n" +
 	"\tHeartbeat\x12!.workflow.worker.HeartbeatRequest\x1a\".workflow.worker.HeartbeatResponse\x12H\n" +
-	"\fReportResult\x12 .workflow.worker.CompleteRequest\x1a\x16.google.protobuf.EmptyB(Z&workflowmvp/gen/workflow/worker;workerb\x06proto3"
+	"\fReportResult\x12 .workflow.worker.CompleteRequest\x1a\x16.google.protobuf.EmptyB,Z*workflow-server/gen/workflow/worker;workerb\x06proto3"
 
 var (
 	file_workflow_worker_worker_proto_rawDescOnce sync.Once

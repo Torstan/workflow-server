@@ -17,7 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 // QueryResponse mirrors the JSON payload returned by GET /v1/workflows/{id}.

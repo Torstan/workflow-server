@@ -91,14 +91,14 @@ curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
 
 PostgreSQL 仅由调度服务进程（如 `cmd/app`）直接访问；外部业务调用方与 Worker 进程均通过调度服务网络接口通信，不持有 `DATABASE_URL`（[D031](DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit)）。
 
-| 维度                 | 业务调用方（推荐：统一 HTTP REST 接口）                                       | 自建/定制调度服务端进程（进程内组装 `workflow.Service`）                                                   |
-| -------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| 适用场景             | 跨语言业务服务、按请求动态编排 DAG、前端查询实时 DAG 与运维观测（零 DB 依赖） | 需要自行组装调度服务进程（与 `cmd/app` 同级，内置 `Scheduler.Run` 与 Worker gRPC 服务）                  |
-| 创建工作流           | `POST /v1/workflows`（JSON 动态 DAG 定义 + Base64 载荷）                    | `wf.Create(ctx, workflow.CreateRequest{...})`                                                              |
-| 查询状态与结果       | `GET /v1/workflows/{id}`                                                    | `wf.Get` / `wf.GetResult`                                                                                |
+| 维度                 | 业务调用方（推荐：统一 HTTP REST 接口）                                       | 自建/定制调度服务端进程（进程内组装 `workflow.Service`）                                                                                                             |
+| -------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 适用场景             | 跨语言业务服务、按请求动态编排 DAG、前端查询实时 DAG 与运维观测（零 DB 依赖） | 需要自行组装调度服务进程（与 `cmd/app` 同级，内置 `Scheduler.Run` 与 Worker gRPC 服务）                                                                            |
+| 创建工作流           | `POST /v1/workflows`（JSON 动态 DAG 定义 + Base64 载荷）                    | `wf.Create(ctx, workflow.CreateRequest{...})`                                                                                                                        |
+| 查询状态与结果       | `GET /v1/workflows/{id}`                                                    | `wf.Get` / `wf.GetResult`                                                                                                                                          |
 | 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail`                                             | `wf.Detail(ctx, id)` 返回每个步骤状态、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）、步骤输出（`result`）与本地微秒级状态变更时间（`state_changed_at`） |
-| 主动取消工作流       | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤                 | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤                                                            |
-| Worker 在线观测      | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态                  | `sched.GetWorkerStatus(ctx, instanceID)`                                                                   |
+| 主动取消工作流       | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤                 | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤                                                                                                                      |
+| Worker 在线观测      | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态                  | `sched.GetWorkerStatus(ctx, instanceID)`                                                                                                                             |
 
 ---
 
@@ -170,7 +170,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 type OrderRequest struct {
@@ -535,7 +535,7 @@ import (
 	"os"
 	"time"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflowID string, cancelNow bool, out io.Writer) error {
@@ -606,9 +606,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"workflowmvp/examples/order"
-	workerpb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/worker"
+	"workflow-server/examples/order"
+	workerpb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/worker"
 )
 
 func main() {

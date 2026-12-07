@@ -8,9 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	workerpb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/tests/pgtest"
-	"workflowmvp/workflow/internal/model"
+	workerpb "workflow-server/gen/workflow/worker"
+	"workflow-server/tests/pgtest"
+	"workflow-server/workflow/internal/model"
 )
 
 func TestPruneExpiredSessionsAndCompletedWorkflows(t *testing.T) {

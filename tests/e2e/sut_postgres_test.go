@@ -12,10 +12,10 @@ import (
 
 	"google.golang.org/grpc"
 
-	"workflowmvp/business/app"
-	"workflowmvp/tests/pgtest"
-	"workflowmvp/workflow"
-	"workflowmvp/workflow/scheduler"
+	"workflow-server/business/app"
+	"workflow-server/tests/pgtest"
+	"workflow-server/workflow"
+	"workflow-server/workflow/scheduler"
 )
 
 type localInstance struct {

@@ -14,9 +14,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow"
-	"workflowmvp/workflow/worker"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow"
+	"workflow-server/workflow/worker"
 )
 
 // TestE2EPerfThroughputAndDispatchLatency measures throughput and scheduler-side handoff

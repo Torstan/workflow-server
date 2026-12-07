@@ -20,10 +20,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"workflowmvp/business/app"
-	"workflowmvp/cmd/internal/workertls"
-	"workflowmvp/workflow"
-	"workflowmvp/workflow/scheduler"
+	"workflow-server/business/app"
+	"workflow-server/cmd/internal/workertls"
+	"workflow-server/workflow"
+	"workflow-server/workflow/scheduler"
 )
 
 const (

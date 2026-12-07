@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 type stubWorkflowService struct {

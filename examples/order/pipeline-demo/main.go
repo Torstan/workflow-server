@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"workflowmvp/examples/order"
+	"workflow-server/examples/order"
 )
 
 func main() {

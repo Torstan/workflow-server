@@ -1,6 +1,6 @@
 package workflow
 
-import "workflowmvp/workflow/internal/model"
+import "workflow-server/workflow/internal/model"
 
 // These types describe workflow definitions and results at the public API.
 // Aliases preserve type identity at the scheduler boundary.

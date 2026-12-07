@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 // OrderRequest is the JSON input carried through the dynamic order pipeline DAG.

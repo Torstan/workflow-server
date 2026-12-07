@@ -9,9 +9,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow"
-	"workflowmvp/workflow/worker"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow"
+	"workflow-server/workflow/worker"
 )
 
 func startWorker(t *testing.T, grpcAddr string, slots int, handlers ...worker.Handler) func() {

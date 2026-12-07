@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"workflowmvp/workflow/scheduler"
+	"workflow-server/workflow/scheduler"
 )
 
 // ErrWorkflowNotFound is returned by Get, GetResult, Detail, and Cancel for an unknown workflow ID.

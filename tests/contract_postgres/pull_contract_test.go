@@ -15,9 +15,9 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow"
-	"workflowmvp/workflow/worker"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow"
+	"workflow-server/workflow/worker"
 )
 
 func pull(t *testing.T, ctx context.Context, endpoint workerEndpoint, owner, typ string) *pb.AssignedTask {

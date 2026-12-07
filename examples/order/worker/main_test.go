@@ -10,8 +10,8 @@ import (
 
 	"google.golang.org/protobuf/types/known/anypb"
 
-	workerpb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/worker"
+	workerpb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/worker"
 )
 
 func TestWithSummaryLog(t *testing.T) {

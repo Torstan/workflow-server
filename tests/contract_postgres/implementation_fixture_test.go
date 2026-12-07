@@ -17,10 +17,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/tests/pgtest"
-	"workflowmvp/workflow"
-	"workflowmvp/workflow/scheduler"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/tests/pgtest"
+	"workflow-server/workflow"
+	"workflow-server/workflow/scheduler"
 )
 
 var (

@@ -12,8 +12,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow/internal/model"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow/internal/model"
 )
 
 func TestCreateRejectsInvalidCommandsBeforeStore(t *testing.T) {

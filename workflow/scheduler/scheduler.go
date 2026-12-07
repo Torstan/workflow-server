@@ -14,8 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"workflowmvp/workflow/internal/model"
-	"workflowmvp/workflow/scheduler/internal/store"
+	"workflow-server/workflow/internal/model"
+	"workflow-server/workflow/scheduler/internal/store"
 )
 
 type TaskDefinition = model.TaskDefinition

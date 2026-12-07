@@ -4,10 +4,10 @@ PROTOC ?= protoc
 
 proto:
 	$(PROTOC) \
-	  --go_out=. --go_opt=module=workflowmvp \
+	  --go_out=. --go_opt=module=workflow-server \
 	  -I proto \
 	  proto/workflow/worker/worker.proto
-	$(PROTOC) --go-grpc_out=. --go-grpc_opt=module=workflowmvp \
+	$(PROTOC) --go-grpc_out=. --go-grpc_opt=module=workflow-server \
 	  -I proto proto/workflow/worker/worker.proto
 
 test: SHELL := /bin/bash

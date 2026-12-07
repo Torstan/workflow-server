@@ -11,7 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 func TestCreateWorkflowWithConvergingDependencies(t *testing.T) {

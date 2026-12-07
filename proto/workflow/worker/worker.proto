@@ -1,6 +1,6 @@
 syntax = "proto3";
 package workflow.worker;
-option go_package = "workflowmvp/gen/workflow/worker;worker";
+option go_package = "workflow-server/gen/workflow/worker;worker";
 
 import "google/protobuf/any.proto";
 import "google/protobuf/empty.proto";

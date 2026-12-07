@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"workflowmvp/workflow"
+	"workflow-server/workflow"
 )
 
 func TestPullOrderingAndQuotaSkip(t *testing.T) {

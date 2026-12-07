@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	pb "workflowmvp/gen/workflow/worker"
-	"workflowmvp/workflow"
+	pb "workflow-server/gen/workflow/worker"
+	"workflow-server/workflow"
 )
 
 var pbtTaskTypes = []struct {

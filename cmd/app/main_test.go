@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"workflowmvp/cmd/internal/workertls"
+	"workflow-server/cmd/internal/workertls"
 )
 
 func TestWorkerListenerAndRetentionValidation(t *testing.T) {
