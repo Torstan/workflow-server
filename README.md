@@ -1,6 +1,6 @@
 # Go Workflow V12
 
-这是一个 Go 和 PostgreSQL 工作流引擎。业务方提交 DAG 后取得工作流 ID，随后可以按 ID 查询状态与终态结果或取消工作流。Scheduler 推进 DAG，自有 worker 通过 gRPC 领取步骤、上报心跳和最终结果。[架构图](architecture.html) · [Pull 决策](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤) · [移除回调决策 D024](DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果)
+这是一个 Go 和 PostgreSQL 工作流引擎。业务方提交 DAG 后取得工作流 ID，随后可以按 ID 查询状态与终态结果或取消工作流。Scheduler 推进 DAG，自有 worker 通过 gRPC 领取步骤、上报心跳和最终结果。[业务接入指南](INTEGRATION.md) · [架构图](architecture.html) · [Pull 决策](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤) · [移除回调决策 D024](DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果)
 
 ## 运行后端
 
@@ -63,7 +63,7 @@ curl -i http://127.0.0.1:8080/v1/submit \
 curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"
 ```
 
-查询返回 HTTP 200 和 JSON `workflow_id`、`status`，处理中只返回这两个字段。`SUCCEEDED`、`FAILED` 或 `CANCELLED` 表示可以停止轮询。成功或失败时若有输出，`result` 包含 `type_url` 和 Base64 编码的 `payload`。工作流到期可同时返回 fallback 和 `error_message`。取消时可返回原因。未知 ID 返回 404，存储异常返回 500。工作流详情和取消通过进程内 Go API 访问。[查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果) · [workflow.Service](workflow/service.go)
+查询返回 HTTP 200 和 JSON `workflow_id`、`status`，处理中只返回这两个字段。`SUCCEEDED`、`FAILED` 或 `CANCELLED` 表示可以停止轮询。成功或失败时若有输出，`result` 包含 `type_url` 和 Base64 编码的 `payload`。工作流到期可同时返回 fallback 和 `error_message`。取消时可返回原因。未知 ID 返回 404，存储异常返回 500。若需查询步骤级实时状态与完整 DAG 依赖边（`depends_on`、`join_policy`），可调用 `GET /v1/workflows/{id}/detail`（同样携带 `Cache-Control: no-store`，未知 ID 返回 404，存储异常返回 500）。主动取消通过进程内 Go API 访问。[查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果) · [workflow.Service](workflow/service.go)
 
 业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。`POST /v1/submit` 限制请求体上限为 4 MiB（超限返回 413），参数或载荷校验失败返回 400，底层存储故障返回通用 500。
 

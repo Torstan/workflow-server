@@ -173,11 +173,11 @@
         <text class="edge-label" x="439" y="486">处理期限、回收执行与清理</text>
         <text class="edge-label mono" x="443" y="79">POST /v1/submit</text>
         <text class="edge-label mono" x="443" y="98">202 + WorkflowID</text>
-        <text class="edge-label mono query-label" x="662" y="79">GET /v1/workflows/{id}</text>
-        <text class="edge-label query-label" x="662" y="98">200 + 状态及可选结果</text>
+        <text class="edge-label mono query-label" x="662" y="79">GET /v1/workflows/{id}[/detail]</text>
+        <text class="edge-label query-label" x="662" y="98">200 + 状态/结果或 DAG 步骤详情</text>
         <text class="edge-label mono" x="543" y="194">Submit</text>
         <text class="edge-label mono" x="543" y="277">Create</text>
-        <text class="edge-label mono query-label" x="681" y="277" text-anchor="end">GetResult</text>
+        <text class="edge-label mono query-label" x="697" y="277">GetResult / Detail</text>
         <text class="edge-label" x="543" y="357">创建、查询、取消</text>
         <text class="edge-label" x="710" y="415" text-anchor="middle">工作流读写</text>
         <text class="edge-label" x="969" y="536">读写调度状态</text>
@@ -243,7 +243,7 @@
 
 <section id="submission" tabindex="-1">
   <h2>提交工作流并按 ID 查询</h2>
-  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型和 Base64 编码的 protobuf 业务消息。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>，随后通过 <code>GET /v1/workflows/{id}</code> 查询持久化状态与结果。</p>
+  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型和 Base64 编码的 protobuf 业务消息。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>，随后可通过 <code>GET /v1/workflows/{id}</code> 查询持久化状态与结果，或通过 <code>GET /v1/workflows/{id}/detail</code> 查询包含步骤状态、前置依赖边（<code>depends_on</code>）与汇聚策略（<code>join_policy</code>）的完整 DAG 快照。</p>
   <figure>
     <div class="stage" tabindex="0" aria-label="工作流创建路径，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 172" role="img" aria-labelledby="submit-title" xmlns="http://www.w3.org/2000/svg">
@@ -385,7 +385,7 @@
         <tr><td><code>workflow</code></td><td>输入、终态、结果、fallback、总期限和工作流并发计数；开启 <code>WorkflowRetention</code> 后按 <code>completed_at</code> 定期级联清理（<code>cmd/app</code> 默认 7 天，超期后查询返回 404）。</td></tr>
         <tr><td><code>task</code></td><td>业务定义、汇聚策略（<code>join_policy</code>）、当前状态与 Unix 微秒、当前执行 ID、领取者、首报截止、已确认尝试数与结果。</td></tr>
         <tr><td><code>worker_session</code></td><td>每个活跃进程一行，由 <code>Heartbeat</code> 唯一写入最后一次有效心跳接收时间；离线超过 24 小时且无 <code>RUNNING</code> 任务后由维护循环清理。</td></tr>
-        <tr><td><code>task_dependency</code></td><td>工作流内部的依赖边，供调度推进读取。</td></tr>
+        <tr><td><code>task_dependency</code></td><td>工作流内部的依赖边，供调度推进与详情 DAG 查询读取。</td></tr>
       </tbody>
     </table>
   </div>
@@ -420,7 +420,7 @@
 <section id="sources" tabindex="-1">
   <h2>源码、契约与运行边界</h2>
   <ul class="source-list">
-    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code> 和三个 worker gRPC 方法，不维护进程内主动回调队列。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供详情与取消。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">D014</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">移除回调决策 D024</a></li>
+    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code>、<code>GET /v1/workflows/{id}/detail</code> 和三个 worker gRPC 方法，不维护进程内主动回调队列。业务 HTTP 面向可信调用方。进程内 Workflow API 还提供取消能力。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">D014</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">移除回调决策 D024</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006，近期包与类型收敛见 D019。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="DECISIONS.md#d019-收敛历史残留包死字段与跨层重复类型">收敛决策 D019</a> · <a href="README.md">工作流运行与配置</a></li>
     <li>仓库通过真实 PostgreSQL 双实例契约测试与随机状态机属性测试验证调度与协议行为。 <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/stateful_pbt_test.go">状态机属性测试</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
     <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/submit</code> 向 A 提交，随后关闭 A 的 HTTP 入口。用例通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对结果字节。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/contract_postgres/workflow_query_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>

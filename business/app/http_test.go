@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"workflowmvp/workflow"
 )
@@ -20,6 +21,7 @@ type stubWorkflowService struct {
 	workflow.Service
 	create    func(context.Context, workflow.CreateRequest) (string, error)
 	getResult func(context.Context, string) (workflow.Result, error)
+	detail    func(context.Context, string) (workflow.Detail, error)
 }
 
 func (s stubWorkflowService) Create(ctx context.Context, req workflow.CreateRequest) (string, error) {
@@ -28,6 +30,10 @@ func (s stubWorkflowService) Create(ctx context.Context, req workflow.CreateRequ
 
 func (s stubWorkflowService) GetResult(ctx context.Context, id string) (workflow.Result, error) {
 	return s.getResult(ctx, id)
+}
+
+func (s stubWorkflowService) Detail(ctx context.Context, id string) (workflow.Detail, error) {
+	return s.detail(ctx, id)
 }
 
 type stubBuilder struct{}
@@ -127,4 +133,120 @@ func TestHTTPGetWorkflowMapsStatusesAndErrors(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestHTTPGetWorkflowDetailMapsDAGAndErrors(t *testing.T) {
+	deadline := time.Date(2026, 12, 7, 6, 5, 0, 0, time.UTC)
+
+	t.Run("returns_dag_steps_with_non_null_depends_on_and_no_store", func(t *testing.T) {
+		handler := (&HTTPServer{App: New(stubWorkflowService{
+			detail: func(_ context.Context, id string) (workflow.Detail, error) {
+				if id != "wf-dag" {
+					t.Fatalf("Detail id = %q, want wf-dag", id)
+				}
+				return workflow.Detail{
+					Info: workflow.Info{
+						ID:         id,
+						Type:       "order.process",
+						Version:    2,
+						Status:     workflow.Running,
+						DeadlineAt: deadline,
+					},
+					Steps: []workflow.Step{
+						{
+							Name:                    "fetch",
+							Status:                  workflow.Succeeded,
+							JoinPolicy:              workflow.JoinPolicyAllSucceeded,
+							StateChangedAtUnixMicro: 1796594401200000,
+						},
+						{
+							Name:                    "join",
+							Status:                  workflow.Blocked,
+							Message:                 "waiting for branch_a",
+							DependsOn:               []string{"branch_a", "branch_b"},
+							JoinPolicy:              workflow.JoinPolicyAllSettled,
+							StateChangedAtUnixMicro: 1796594402800000,
+						},
+					},
+				}, nil
+			},
+		})}).Handler()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/workflows/wf-dag/detail", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET detail returned HTTP %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+		var got struct {
+			WorkflowID   string          `json:"workflow_id"`
+			Type         string          `json:"type"`
+			Version      int             `json:"version"`
+			Status       workflow.Status `json:"status"`
+			DeadlineAt   time.Time       `json:"deadline_at"`
+			ErrorMessage string          `json:"error_message"`
+			Steps        []struct {
+				Name                    string              `json:"name"`
+				Status                  workflow.Status     `json:"status"`
+				Message                 string              `json:"message"`
+				DependsOn               []string            `json:"depends_on"`
+				JoinPolicy              workflow.JoinPolicy `json:"join_policy"`
+				StateChangedAtUnixMicro int64               `json:"state_changed_at_unix_micro"`
+			} `json:"steps"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode detail response: %v (%s)", err, rec.Body.String())
+		}
+		if got.WorkflowID != "wf-dag" || got.Type != "order.process" || got.Version != 2 || got.Status != workflow.Running || !got.DeadlineAt.Equal(deadline) {
+			t.Fatalf("decoded detail header = %+v", got)
+		}
+		if len(got.Steps) != 2 {
+			t.Fatalf("len(steps) = %d, want 2", len(got.Steps))
+		}
+		if got.Steps[0].Name != "fetch" || got.Steps[0].DependsOn == nil || len(got.Steps[0].DependsOn) != 0 || got.Steps[0].JoinPolicy != workflow.JoinPolicyAllSucceeded {
+			t.Fatalf("root step = %+v, want non-nil empty depends_on and ALL_SUCCEEDED", got.Steps[0])
+		}
+		if !strings.Contains(rec.Body.String(), `"depends_on":[]`) {
+			t.Fatalf("root step depends_on should marshal as []: %s", rec.Body.String())
+		}
+		if got.Steps[1].Name != "join" || got.Steps[1].JoinPolicy != workflow.JoinPolicyAllSettled || got.Steps[1].Message != "waiting for branch_a" ||
+			len(got.Steps[1].DependsOn) != 2 || got.Steps[1].DependsOn[0] != "branch_a" || got.Steps[1].DependsOn[1] != "branch_b" ||
+			got.Steps[1].StateChangedAtUnixMicro != 1796594402800000 {
+			t.Fatalf("join step = %+v", got.Steps[1])
+		}
+	})
+
+	t.Run("maps_not_found_and_hides_storage_errors", func(t *testing.T) {
+		var logs bytes.Buffer
+		handler := (&HTTPServer{
+			App: New(stubWorkflowService{
+				detail: func(_ context.Context, id string) (workflow.Detail, error) {
+					if id == "missing" {
+						return workflow.Detail{}, workflow.ErrWorkflowNotFound
+					}
+					return workflow.Detail{}, errors.New("pgx: connection reset")
+				},
+			}),
+			Log: slog.New(slog.NewTextHandler(&logs, nil)),
+		}).Handler()
+
+		rec404 := httptest.NewRecorder()
+		handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/v1/workflows/missing/detail", nil))
+		if rec404.Code != http.StatusNotFound {
+			t.Fatalf("missing detail returned HTTP %d, want 404: %s", rec404.Code, rec404.Body.String())
+		}
+
+		rec500 := httptest.NewRecorder()
+		handler.ServeHTTP(rec500, httptest.NewRequest(http.MethodGet, "/v1/workflows/broken/detail", nil))
+		if rec500.Code != http.StatusInternalServerError {
+			t.Fatalf("storage error detail returned HTTP %d, want 500: %s", rec500.Code, rec500.Body.String())
+		}
+		if strings.Contains(rec500.Body.String(), "pgx") || strings.Contains(rec500.Body.String(), "connection reset") {
+			t.Fatalf("HTTP 500 leaked internal error: %q", rec500.Body.String())
+		}
+		if !strings.Contains(logs.String(), "connection reset") {
+			t.Fatalf("expected storage error to be logged, got %q", logs.String())
+		}
+	})
 }

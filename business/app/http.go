@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"workflowmvp/workflow"
 )
@@ -41,6 +42,25 @@ type httpWorkflowResult struct {
 type httpResult struct {
 	TypeURL string `json:"type_url"`
 	Payload string `json:"payload"`
+}
+
+type httpWorkflowDetail struct {
+	WorkflowID   string             `json:"workflow_id"`
+	Type         string             `json:"type"`
+	Version      int                `json:"version"`
+	Status       workflow.Status    `json:"status"`
+	DeadlineAt   time.Time          `json:"deadline_at"`
+	ErrorMessage string             `json:"error_message,omitempty"`
+	Steps        []httpWorkflowStep `json:"steps"`
+}
+
+type httpWorkflowStep struct {
+	Name                    string              `json:"name"`
+	Status                  workflow.Status     `json:"status"`
+	Message                 string              `json:"message,omitempty"`
+	DependsOn               []string            `json:"depends_on"`
+	JoinPolicy              workflow.JoinPolicy `json:"join_policy"`
+	StateChangedAtUnixMicro int64               `json:"state_changed_at_unix_micro"`
 }
 
 func (s *HTTPServer) Handler() http.Handler {
@@ -91,6 +111,7 @@ func (s *HTTPServer) Handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(a)
 	})
 	m.HandleFunc("GET /v1/workflows/{id}", s.getWorkflow)
+	m.HandleFunc("GET /v1/workflows/{id}/detail", s.getWorkflowDetail)
 	return m
 }
 
@@ -116,6 +137,48 @@ func (s *HTTPServer) getWorkflow(w http.ResponseWriter, r *http.Request) {
 		out.ErrorMessage = res.ErrorMessage
 	case workflow.Cancelled:
 		out.ErrorMessage = res.ErrorMessage
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *HTTPServer) getWorkflowDetail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id := r.PathValue("id")
+	detail, err := s.App.Workflow.Detail(r.Context(), id)
+	if errors.Is(err, workflow.ErrWorkflowNotFound) {
+		http.Error(w, "workflow not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		s.logger().ErrorContext(r.Context(), "get workflow detail", "workflow_id", id, "err", err)
+		http.Error(w, "workflow detail query failed", http.StatusInternalServerError)
+		return
+	}
+
+	steps := make([]httpWorkflowStep, len(detail.Steps))
+	for i, step := range detail.Steps {
+		deps := step.DependsOn
+		if deps == nil {
+			deps = []string{}
+		}
+		steps[i] = httpWorkflowStep{
+			Name:                    step.Name,
+			Status:                  step.Status,
+			Message:                 step.Message,
+			DependsOn:               deps,
+			JoinPolicy:              step.JoinPolicy,
+			StateChangedAtUnixMicro: step.StateChangedAtUnixMicro,
+		}
+	}
+	out := httpWorkflowDetail{
+		WorkflowID:   detail.Info.ID,
+		Type:         detail.Info.Type,
+		Version:      detail.Info.Version,
+		Status:       detail.Info.Status,
+		DeadlineAt:   detail.Info.DeadlineAt,
+		ErrorMessage: detail.Info.ErrorMessage,
+		Steps:        steps,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)

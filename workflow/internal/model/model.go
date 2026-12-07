@@ -47,9 +47,11 @@ type TaskDefinition struct {
 }
 
 type Step struct {
-	Name    string
-	Status  Status
-	Message string
+	Name       string
+	Status     Status
+	Message    string
+	DependsOn  []string
+	JoinPolicy JoinPolicy
 	// StateChangedAtUnixMicro is when the step last entered its current status.
 	StateChangedAtUnixMicro int64
 }

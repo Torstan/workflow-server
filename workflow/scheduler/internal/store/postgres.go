@@ -220,16 +220,24 @@ func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) 
 	return cancelled, nil
 }
 
-// WorkflowDetail reads both portions of the public detail from one snapshot
-// via a single SQL statement, returning result_data only on the first row.
+// WorkflowDetail reads workflow summary, steps, and direct DAG edges from one
+// snapshot via a single SQL statement, returning result_data only on the first row.
 func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflow, []model.Step, error) {
 	rows, err := s.DB.Query(ctx, `SELECT w.id,w.workflow_type,w.workflow_version,w.status,
 		w.result_type_url,
-		CASE WHEN row_number() OVER (ORDER BY t.created_at) = 1 THEN w.result_data END,
+		CASE WHEN row_number() OVER (ORDER BY t.created_at,t.task_key) = 1 THEN w.result_data END,
 		w.deadline_at,COALESCE(w.error_message,''),
-		t.task_key,t.status,COALESCE(t.error_message,''),t.state_changed_at_us
+		t.task_key,t.status,COALESCE(t.error_message,''),t.state_changed_at_us,
+		t.join_policy,
+		COALESCE(ARRAY(
+			SELECT up.task_key
+			FROM task_dependency d
+			JOIN task up ON up.id=d.depends_on_task_id
+			WHERE d.task_id=t.id
+			ORDER BY up.task_key
+		),'{}'::text[])
 		FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
-		WHERE w.id=$1 ORDER BY t.created_at`, id)
+		WHERE w.id=$1 ORDER BY t.created_at,t.task_key`, id)
 	if err != nil {
 		return model.Workflow{}, nil, err
 	}
@@ -243,12 +251,13 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflo
 		var wdeadline time.Time
 		var resultType *string
 		var resultData []byte
-		var stepName, stepStatus *string
+		var stepName, stepStatus, stepJoinPolicy *string
 		var stepMsg string
 		var stepChangedAt *int64
+		var stepDeps []string
 		if err := rows.Scan(
 			&wid, &wtype, &wver, &wstatus, &resultType, &resultData, &wdeadline, &werr,
-			&stepName, &stepStatus, &stepMsg, &stepChangedAt,
+			&stepName, &stepStatus, &stepMsg, &stepChangedAt, &stepJoinPolicy, &stepDeps,
 		); err != nil {
 			return model.Workflow{}, nil, err
 		}
@@ -264,10 +273,15 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflo
 			}
 		}
 		if stepName != nil {
+			if len(stepDeps) == 0 {
+				stepDeps = nil
+			}
 			steps = append(steps, model.Step{
 				Name:                    *stepName,
 				Status:                  model.Status(*stepStatus),
 				Message:                 stepMsg,
+				DependsOn:               stepDeps,
+				JoinPolicy:              model.JoinPolicy(*stepJoinPolicy),
 				StateChangedAtUnixMicro: *stepChangedAt,
 			})
 		}

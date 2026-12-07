@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,55 @@ func TestCreateWorkflowWithConvergingDependencies(t *testing.T) {
 	detail, err := client.Detail(ctx, id)
 	if err != nil || detail.Info.ID != id || detail.Info.Status != workflow.Running || len(detail.Steps) != len(tasks) {
 		t.Fatalf("created workflow detail = %+v, err=%v", detail, err)
+	}
+}
+
+func TestDetailReturnsDAGDependenciesAndJoinPolicy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := newClient(t)
+	id, err := client.Create(ctx, workflow.CreateRequest{
+		Type: "dag-detail", Version: 2, MaxConcurrency: 2, Timeout: time.Minute,
+		Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"},
+		Tasks: []workflow.TaskDefinition{
+			{Key: "fetch", Type: "tp", Version: 1},
+			{Key: "branch_b", Type: "tp", Version: 1, DependsOn: []string{"fetch"}},
+			{Key: "branch_a", Type: "tp", Version: 1, DependsOn: []string{"fetch"}},
+			{Key: "join", Type: "tp", Version: 1, DependsOn: []string{"branch_b", "branch_a"}, JoinPolicy: workflow.JoinPolicyAllSettled},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create workflow: %v", err)
+	}
+	detail, err := client.Detail(ctx, id)
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	if detail.Info.ID != id || detail.Info.Type != "dag-detail" || detail.Info.Version != 2 || detail.Info.Status != workflow.Running {
+		t.Fatalf("detail.Info = %+v", detail.Info)
+	}
+	want := []struct {
+		name       string
+		status     workflow.Status
+		dependsOn  []string
+		joinPolicy workflow.JoinPolicy
+	}{
+		{"branch_a", workflow.Blocked, []string{"fetch"}, workflow.JoinPolicyAllSucceeded},
+		{"branch_b", workflow.Blocked, []string{"fetch"}, workflow.JoinPolicyAllSucceeded},
+		{"fetch", workflow.Ready, nil, workflow.JoinPolicyAllSucceeded},
+		{"join", workflow.Blocked, []string{"branch_a", "branch_b"}, workflow.JoinPolicyAllSettled},
+	}
+	if len(detail.Steps) != len(want) {
+		t.Fatalf("len(detail.Steps) = %d, want %d: %+v", len(detail.Steps), len(want), detail.Steps)
+	}
+	for i, w := range want {
+		got := detail.Steps[i]
+		if got.Name != w.name || got.Status != w.status || got.JoinPolicy != w.joinPolicy || !slices.Equal(got.DependsOn, w.dependsOn) {
+			t.Fatalf("step[%d] = %+v, want name=%s status=%s deps=%v policy=%s", i, got, w.name, w.status, w.dependsOn, w.joinPolicy)
+		}
+		if w.dependsOn == nil && got.DependsOn != nil {
+			t.Fatalf("root step %s DependsOn = %#v, want nil", got.Name, got.DependsOn)
+		}
 	}
 }
 
