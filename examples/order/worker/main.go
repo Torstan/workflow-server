@@ -86,18 +86,15 @@ func formatOutputSummary(out *anypb.Any) string {
 	if out == nil {
 		return "output=<none>"
 	}
-	data := out.GetValue()
-	if !utf8.Valid(data) {
-		return fmt.Sprintf("type_url=%s payload=<%d bytes>", out.GetTypeUrl(), len(data))
-	}
-	if len(data) > maxLoggedPayloadBytes {
+	formatted := order.FormatPayload(out.GetTypeUrl(), out.GetValue())
+	if len(formatted) > maxLoggedPayloadBytes {
 		cut := maxLoggedPayloadBytes
-		for cut > 0 && !utf8.RuneStart(data[cut]) {
+		for cut > 0 && !utf8.RuneStart(formatted[cut]) {
 			cut--
 		}
-		return fmt.Sprintf("type_url=%s payload=%s...(truncated,%d bytes)", out.GetTypeUrl(), string(data[:cut]), len(data))
+		return fmt.Sprintf("type_url=%s payload=%s...(truncated,%d bytes)", out.GetTypeUrl(), formatted[:cut], len(formatted))
 	}
-	return fmt.Sprintf("type_url=%s payload=%s", out.GetTypeUrl(), string(data))
+	return fmt.Sprintf("type_url=%s payload=%s", out.GetTypeUrl(), formatted)
 }
 
 func dialScheduler(addr, certFile, keyFile, caFile string) (*grpc.ClientConn, error) {

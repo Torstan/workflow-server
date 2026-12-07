@@ -319,7 +319,7 @@
   <figure>
     <div class="stage flow" role="img" aria-label="业务 DAG 的步骤定义与上游依赖透传示例，基于 examples/order。">
       <div class="track">
-        <div><strong><code>order.pipeline</code></strong><small><code>OrderRequestJSON</code></small></div>
+        <div><strong><code>order.pipeline</code></strong><small><code>order.v1.OrderRequest</code></small></div>
         <div><strong><code>validate → 3 路并行</code></strong><small><code>inventory / pricing v2 / coupon</code></small></div>
         <div><strong><code>aggregate</code> · ALL_SETTLED</strong><small>读取 <code>dependencies[*]</code> 容错降级</small></div>
         <div><strong><code>dispatch</code></strong><small>写入终态结果</small></div>

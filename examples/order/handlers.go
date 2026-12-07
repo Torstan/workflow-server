@@ -2,13 +2,14 @@ package order
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"workflow-server/examples/order/orderpb"
 	workerpb "workflow-server/gen/workflow/worker"
 	"workflow-server/workflow/worker"
 )
@@ -26,48 +27,60 @@ func PipelineHandlers(failCoupon bool) []worker.Handler {
 	}
 }
 
+func unmarshalAny(a *anypb.Any, dst proto.Message) error {
+	if a == nil || a.GetTypeUrl() == "" {
+		return errors.New("empty protobuf payload")
+	}
+	return a.UnmarshalTo(dst)
+}
+
+func decodeRequiredDep(deps map[string]*workerpb.StepOutcome, key string, dst proto.Message) error {
+	dep := deps[key]
+	if dep == nil || dep.GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
+		return fmt.Errorf("%s branch failed: %s", key, dep.GetErrorMessage())
+	}
+	if err := unmarshalAny(dep.GetOutput(), dst); err != nil {
+		return fmt.Errorf("decode %s output: %w", key, err)
+	}
+	return nil
+}
+
 func handleValidate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	raw := task.GetWorkflowInput().GetValue()
-	if len(raw) == 0 {
+	in := task.GetWorkflowInput()
+	if in == nil || in.GetTypeUrl() == "" {
 		return nil, errors.New("empty order input")
 	}
-	var req OrderRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
+	var req orderpb.OrderRequest
+	if err := in.UnmarshalTo(&req); err != nil {
 		return nil, fmt.Errorf("decode order input: %w", err)
 	}
-	if strings.TrimSpace(req.OrderID) == "" {
+	if strings.TrimSpace(req.GetOrderId()) == "" {
 		return nil, errors.New("order_id is required")
 	}
-	out, err := json.Marshal(map[string]any{"valid": true, "order_id": req.OrderID})
-	if err != nil {
-		return nil, err
-	}
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.ValidateOutJSON", Value: out}, nil
+	return anypb.New(&orderpb.ValidateResult{
+		Valid:   true,
+		OrderId: req.GetOrderId(),
+	})
 }
 
 func handleInventory(ctx context.Context, _ *workerpb.AssignedTask) (*anypb.Any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out, err := json.Marshal(map[string]any{"reserved": true})
-	if err != nil {
-		return nil, err
-	}
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.InventoryOutJSON", Value: out}, nil
+	return anypb.New(&orderpb.InventoryResult{Reserved: true})
 }
 
 func handlePricingV2(ctx context.Context, _ *workerpb.AssignedTask) (*anypb.Any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out, err := json.Marshal(map[string]any{"amount_cents": 19900, "engine": "v2"})
-	if err != nil {
-		return nil, err
-	}
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.PricingOutJSON", Value: out}, nil
+	return anypb.New(&orderpb.PricingResult{
+		AmountCents: 19900,
+		Engine:      "v2",
+	})
 }
 
 func handleCoupon(fail bool) func(context.Context, *workerpb.AssignedTask) (*anypb.Any, error) {
@@ -78,11 +91,7 @@ func handleCoupon(fail bool) func(context.Context, *workerpb.AssignedTask) (*any
 		if fail {
 			return nil, errors.New("coupon service timeout")
 		}
-		out, err := json.Marshal(map[string]any{"discount_cents": 2000})
-		if err != nil {
-			return nil, err
-		}
-		return &anypb.Any{TypeUrl: "type.googleapis.com/order.CouponOutJSON", Value: out}, nil
+		return anypb.New(&orderpb.CouponResult{DiscountCents: 2000})
 	}
 }
 
@@ -92,49 +101,40 @@ func handleAggregate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.A
 	}
 	deps := task.GetDependencies()
 
-	for _, required := range []string{"inventory", "pricing"} {
-		dep := deps[required]
-		if dep == nil || dep.GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-			return nil, fmt.Errorf("%s branch failed: %s", required, dep.GetErrorMessage())
-		}
-	}
-
-	couponApplied := false
-	var couponRaw json.RawMessage
-	if c := deps["coupon"]; c != nil && c.GetStatus() == workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		couponApplied = true
-		couponRaw = json.RawMessage(c.GetOutput().GetValue())
-	}
-
-	payload := map[string]any{
-		"inventory":      json.RawMessage(deps["inventory"].GetOutput().GetValue()),
-		"pricing":        json.RawMessage(deps["pricing"].GetOutput().GetValue()),
-		"coupon_applied": couponApplied,
-	}
-	if couponApplied {
-		payload["coupon"] = couponRaw
-	}
-	out, err := json.Marshal(payload)
-	if err != nil {
+	var inv orderpb.InventoryResult
+	if err := decodeRequiredDep(deps, "inventory", &inv); err != nil {
 		return nil, err
 	}
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.AggregateOutJSON", Value: out}, nil
+	var pricing orderpb.PricingResult
+	if err := decodeRequiredDep(deps, "pricing", &pricing); err != nil {
+		return nil, err
+	}
+
+	out := &orderpb.AggregateResult{
+		Inventory: &inv,
+		Pricing:   &pricing,
+	}
+	if c := deps["coupon"]; c != nil && c.GetStatus() == workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
+		var coupon orderpb.CouponResult
+		if err := unmarshalAny(c.GetOutput(), &coupon); err != nil {
+			return nil, fmt.Errorf("decode coupon output: %w", err)
+		}
+		out.CouponApplied = true
+		out.Coupon = &coupon
+	}
+	return anypb.New(out)
 }
 
 func handleDispatch(ctx context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	agg := task.GetDependencies()["aggregate"]
-	if agg == nil || agg.GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		return nil, errors.New("missing succeeded aggregate dependency")
-	}
-	out, err := json.Marshal(map[string]any{
-		"dispatched": true,
-		"aggregate":  json.RawMessage(agg.GetOutput().GetValue()),
-	})
-	if err != nil {
+	var agg orderpb.AggregateResult
+	if err := decodeRequiredDep(task.GetDependencies(), "aggregate", &agg); err != nil {
 		return nil, err
 	}
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.DispatchOutJSON", Value: out}, nil
+	return anypb.New(&orderpb.DispatchResult{
+		Dispatched: true,
+		Aggregate:  &agg,
+	})
 }

@@ -2,33 +2,35 @@ package order
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"time"
 
+	"workflow-server/examples/order/orderpb"
 	"workflow-server/workflow"
 )
 
-// OrderRequest is the JSON input carried through the dynamic order pipeline DAG.
-type OrderRequest struct {
-	OrderID string `json:"order_id"`
-	UserID  string `json:"user_id"`
-	VIP     bool   `json:"vip"`
-}
-
 // BuildDynamicOrderDAG constructs the 6-step order fulfillment DAG request.
-func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
-	rawInput, err := json.Marshal(req)
-	if err != nil {
-		return workflow.CreateRequest{}, err
+func BuildDynamicOrderDAG(req *orderpb.OrderRequest) (workflow.CreateRequest, error) {
+	if req == nil {
+		return workflow.CreateRequest{}, errors.New("order request is required")
 	}
-	fallbackBytes := []byte(`{"status":"degraded","reason":"workflow timeout"}`)
+	inputEnv, err := workflow.MarshalMessage(req)
+	if err != nil {
+		return workflow.CreateRequest{}, fmt.Errorf("marshal order request: %w", err)
+	}
+	fallbackEnv, err := workflow.MarshalMessage(&orderpb.OrderFallback{
+		Status: "degraded",
+		Reason: "workflow timeout",
+	})
+	if err != nil {
+		return workflow.CreateRequest{}, fmt.Errorf("marshal order fallback: %w", err)
+	}
 
 	priority := 10
-	if req.VIP {
+	if req.GetVip() {
 		priority = 100
 	}
 
@@ -38,15 +40,9 @@ func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
 		Priority:       priority,
 		MaxConcurrency: 2,
 		Timeout:        90 * time.Second,
-		Input: workflow.ProtoEnvelope{
-			TypeURL: "type.googleapis.com/order.OrderRequestJSON",
-			Data:    rawInput,
-		},
-		Fallback: workflow.ProtoEnvelope{
-			TypeURL: "type.googleapis.com/order.FallbackJSON",
-			Data:    fallbackBytes,
-		},
-		ResultTaskKey: "dispatch",
+		Input:          inputEnv,
+		Fallback:       fallbackEnv,
+		ResultTaskKey:  "dispatch",
 		Tasks: []workflow.TaskDefinition{
 			{
 				Key:         "validate",
@@ -98,7 +94,7 @@ func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
 }
 
 // SubmitDynamicOrderDAG builds and persists the 6-step order fulfillment DAG via the in-process Go API.
-func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRequest) (string, error) {
+func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req *orderpb.OrderRequest) (string, error) {
 	def, err := BuildDynamicOrderDAG(req)
 	if err != nil {
 		return "", err

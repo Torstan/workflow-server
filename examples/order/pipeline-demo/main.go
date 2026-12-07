@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"workflow-server/examples/order"
+	"workflow-server/examples/order/orderpb"
 )
 
 func main() {
@@ -29,12 +30,17 @@ func main() {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	if err := run(ctx, *serverURL, order.OrderRequest{OrderID: *orderID, UserID: *userID, VIP: *vip}, *cancelNow, *pollInterval); err != nil {
+	req := &orderpb.OrderRequest{
+		OrderId: *orderID,
+		UserId:  *userID,
+		Vip:     *vip,
+	}
+	if err := run(ctx, *serverURL, req, *cancelNow, *pollInterval); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, serverURL string, req order.OrderRequest, cancelNow bool, pollInterval time.Duration) error {
+func run(ctx context.Context, serverURL string, req *orderpb.OrderRequest, cancelNow bool, pollInterval time.Duration) error {
 	if pollInterval <= 0 {
 		return errors.New("poll-interval must be > 0")
 	}
@@ -46,7 +52,7 @@ func run(ctx context.Context, serverURL string, req order.OrderRequest, cancelNo
 	if err != nil {
 		return fmt.Errorf("create dynamic order DAG: %w", err)
 	}
-	fmt.Printf("SUBMITTED workflow=%s order_id=%s vip=%t\n", workflowID, req.OrderID, req.VIP)
+	fmt.Printf("SUBMITTED workflow=%s order_id=%s vip=%t\n", workflowID, req.GetOrderId(), req.GetVip())
 
 	if cancelNow {
 		detail, err := order.GetWorkflowDetail(ctx, serverURL, workflowID)
@@ -64,7 +70,8 @@ func run(ctx context.Context, serverURL string, req order.OrderRequest, cancelNo
 		return nil
 	}
 
-	res, err := order.WaitResult(ctx, serverURL, workflowID, pollInterval, nil)
+	var dispatch orderpb.DispatchResult
+	res, err := order.WaitResult(ctx, serverURL, workflowID, pollInterval, &dispatch)
 	if err != nil {
 		return err
 	}
@@ -76,7 +83,7 @@ func run(ctx context.Context, serverURL string, req order.OrderRequest, cancelNo
 	var typeURL, payload string
 	if res.Result != nil {
 		typeURL = res.Result.TypeURL
-		payload = string(res.Result.Payload)
+		payload = order.FormatPayload(res.Result.TypeURL, res.Result.Payload)
 	}
 	fmt.Printf("TERMINAL status=%s error=%q type_url=%s payload=%s\n",
 		res.Status, res.ErrorMessage, typeURL, payload)

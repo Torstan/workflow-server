@@ -124,10 +124,10 @@ PostgreSQL 仅由调度服务进程（如 `cmd/app`）直接访问；外部业�
 Go 客户端调用示例（完整源码见 [examples/order/http_client.go](examples/order/http_client.go) 与 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)）：
 
 ```go
-def, err := order.BuildDynamicOrderDAG(order.OrderRequest{
-	OrderID: "ord-1001",
-	UserID:  "usr-42",
-	VIP:     true,
+def, err := order.BuildDynamicOrderDAG(&orderpb.OrderRequest{
+	OrderId: "ord-1001",
+	UserId:  "usr-42",
+	Vip:     true,
 })
 if err != nil {
 	return err
@@ -161,35 +161,40 @@ flowchart LR
   aggregate --> dispatch
 ```
 
-完整源码见 [examples/order/pipeline.go](examples/order/pipeline.go) 与 [examples/order/http_client.go](examples/order/http_client.go)，配套可执行演示程序见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)（先启动 `cmd/app` 与 `go run ./examples/order/worker -fail-coupon`，再执行 `go run ./examples/order/pipeline-demo` 即可端到端体验 `ALL_SETTLED` 降级链路）：
+完整源码见 [examples/order/proto/order.proto](examples/order/proto/order.proto)、[examples/order/pipeline.go](examples/order/pipeline.go) 与 [examples/order/http_client.go](examples/order/http_client.go)，配套可执行演示程序见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)（先启动 `cmd/app` 与 `go run ./examples/order/worker -fail-coupon`，再执行 `go run ./examples/order/pipeline-demo` 即可端到端体验 `ALL_SETTLED` 降级链路）：
 
 ```go
 package order
 
 import (
-	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
+	"workflow-server/examples/order/orderpb"
 	"workflow-server/workflow"
 )
 
-type OrderRequest struct {
-	OrderID string `json:"order_id"`
-	UserID  string `json:"user_id"`
-	VIP     bool   `json:"vip"`
-}
-
-func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
-	// Scheduler 透传任意 TypeURL + Data 字节，既可用标准 Protobuf（workflow.MarshalMessage），
-	// 也可以用自定义 TypeURL 透传 JSON 等结构化字节。
-	rawInput, err := json.Marshal(req)
-	if err != nil {
-		return workflow.CreateRequest{}, err
+func BuildDynamicOrderDAG(req *orderpb.OrderRequest) (workflow.CreateRequest, error) {
+	if req == nil {
+		return workflow.CreateRequest{}, errors.New("order request is required")
 	}
-	fallbackBytes := []byte(`{"status":"degraded","reason":"workflow timeout"}`)
+	// Scheduler 载荷无关透传 TypeURL + Data 字节；业务侧推荐由自有 .proto 定义强类型契约，
+	// 使用 workflow.MarshalMessage 序列化，确保跨服务与多版本演进具备编译期静态校验。
+	inputEnv, err := workflow.MarshalMessage(req)
+	if err != nil {
+		return workflow.CreateRequest{}, fmt.Errorf("marshal order request: %w", err)
+	}
+	fallbackEnv, err := workflow.MarshalMessage(&orderpb.OrderFallback{
+		Status: "degraded",
+		Reason: "workflow timeout",
+	})
+	if err != nil {
+		return workflow.CreateRequest{}, fmt.Errorf("marshal order fallback: %w", err)
+	}
 
 	priority := 10
-	if req.VIP {
+	if req.GetVip() {
 		priority = 100 // VIP 订单优先被空闲 Worker 领取
 	}
 
@@ -199,15 +204,9 @@ func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
 		Priority:       priority,
 		MaxConcurrency: 2, // 即使 3 个并行分支同时就绪，单工作流最多占用 2 个执行名额
 		Timeout:        90 * time.Second,
-		Input: workflow.ProtoEnvelope{
-			TypeURL: "type.googleapis.com/order.OrderRequestJSON",
-			Data:    rawInput,
-		},
-		Fallback: workflow.ProtoEnvelope{
-			TypeURL: "type.googleapis.com/order.FallbackJSON",
-			Data:    fallbackBytes,
-		},
-		ResultTaskKey: "dispatch", // 终态时将 dispatch 的输出写入工作流结果；留空则仅返回终态状态
+		Input:          inputEnv,
+		Fallback:       fallbackEnv,
+		ResultTaskKey:  "dispatch", // 终态时将 dispatch 的输出写入工作流结果；留空则仅返回终态状态
 		Tasks: []workflow.TaskDefinition{
 			{
 				Key:         "validate",
@@ -309,8 +308,8 @@ func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
     "workflow_id": "a1b2c3d4e5f6...",
     "status": "SUCCEEDED",
     "result": {
-      "type_url": "type.googleapis.com/order.DispatchOutJSON",
-      "payload": "eyJkaXNwYXRjaGVkIjp0cnVlfQ=="
+      "type_url": "type.googleapis.com/order.v1.DispatchResult",
+      "payload": "<Base64编码的Protobuf二进制字节>"
     }
   }
   ```
@@ -321,8 +320,8 @@ func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
     "status": "FAILED",
     "error_message": "workflow deadline exceeded",
     "result": {
-      "type_url": "type.googleapis.com/order.FallbackJSON",
-      "payload": "eyJzdGF0dXMiOiJkZWdyYWRlZCJ9"
+      "type_url": "type.googleapis.com/order.v1.OrderFallback",
+      "payload": "CghkZWdyYWRlZBIQd29ya2Zsb3cgdGltZW91dA=="
     }
   }
   ```
@@ -434,8 +433,8 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
         "name": "validate",
         "status": "SUCCEEDED",
         "result": {
-          "type_url": "type.googleapis.com/order.ValidateOutJSON",
-          "payload": "eyJvcmRlcl9pZCI6Im9yZC0xMDAxIiwidmFsaWQiOnRydWV9"
+          "type_url": "type.googleapis.com/order.v1.ValidateResult",
+          "payload": "CAESCG9yZC0xMDAx"
         },
         "depends_on": [],
         "join_policy": "ALL_SUCCEEDED",
@@ -454,7 +453,7 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
 - **字段与状态码约定**：
   - `steps` 按 `(created_at, task_key)` 稳定排序；无前置依赖的根步骤 `depends_on` 固定序列化为 `[]`（不会为 `null`），多依赖步骤的 `depends_on` 按步骤名升序排列。
   - `state_changed_at` 为固定 6 位小数微秒、携带服务端本地时区偏移的 RFC3339 时间戳（如 `2026-12-07T06:00:01.200000+08:00`；服务端处于 UTC 时输出 `Z`），既直观反映微秒级执行先后，又可被标准 RFC3339 解析器无损还原。
-  - `result` 复用 `GET /v1/workflows/{id}` 的 `{"type_url","payload"}`（Base64）契约，仅在步骤成功并上报输出时出现；未完成或失败/取消步骤省略 `result`，失败/取消原因在 `message` 字段返回。若载荷为 UTF-8/JSON（如 `examples/order`），可在终端按时间排序并一键解码排查：
+  - `result` 复用 `GET /v1/workflows/{id}` 的 `{"type_url","payload"}`（Base64）契约，仅在步骤成功并上报输出时出现；未完成或失败/取消步骤省略 `result`，失败/取消原因在 `message` 字段返回。业务侧按对应 `.proto`（如 [examples/order/proto/order.proto](examples/order/proto/order.proto)）通过 `anypb.Any.UnmarshalTo`、`workflow.NewMessage` 或 `order.PrintWorkflowDetail` / `order.FormatPayload` 解码展示；若业务使用 UTF-8/JSON 载荷，也可在终端按时间排序并用 `jq` 解码排查：
     ```bash
     curl -s "http://127.0.0.1:8080/v1/workflows/$WF_ID/detail" \
       | jq '.steps | sort_by(.state_changed_at) | map({name, status, state_changed_at, message, result: (.result.payload? | if . then @base64d else null end)})'
@@ -637,7 +636,7 @@ func main() {
 }
 ```
 
-其中 `ALL_SETTLED` 汇聚步骤在 [examples/order/handlers.go](examples/order/handlers.go) 中的实现要点：
+其中 `ALL_SETTLED` 汇聚步骤在 [examples/order/handlers.go](examples/order/handlers.go) 中的实现要点（上游依赖按强类型 Protobuf 解码，输出经 `anypb.New` 封装）：
 
 ```go
 // ALL_SETTLED 汇聚步骤：上游某个分支失败时不会被中止，可检查每个前置步骤的终态决定如何降级
@@ -647,35 +646,30 @@ func handleAggregate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.A
 	}
 	deps := task.GetDependencies()
 
-	// 核心依赖（inventory / pricing）必须成功
-	for _, required := range []string{"inventory", "pricing"} {
-		dep := deps[required]
-		if dep == nil || dep.GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-			return nil, fmt.Errorf("%s branch failed: %s", required, dep.GetErrorMessage())
-		}
-	}
-
-	// 非核心依赖（coupon）允许降级
-	couponApplied := false
-	var couponRaw json.RawMessage
-	if c := deps["coupon"]; c != nil && c.GetStatus() == workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		couponApplied = true
-		couponRaw = json.RawMessage(c.GetOutput().GetValue())
-	}
-
-	payload := map[string]any{
-		"inventory":      json.RawMessage(deps["inventory"].GetOutput().GetValue()),
-		"pricing":        json.RawMessage(deps["pricing"].GetOutput().GetValue()),
-		"coupon_applied": couponApplied,
-	}
-	if couponApplied {
-		payload["coupon"] = couponRaw
-	}
-	out, err := json.Marshal(payload)
-	if err != nil {
+	// 核心依赖（inventory / pricing）必须成功且符合静态 Protobuf 契约
+	var inv orderpb.InventoryResult
+	if err := decodeRequiredDep(deps, "inventory", &inv); err != nil {
 		return nil, err
 	}
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.AggregateOutJSON", Value: out}, nil
+	var pricing orderpb.PricingResult
+	if err := decodeRequiredDep(deps, "pricing", &pricing); err != nil {
+		return nil, err
+	}
+
+	out := &orderpb.AggregateResult{
+		Inventory: &inv,
+		Pricing:   &pricing,
+	}
+	// 非核心依赖（coupon）允许降级
+	if c := deps["coupon"]; c != nil && c.GetStatus() == workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
+		var coupon orderpb.CouponResult
+		if err := unmarshalAny(c.GetOutput(), &coupon); err != nil {
+			return nil, fmt.Errorf("decode coupon output: %w", err)
+		}
+		out.CouponApplied = true
+		out.Coupon = &coupon
+	}
+	return anypb.New(out)
 }
 ```
 

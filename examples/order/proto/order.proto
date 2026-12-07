@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package order.v1;
+
+option go_package = "workflow-server/examples/order/orderpb;orderpb";
+
+message OrderRequest {
+  string order_id = 1;
+  string user_id = 2;
+  bool vip = 3;
+}
+
+message OrderFallback {
+  string status = 1;
+  string reason = 2;
+}
+
+message ValidateResult {
+  bool valid = 1;
+  string order_id = 2;
+}
+
+message InventoryResult {
+  bool reserved = 1;
+}
+
+message PricingResult {
+  int64 amount_cents = 1;
+  string engine = 2;
+}
+
+message CouponResult {
+  int64 discount_cents = 1;
+}
+
+message AggregateResult {
+  InventoryResult inventory = 1;
+  PricingResult pricing = 2;
+  bool coupon_applied = 3;
+  // Populated only when coupon_applied is true.
+  CouponResult coupon = 4;
+}
+
+message DispatchResult {
+  bool dispatched = 1;
+  AggregateResult aggregate = 2;
+}

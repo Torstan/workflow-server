@@ -1,4 +1,4 @@
-// Package order contains runnable business integration examples referenced by INTEGRATION.md.
+// Package order contains runnable business integration examples referenced by README.md.
 package order
 
 import (
@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -208,14 +209,49 @@ func formatLocalMicro(t time.Time) string {
 	return t.Local().Format(localMicroLayout)
 }
 
+var protoJSONOpts = protojson.MarshalOptions{
+	UseProtoNames:     true,
+	EmitDefaultValues: true,
+}
+
+// FormatPayload formats a ProtoEnvelope/Any payload for human-readable display.
+// Registered protobuf messages are rendered as compact protojson; unregistered payloads
+// fall back to text only when valid printable UTF-8, otherwise a byte-count summary.
+func FormatPayload(typeURL string, data []byte) string {
+	if typeURL != "" {
+		if msg, err := workflow.NewMessage(workflow.ProtoEnvelope{TypeURL: typeURL, Data: data}); err == nil {
+			if raw, err := protoJSONOpts.Marshal(msg); err == nil {
+				var compact bytes.Buffer
+				if json.Compact(&compact, raw) == nil {
+					return compact.String()
+				}
+				return string(raw)
+			}
+		}
+	}
+	if isPrintableUTF8(data) {
+		return string(data)
+	}
+	return fmt.Sprintf("<%d bytes>", len(data))
+}
+
+func isPrintableUTF8(data []byte) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	for _, r := range string(data) {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func formatStepResult(typeURL string, data []byte) string {
 	if typeURL == "" && len(data) == 0 {
 		return ""
 	}
-	if utf8.Valid(data) {
-		return fmt.Sprintf(" result=%s(%s)", typeURL, string(data))
-	}
-	return fmt.Sprintf(" result=%s(<%d bytes>)", typeURL, len(data))
+	return fmt.Sprintf(" result=%s(%s)", typeURL, FormatPayload(typeURL, data))
 }
 
 // PrintWorkflowDetail formats a WorkflowDetail snapshot to out (defaults to os.Stdout).
