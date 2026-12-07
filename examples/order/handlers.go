@@ -8,13 +8,12 @@ import (
 	"strings"
 
 	"google.golang.org/protobuf/types/known/anypb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	workerpb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow/worker"
 )
 
-// PipelineHandlers returns worker handlers covering all 6 steps of SubmitDynamicOrderDAG.
+// PipelineHandlers returns worker handlers covering all 6 steps of BuildDynamicOrderDAG.
 // Set failCoupon to true to demonstrate ALL_SETTLED graceful degradation in the aggregate step.
 func PipelineHandlers(failCoupon bool) []worker.Handler {
 	return []worker.Handler{
@@ -24,14 +23,6 @@ func PipelineHandlers(failCoupon bool) []worker.Handler {
 		{TaskType: "order.coupon", TaskVersion: 1, Execute: handleCoupon(failCoupon)},
 		{TaskType: "order.aggregate", TaskVersion: 1, Execute: handleAggregate},
 		{TaskType: "order.dispatch", TaskVersion: 1, Execute: handleDispatch},
-	}
-}
-
-// FulfillHandlers returns worker handlers covering the 2 steps of FulfillBuilder ("order.fulfill").
-func FulfillHandlers() []worker.Handler {
-	return []worker.Handler{
-		{TaskType: "order_validate", TaskVersion: 1, Execute: handleFulfillValidate},
-		{TaskType: "order_dispatch", TaskVersion: 1, Execute: handleFulfillDispatch},
 	}
 }
 
@@ -146,34 +137,4 @@ func handleDispatch(ctx context.Context, task *workerpb.AssignedTask) (*anypb.An
 		return nil, err
 	}
 	return &anypb.Any{TypeUrl: "type.googleapis.com/order.DispatchOutJSON", Value: out}, nil
-}
-
-func handleFulfillValidate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var in wrapperspb.StringValue
-	if err := task.GetWorkflowInput().UnmarshalTo(&in); err != nil {
-		return nil, fmt.Errorf("decode order_validate input: %w", err)
-	}
-	v := strings.TrimSpace(in.GetValue())
-	if v == "" {
-		return nil, errors.New("empty order_validate value")
-	}
-	return anypb.New(wrapperspb.String("validated:" + v))
-}
-
-func handleFulfillDispatch(ctx context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dep := task.GetDependencies()["validate"]
-	if dep == nil || dep.GetOutput() == nil {
-		return nil, errors.New("missing validate dependency output")
-	}
-	var in wrapperspb.StringValue
-	if err := dep.GetOutput().UnmarshalTo(&in); err != nil {
-		return nil, fmt.Errorf("decode validate output: %w", err)
-	}
-	return anypb.New(wrapperspb.String("dispatched:" + in.GetValue()))
 }

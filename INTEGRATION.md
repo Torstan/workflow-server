@@ -32,26 +32,42 @@ flowchart LR
 
 ## 2. 5 分钟本地快速跑通
 
-在正式接入自有业务前，可先用仓库自带的 [examples/order](examples/order) 订单示例跑通完整链路（含 6 步动态 DAG、多版本路由与 `ALL_SETTLED` 降级）：
+用仓库自带的 [examples/order](examples/order) 运行 6 步订单流水线。以下命令均在仓库根目录执行，假设 PostgreSQL 已在 `127.0.0.1:5432` 启动。
+
+**终端 A · 初始化数据库并启动后端**
+
+示例默认用当前系统用户名登录 PostgreSQL。如果遇到 `role "postgres" does not exist`，请使用实例已有的登录角色。若角色名与系统用户名不同，在终端 A 中执行 `export PGUSER='实际角色名'`。如果实例要求密码，请为该角色配置 PostgreSQL 密码文件。
+
+先确认登录角色。若提示 `database "workflow" does not exist`，用有建库权限的角色执行下面的 `createdb`。已有 `workflow` 专用空库可跳过这一步。
 
 ```bash
-# 1. 初始化 PostgreSQL 表结构（需指向空库）
-export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/workflow?sslmode=disable'
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
+psql -h 127.0.0.1 -p 5432 -d postgres -c 'SELECT current_user'
+createdb -h 127.0.0.1 -p 5432 workflow
+```
 
-# 2. 终端 A：启动调度后端（默认 HTTP :8080，Worker gRPC 127.0.0.1:9090）
+在空库中执行一次 `schema.sql`，成功后启动后端（默认 HTTP `:8080`，Worker gRPC `127.0.0.1:9090`）。
+
+```bash
+export DATABASE_URL='postgres://127.0.0.1:5432/workflow?sslmode=disable'
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f schema.sql && \
 go run ./cmd/app
+```
 
-# 3. 终端 B：启动订单示例 Worker（加 -fail-coupon 可演示 coupon 失败后的 ALL_SETTLED 降级）
+**终端 B · 启动订单 Worker**。`-fail-coupon` 让优惠券步骤失败，以演示下游的 `ALL_SETTLED` 降级。
+
+```bash
 go run ./examples/order/worker -scheduler 127.0.0.1:9090 -slots 8 -fail-coupon
+```
 
-# 4. 终端 C：提交 6 步订单流水线并打印步骤详情与终态输出
-DATABASE_URL="$DATABASE_URL" go run ./examples/order/pipeline-demo
+**终端 C · 提交订单并查看结果**。示例程序通过 HTTP 连接调度后端（默认 `http://127.0.0.1:8080`，可用 `-server` 或 `WORKFLOW_SERVER_URL` 指定），不依赖 `DATABASE_URL`。
+
+```bash
+go run ./examples/order/pipeline-demo
 ```
 
 正常情况下，终端 C 会先输出 `SUBMITTED workflow=<id>`，随后打印各步骤的 `status` / `policy` / `deps` 与最终 `TERMINAL status=SUCCEEDED` 输出。
 
-拿到 `<WorkflowID>` 后，即可直接通过 `curl` 体验统一 HTTP 查询、DAG 详情、主动取消与 Worker 在线观测接口（若已在 `cmd/app` 注册自定义 `Builder`，例如 `order.fulfill`，也可用 `POST /v1/submit` 提交）：
+拿到 `<WorkflowID>` 后，即可直接通过 `curl` 体验统一 HTTP 创建、查询、DAG 详情、主动取消与 Worker 在线观测接口：
 
 ```bash
 # 按返回的 WorkflowID 查询状态与终态结果
@@ -71,173 +87,61 @@ curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
 
 ---
 
-## 3. 选择业务接入模式
+## 3. 架构边界与接入方式
 
-根据团队技术栈与控制粒度，可以选择以下两种模式之一（两者底层共享同一套 PostgreSQL 数据模型，可混合使用）：
+PostgreSQL 仅由调度服务进程（如 `cmd/app`）直接访问；外部业务调用方与 Worker 进程均通过调度服务网络接口通信，不持有 `DATABASE_URL`（[D031](DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit)）。
 
-| 维度 | 模式 A：统一 HTTP 入口（`cmd/app` + `business/app.Builder`） | 模式 B：进程内嵌入 Go API（`workflow.Service`） |
-| --- | --- | --- |
-| 适用场景 | 跨语言调用方、多业务共用统一调度网关、前端查询实时 DAG 与运维观测 | Go 业务服务需要按请求动态拼装 DAG 或进程内直接调用 |
-| 提交方式 | `POST /v1/submit`（JSON + Base64 Protobuf） | `wf.Create(ctx, workflow.CreateRequest{...})` |
-| 查询状态与结果 | `GET /v1/workflows/{id}` | `wf.Get` / `wf.GetResult` |
-| 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail` | `wf.Detail(ctx, id)` 返回每个步骤状态、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）与状态变更时间 |
-| 主动取消工作流 | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤 | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤 |
-| Worker 在线观测 | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态 | `sched.GetWorkerStatus(ctx, instanceID)` |
+| 维度                 | 业务调用方（推荐：统一 HTTP REST 接口）                                                  | 自建/定制调度服务端进程（进程内组装 `workflow.Service`）                                                  |
+| -------------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| 适用场景             | 跨语言业务服务、按请求动态编排 DAG、前端查询实时 DAG 与运维观测（零 DB 依赖）           | 需要自行组装调度服务进程（与 `cmd/app` 同级，内置 `Scheduler.Run` 与 Worker gRPC 服务）                    |
+| 创建工作流           | `POST /v1/workflows`（JSON 动态 DAG 定义 + Base64 载荷）                                 | `wf.Create(ctx, workflow.CreateRequest{...})`                                                              |
+| 查询状态与结果       | `GET /v1/workflows/{id}`                                                                 | `wf.Get` / `wf.GetResult`                                                                                  |
+| 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail`                                                          | `wf.Detail(ctx, id)` 返回每个步骤状态、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）与状态变更时间   |
+| 主动取消工作流       | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤                              | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤                                                            |
+| Worker 在线观测      | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态                               | `sched.GetWorkerStatus(ctx, instanceID)`                                                                   |
 
 ---
 
 ## 4. 定义与提交任务
 
-### 4.1 模式 A：注册业务 `Builder` 并通过 HTTP 提交
+### 4.1 通过 `POST /v1/workflows` 动态提交 DAG（标准业务接入）
 
-#### 第一步：在后端注册业务 DAG 构建器
-
-实现 `business/app.Builder` 接口，把业务请求转换成 `workflow.CreateRequest`（完整可编译源码见 [examples/order/builder.go](examples/order/builder.go)）：
-
-```go
-package order
-
-import (
-	"context"
-	"fmt"
-	"time"
-
-	"google.golang.org/protobuf/types/known/wrapperspb"
-	"workflowmvp/business/app"
-	"workflowmvp/workflow"
-)
-
-type FulfillBuilder struct{}
-
-func (FulfillBuilder) Build(_ context.Context, r app.Request) (workflow.CreateRequest, error) {
-	// 可按需校验输入消息类型；如果业务希望完全透传，也可只校验 r.Payload.TypeURL
-	msg, err := workflow.NewMessage(r.Payload)
-	if err != nil {
-		return workflow.CreateRequest{}, err
-	}
-	if _, ok := msg.(*wrapperspb.StringValue); !ok {
-		return workflow.CreateRequest{}, fmt.Errorf("order.fulfill requires google.protobuf.StringValue")
-	}
-
-	fallback, err := workflow.MarshalMessage(wrapperspb.String("order_timeout_fallback"))
-	if err != nil {
-		return workflow.CreateRequest{}, err
-	}
-
-	return workflow.CreateRequest{
-		Type:           "order.fulfill",
-		Version:        1,
-		Priority:       10,
-		MaxConcurrency: 2,
-		Timeout:        2 * time.Minute,
-		Input:          r.Payload,
-		Fallback:       fallback,
-		ResultTaskKey:  "dispatch",
-		Tasks: []workflow.TaskDefinition{
-			{Key: "validate", Type: "order_validate", Version: 1, MaxAttempts: 3},
-			{Key: "dispatch", Type: "order_dispatch", Version: 1, MaxAttempts: 3, DependsOn: []string{"validate"}},
-		},
-	}, nil
-}
-```
-
-在 [cmd/app/main.go](cmd/app/main.go)（或自建组装入口）中注册：
-
-```go
-business := app.New(wf)
-business.Register("order.fulfill", order.FulfillBuilder{})
-```
-
-#### 第二步：调用 `POST /v1/submit` 提交任务
-
-- **请求方法与路径**：`POST /v1/submit`，`Content-Type: application/json`，请求体上限 **4 MiB**（超限返回 `413`）。
-- **请求体字段**：
-  - `type`：在后端注册的业务请求类型（如 `"order.fulfill"`）。
-  - `type_url`：业务输入消息的 Protobuf Type URL（如 `"type.googleapis.com/google.protobuf.StringValue"`）。
-  - `payload`：业务输入二进制经标准 Base64 编码的字符串（在 Go 中可直接用 `[]byte` 序列化为 Base64）。
-- **响应语义**：
-  - `202 Accepted`：DAG 已事务持久化，返回 `{"WorkflowID":"<32位十六进制ID>","Status":"SUBMITTED"}`（注意提交响应字段为 **PascalCase**）。
-  - `400 Bad Request`：JSON 非法、未知 `type` 或 `Builder.Build` 校验失败。
+- **请求方法与路径**：`POST /v1/workflows`，`Content-Type: application/json`，请求体上限 **4 MiB**（超限返回 `413`）。
+- **核心请求体字段**（全 `snake_case`，与 `workflow.CreateRequest` 一一对应）：
+  - `type`、`version`、`priority`：工作流类型（最长 64 字符）、版本与调度优先级（默认 `0`，须在 `int32` 范围内）。
+  - `max_concurrency`：**必填**，单工作流最大并发执行槽位数（`1..2147483647`）。
+  - `timeout_ms`：**必填**，工作流总超时毫秒数（`> 0` 且在 `time.Duration` 范围内）。
+  - `input` / `fallback`：可选，形如 `{"type_url": "...", "payload": "<标准Base64>"}`；`input` 透传给每个步骤，`fallback` 在工作流超时失败时写入终态结果。
+  - `result_task_key`：可选（最长 128 字符），成功收尾时将该步骤输出写入工作流终态结果。
+  - `tasks`：**必填**，非空步骤数组，每项包含 `key`、`type`、`version`（`>= 1`）、可选 `depends_on`、`join_policy`（默认 `"ALL_SUCCEEDED"`，可选 `"ALL_SETTLED"`）、`priority`、`max_attempts`（`<= 0` 默认 `3`）。
+- **响应语义**（响应带 `Cache-Control: no-store`）：
+  - `202 Accepted`：DAG 已事务持久化，返回 `{"workflow_id":"<32位十六进制ID>","status":"RUNNING"}`。
+  - `400 Bad Request`：JSON 非法、存在尾随数据、`timeout_ms` 非法，或参数/长度/依赖引用/环校验失败（`workflow.ErrInvalidWorkflow`）。
   - `413 Request Entity Too Large`：请求体超过 4 MiB。
-  - `500 Internal Server Error`：后端存储写入失败。
+  - `405 Method Not Allowed`：请求方法不是 `POST`。
+  - `500 Internal Server Error`：后端存储写入失败（错误细节仅记录在服务端日志，不泄露给调用方）。
 
-Go 调用示例（完整源码见 [examples/order/http_client.go](examples/order/http_client.go)）：
+Go 客户端调用示例（完整源码见 [examples/order/http_client.go](examples/order/http_client.go) 与 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)）：
 
 ```go
-package order
-
-import (
-	"bytes"
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"net/http"
-	"strings"
-
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
-)
-
-func SubmitOrder(ctx context.Context, baseURL string, input proto.Message) (string, error) {
-	env, err := anypb.New(input)
-	if err != nil {
-		return "", err
-	}
-	body, err := json.Marshal(struct {
-		Type    string `json:"type"`
-		TypeURL string `json:"type_url"`
-		Payload []byte `json:"payload"`
-	}{
-		Type:    "order.fulfill",
-		TypeURL: env.GetTypeUrl(),
-		Payload: env.GetValue(),
-	})
-	if err != nil {
-		return "", err
-	}
-
-	url := strings.TrimRight(baseURL, "/") + "/v1/submit"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusAccepted {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("submit failed: status=%d body=%q", resp.StatusCode, msg)
-	}
-	var accepted struct {
-		WorkflowID string `json:"WorkflowID"`
-		Status     string `json:"Status"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&accepted); err != nil {
-		return "", err
-	}
-	if accepted.WorkflowID == "" {
-		return "", errors.New("submit returned empty workflow ID")
-	}
-	return accepted.WorkflowID, nil
+def, err := order.BuildDynamicOrderDAG(order.OrderRequest{
+	OrderID: "ord-1001",
+	UserID:  "usr-42",
+	VIP:     true,
+})
+if err != nil {
+	return err
 }
+workflowID, err := order.CreateWorkflow(ctx, "http://127.0.0.1:8080", def)
 ```
 
-> 业务方拿到 `WorkflowID` 后应立即持久化，后续即可凭该 ID 查询进展或终态结果。
+> 业务方拿到 `workflow_id` 后应立即持久化，后续即可凭该 ID 向连接同一 PostgreSQL 的任意后端查询进展或终态结果。
 
 ---
 
-### 4.2 模式 B：进程内 Go API 动态编排复杂 DAG（灵活性示例）
+### 4.2 动态 DAG 编排示例（6 步订单履约与 `ALL_SETTLED` 降级）
 
-当 Go 业务服务希望**按请求动态构造 DAG**，或需要主动取消（`Cancel`）及进程内直接调用能力时，直接初始化 `scheduler.NewPostgres(pool)` 与 `workflow.NewService(sched)` 即可提交。
-
-下面以一个「订单履约与风控流水线」展示如何用一次 `Create` 调用组合**串行 + 扇出并行 + 容错降级（`ALL_SETTLED`）+ 多版本灰度路由 + 并发限流 + 超时兜底**：
+下面以一个「订单履约与风控流水线」展示如何用一次创建请求组合**串行 + 扇出并行 + 容错降级（`ALL_SETTLED`）+ 多版本灰度路由 + 并发限流 + 超时兜底**。业务调用方先用 `BuildDynamicOrderDAG` 构造 `workflow.CreateRequest`，再通过 `order.CreateWorkflow` 经 `POST /v1/workflows` 提交给调度后端（自建调度服务端进程内亦可直接调用 `wf.Create`）：
 
 ```mermaid
 flowchart LR
@@ -257,13 +161,12 @@ flowchart LR
   aggregate --> dispatch
 ```
 
-完整源码见 [examples/order/pipeline.go](examples/order/pipeline.go)，配套可执行演示程序见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)（先启动 `cmd/app` 与 `go run ./examples/order/worker -fail-coupon`，再执行 `go run ./examples/order/pipeline-demo` 即可端到端体验 `ALL_SETTLED` 降级链路）：
+完整源码见 [examples/order/pipeline.go](examples/order/pipeline.go) 与 [examples/order/http_client.go](examples/order/http_client.go)，配套可执行演示程序见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)（先启动 `cmd/app` 与 `go run ./examples/order/worker -fail-coupon`，再执行 `go run ./examples/order/pipeline-demo` 即可端到端体验 `ALL_SETTLED` 降级链路）：
 
 ```go
 package order
 
 import (
-	"context"
 	"encoding/json"
 	"time"
 
@@ -276,13 +179,12 @@ type OrderRequest struct {
 	VIP     bool   `json:"vip"`
 }
 
-func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRequest) (string, error) {
-	// 调用方进程内初始化一次 wf := workflow.NewService(scheduler.NewPostgres(pool)) 后复用。
+func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
 	// Scheduler 透传任意 TypeURL + Data 字节，既可用标准 Protobuf（workflow.MarshalMessage），
 	// 也可以用自定义 TypeURL 透传 JSON 等结构化字节。
 	rawInput, err := json.Marshal(req)
 	if err != nil {
-		return "", err
+		return workflow.CreateRequest{}, err
 	}
 	fallbackBytes := []byte(`{"status":"degraded","reason":"workflow timeout"}`)
 
@@ -291,7 +193,7 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
 		priority = 100 // VIP 订单优先被空闲 Worker 领取
 	}
 
-	return wf.Create(ctx, workflow.CreateRequest{
+	return workflow.CreateRequest{
 		Type:           "order.pipeline",
 		Version:        1,
 		Priority:       priority,
@@ -353,11 +255,12 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
 				MaxAttempts: 3,
 			},
 		},
-	})
+	}, nil
 }
 ```
 
 > **关于 `ALL_SETTLED` 的关键行为契约**：
+>
 > - 当某个步骤耗尽 `MaxAttempts` 最终失败时，**当且仅当**该步骤存在直接下游，且**所有**直接下游均声明 `JoinPolicyAllSettled` 时，工作流不会终止，而是释放并发名额并由下游接管；
 > - 否则，该步骤最终失败会在同一事务内将整个工作流置为 `FAILED`，并立即取消其他所有未完成的兄弟步骤。
 
@@ -367,23 +270,23 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
 
 创建工作流在单个 PostgreSQL 事务中原子写入并执行无环校验，任一校验失败都会回滚整个 DAG：
 
-| 层级 | 字段 | 约束与默认行为 |
-| --- | --- | --- |
-| `CreateRequest` | `Type` | 业务工作流类型标识，最长 64 字符 |
-| `CreateRequest` | `Version` / `Priority` | 须在 PostgreSQL `int32` 范围内；`Priority` 越大越优先，默认 `0` |
-| `CreateRequest` | `MaxConcurrency` | **必填**，须在 `1..2147483647` 之间，限制单工作流同时占用的执行槽位上限 |
-| `CreateRequest` | `Timeout` | **必填**，须 `> 0`，以 PostgreSQL 时钟计算绝对截止时间 `deadline_at` |
-| `CreateRequest` | `Input` | 工作流原始输入（`ProtoEnvelope`），每个步骤领取时原样透传 |
-| `CreateRequest` | `Fallback` | 可选，工作流超时进入 `FAILED` 时自动写入工作流结果 |
-| `CreateRequest` | `ResultTaskKey` | 可选，最长 128 字符；成功收尾时将该步骤的输出作为工作流终态输出 |
-| `CreateRequest` | `Tasks` | **必填**，至少 1 个步骤，依赖边不得指向未知 `Key` 且整图不得有环 |
-| `TaskDefinition` | `Key` | **必填**，非空、最长 128 字符、同工作流内唯一 |
-| `TaskDefinition` | `Type` | **必填**，非空（去除空白后非空）、最长 64 字符，用于与 Worker 路由匹配 |
-| `TaskDefinition` | `Version` | **必填**，须在 `1..2147483647` 之间，与 Worker 声明的 `TaskVersion` 精确匹配 |
-| `TaskDefinition` | `DependsOn` | 直接前置步骤的 `Key` 列表；无依赖的根步骤入库即 `READY`，有依赖步骤入库为 `BLOCKED` |
-| `TaskDefinition` | `JoinPolicy` | 留空默认 `ALL_SUCCEEDED`；可选 `ALL_SETTLED` |
-| `TaskDefinition` | `Priority` | 须在 `int32` 范围内，默认 `0`（工作流内竞争名额时值越大越优先） |
-| `TaskDefinition` | `MaxAttempts` | `<= 0` 默认 `3`，上限 `2147483647`；仅当步骤进入 `RUNNING` 或首报即结果时消耗尝试次数 |
+| 层级               | 字段                       | 约束与默认行为                                                                                |
+| ------------------ | -------------------------- | --------------------------------------------------------------------------------------------- |
+| `CreateRequest`  | `Type`                   | 业务工作流类型标识，最长 64 字符                                                              |
+| `CreateRequest`  | `Version` / `Priority` | 须在 PostgreSQL `int32` 范围内；`Priority` 越大越优先，默认 `0`                         |
+| `CreateRequest`  | `MaxConcurrency`         | **必填**，须在 `1..2147483647` 之间，限制单工作流同时占用的执行槽位上限               |
+| `CreateRequest`  | `Timeout`                | **必填**，须 `> 0`，以 PostgreSQL 时钟计算绝对截止时间 `deadline_at`                |
+| `CreateRequest`  | `Input`                  | 工作流原始输入（`ProtoEnvelope`），每个步骤领取时原样透传                                   |
+| `CreateRequest`  | `Fallback`               | 可选，工作流超时进入 `FAILED` 时自动写入工作流结果                                          |
+| `CreateRequest`  | `ResultTaskKey`          | 可选，最长 128 字符；成功收尾时将该步骤的输出作为工作流终态输出                               |
+| `CreateRequest`  | `Tasks`                  | **必填**，至少 1 个步骤，依赖边不得指向未知 `Key` 且整图不得有环                      |
+| `TaskDefinition` | `Key`                    | **必填**，非空、最长 128 字符、同工作流内唯一                                           |
+| `TaskDefinition` | `Type`                   | **必填**，非空（去除空白后非空）、最长 64 字符，用于与 Worker 路由匹配                  |
+| `TaskDefinition` | `Version`                | **必填**，须在 `1..2147483647` 之间，与 Worker 声明的 `TaskVersion` 精确匹配        |
+| `TaskDefinition` | `DependsOn`              | 直接前置步骤的 `Key` 列表；无依赖的根步骤入库即 `READY`，有依赖步骤入库为 `BLOCKED`     |
+| `TaskDefinition` | `JoinPolicy`             | 留空默认 `ALL_SUCCEEDED`；可选 `ALL_SETTLED`                                              |
+| `TaskDefinition` | `Priority`               | 须在 `int32` 范围内，默认 `0`（工作流内竞争名额时值越大越优先）                           |
+| `TaskDefinition` | `MaxAttempts`            | `<= 0` 默认 `3`，上限 `2147483647`；仅当步骤进入 `RUNNING` 或首报即结果时消耗尝试次数 |
 
 ---
 
@@ -600,9 +503,10 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
   - `last_heartbeat_at` 统一以 UTC RFC3339 时间戳序列化；未知或已清理实例省略该字段，调用方可根据该字段是否存在区分「从未上报/已清理」与「曾上报但已失联」。
   - `405 Method Not Allowed` 表示请求方法不是 `GET`/`HEAD`；`500` 表示数据库查询异常（错误细节仅记录在服务端日志）。
 
-### 5.5 通过进程内 Go API 查询步骤级实时进展与取消工作流
+### 5.5 自建调度服务端进程内的 Go API（`workflow.Service`）
 
-`workflow.Service` 提供以下接口（见 [workflow/service.go](workflow/service.go)）：
+若需自建调度服务端进程（与 `cmd/app` 同级，直接管理 PostgreSQL 连接池与 `Scheduler.Run`），可通过进程内 `workflow.Service` 操作工作流（见 [workflow/service.go](workflow/service.go)）：
+
 - `Get(ctx, id)`：返回工作流摘要（状态、`DeadlineAt`、`ErrorMessage`）。
 - `GetResult(ctx, id)`：返回终态状态、输出 `ProtoEnvelope` 与 `ErrorMessage`。
 - `Detail(ctx, id)`：在单次数据库快照内同时返回工作流摘要和**全部步骤的当前状态**（`BLOCKED` / `READY` / `WAITING` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`）、有序直接前置依赖（`DependsOn`，根步骤为 `nil`）、汇聚策略（`JoinPolicy`）、步骤消息及最近一次状态变更时间（`StateChangedAtUnixMicro`），适合 DAG 可视化渲染、进度条展示和排障。HTTP 侧对应 `GET /v1/workflows/{id}/detail`。
@@ -667,14 +571,14 @@ func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflow
 2. **响应 `ctx.Done()`**：工作流取消、到期、兄弟失败、本地心跳连续 19 秒失联或进程收到停机信号时，`ctx` 会被立即取消，Handler 应尽快停止下游调用并返回。
 3. **外部副作用做幂等**：遇到节点宕机或网络分区，步骤会在 20 秒后由其他 Worker 重试；对外写入（扣库存、发通知、写账单等）应以 `workflow_id + step_name + 业务操作标识` 作为幂等键。
 
-完整可执行 Worker 源码见 [examples/order/worker/main.go](examples/order/worker/main.go) 与 [examples/order/handlers.go](examples/order/handlers.go)（覆盖 4.2 全部 6 个步骤与 4.1 的 `order.fulfill` 步骤，并由 [examples/order/example_test.go](examples/order/example_test.go) 在真实 PostgreSQL 上端到端验证）：
+完整可执行 Worker 源码见 [examples/order/worker/main.go](examples/order/worker/main.go) 与 [examples/order/handlers.go](examples/order/handlers.go)（覆盖 4.2 全部 6 个步骤）：
 
 ```bash
 # 本地启动完整订单 Worker（加 -fail-coupon 可演示 ALL_SETTLED 容错降级）
 go run ./examples/order/worker -scheduler 127.0.0.1:9090 -slots 8 -fail-coupon
 
-# 另开终端提交 4.2 动态订单流水线并打印步骤详情与终态输出
-DATABASE_URL="$DATABASE_URL" go run ./examples/order/pipeline-demo
+# 另开终端通过 HTTP 提交 4.2 动态订单流水线并打印步骤详情与终态输出（无需 DATABASE_URL）
+go run ./examples/order/pipeline-demo
 ```
 
 核心启动与 Handler 注册结构（`examples/order/worker/main.go` 与 `examples/order/handlers.go` 节选）：
@@ -715,7 +619,7 @@ func main() {
 	defer conn.Close()
 
 	// 单进程可注册多个 TaskType / TaskVersion，最多同时并发执行 slots 个任务
-	handlers := append(order.PipelineHandlers(*failCoupon), order.FulfillHandlers()...)
+	handlers := order.PipelineHandlers(*failCoupon)
 	if err := worker.Run(ctx, workerpb.NewWorkerSchedulerClient(conn), *slots, handlers...); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
@@ -765,6 +669,7 @@ func handleAggregate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.A
 ```
 
 > **提示**：
+>
 > - `worker.Run` 内部空拉轮询由所有空闲槽位共享一个探测令牌（空转间隔 20ms，请求复杂度为 `O(handlers)` 而非 `O(slots × handlers)`），且空拉在服务端是纯只读查询，不会写入 `worker_session`。
 > - 单个 Handler 的 `Execute` 返回 `nil` error 即上报 `SUCCEEDED`，返回非 `nil` error 即上报 `FAILED`（其 `err.Error()` 写入失败原因）；SDK 会在暂态网络错误时原样重报直到收到确定回执。
 
@@ -774,13 +679,14 @@ func handleAggregate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.A
 
 如果业务 Worker 使用 Java、Python、Rust 等语言实现，可直接基于 [proto/workflow/worker/worker.proto](proto/workflow/worker/worker.proto) 生成客户端代码并实现以下 3 个 RPC：
 
-| RPC 方法 | 调用时机与核心契约 |
-| --- | --- |
-| `PullTask(PullTaskRequest)` | 携带 `instance_id`、`task_type`、`task_version`（`> 0`）。有任务时返回 `AssignedTask`（含 `execution_id`、`workflow_input`、`workflow_remaining_ms`、`dependencies`）；无任务时返回空响应。领取后进入 `WAITING`，**20 秒内**须发心跳或直接上报结果，否则被回收且不消耗重试次数。 |
-| `Heartbeat(HeartbeatRequest)` | 独立线程/协程**每秒**上报当前 `instance_id` 与全部在途 `active_execution_ids`（包括空闲时的空列表和等待 `ReportResult` 回执的执行）。首个心跳将步骤置为 `RUNNING` 并消耗 1 次尝试。服务端返回 `cancel_execution_ids`，客户端须立即取消对应执行。 |
-| `ReportResult(CompleteRequest)` | 上报 `SUCCEEDED`（可附带 `output`，`error_message` 须为空）或 `FAILED`（`output` 须为空）。遇到暂态错误可原样重报：`OK` / `FailedPrecondition`（租约已失）表示可结束重试，`AlreadyExists` 表示同一执行曾接受过冲突结果。 |
+| RPC 方法                          | 调用时机与核心契约                                                                                                                                                                                                                                                                                         |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PullTask(PullTaskRequest)`     | 携带 `instance_id`、`task_type`、`task_version`（`> 0`）。有任务时返回 `AssignedTask`（含 `execution_id`、`workflow_input`、`workflow_remaining_ms`、`dependencies`）；无任务时返回空响应。领取后进入 `WAITING`，**20 秒内**须发心跳或直接上报结果，否则被回收且不消耗重试次数。 |
+| `Heartbeat(HeartbeatRequest)`   | 独立线程/协程**每秒**上报当前 `instance_id` 与全部在途 `active_execution_ids`（包括空闲时的空列表和等待 `ReportResult` 回执的执行）。首个心跳将步骤置为 `RUNNING` 并消耗 1 次尝试。服务端返回 `cancel_execution_ids`，客户端须立即取消对应执行。                                           |
+| `ReportResult(CompleteRequest)` | 上报 `SUCCEEDED`（可附带 `output`，`error_message` 须为空）或 `FAILED`（`output` 须为空）。遇到暂态错误可原样重报：`OK` / `FailedPrecondition`（租约已失）表示可结束重试，`AlreadyExists` 表示同一执行曾接受过冲突结果。                                                                   |
 
 自研非 Go Worker 必须遵守的安全边界：
+
 1. **实例级失联防脑裂**：若连续 `< 20s`（推荐 `19s`）未收到覆盖在途执行的有效 `Heartbeat` 确认，立即取消本地全部在途任务，并**轮换生成新的 `instance_id`**，使旧会话彻底静默以便服务端按 20 秒门槛回收旧任务。
 2. **工作流剩余时间限制**：结合 `workflow_remaining_ms` 为本地执行设置截止时间，超时即中止。
 
@@ -790,15 +696,15 @@ func handleAggregate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.A
 
 #### 1. 调度后端（`cmd/app`）环境变量
 
-| 环境变量 | 必填 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `DATABASE_URL` | **是** | — | PostgreSQL 连接串；启动前执行 5 秒 `Ping` 探活。未显式配置时默认 `pool_max_conns=max(16, 4*NumCPU)`、`statement_timeout=30s`、`lock_timeout=5s`、`idle_in_transaction_session_timeout=30s`。 |
-| `HTTP_ADDR` | 否 | `:8080` | 业务 HTTP 监听地址（内置 `ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`IdleTimeout=60s`）。 |
-| `WORKER_GRPC_ADDR` | 否 | `127.0.0.1:9090` | Worker gRPC 监听地址；**非回环地址强制要求启用 mTLS**，否则拒绝启动。 |
-| `WORKER_GRPC_TLS_CERT` | 跨主机必填 | — | Scheduler gRPC 服务端证书文件路径（PEM），其 SAN 须匹配 Worker 连接时使用的主机名或 IP。 |
-| `WORKER_GRPC_TLS_KEY` | 跨主机必填 | — | Scheduler gRPC 服务端私钥文件路径（PEM）。 |
-| `WORKER_GRPC_CLIENT_CA` | 跨主机必填 | — | 验证 Worker 客户端证书的专用 Worker CA 文件路径（PEM）。 |
-| `WORKFLOW_RETENTION` | 否 | `168h`（7 天） | 终态工作流按 `completed_at` 级联清理的保留期；设为 `0` 关闭自动清理。 |
+| 环境变量                  | 必填         | 默认值             | 说明                                                                                                                                                                                                   |
+| ------------------------- | ------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `DATABASE_URL`          | **是** | —                 | PostgreSQL 连接串；启动前执行 5 秒 `Ping` 探活。未显式配置时默认 `pool_max_conns=max(16, 4*NumCPU)`、`statement_timeout=30s`、`lock_timeout=5s`、`idle_in_transaction_session_timeout=30s`。 |
+| `HTTP_ADDR`             | 否           | `:8080`          | 业务 HTTP 监听地址（内置 `ReadHeaderTimeout=5s`、`ReadTimeout=30s`、`IdleTimeout=60s`）。                                                                                                        |
+| `WORKER_GRPC_ADDR`      | 否           | `127.0.0.1:9090` | Worker gRPC 监听地址；**非回环地址强制要求启用 mTLS**，否则拒绝启动。                                                                                                                            |
+| `WORKER_GRPC_TLS_CERT`  | 跨主机必填   | —                 | Scheduler gRPC 服务端证书文件路径（PEM），其 SAN 须匹配 Worker 连接时使用的主机名或 IP。                                                                                                               |
+| `WORKER_GRPC_TLS_KEY`   | 跨主机必填   | —                 | Scheduler gRPC 服务端私钥文件路径（PEM）。                                                                                                                                                             |
+| `WORKER_GRPC_CLIENT_CA` | 跨主机必填   | —                 | 验证 Worker 客户端证书的专用 Worker CA 文件路径（PEM）。                                                                                                                                               |
+| `WORKFLOW_RETENTION`    | 否           | `168h`（7 天）   | 终态工作流按 `completed_at` 级联清理的保留期；设为 `0` 关闭自动清理。                                                                                                                              |
 
 #### 2. 跨主机 mTLS 部署示例
 
@@ -828,8 +734,9 @@ go run ./examples/order/worker \
 ```
 
 > **安全边界提示**：
+>
 > - **Worker gRPC**：受 `WORKER_GRPC_CLIENT_CA` 信任的任意客户端证书均可领取任意类型的就绪步骤，请使用**专用 Worker CA**，不要与泛用企业根 CA 混用。
-> - **业务 HTTP**：`POST /v1/submit`、`GET /v1/workflows/{id}`、`GET /v1/workflows/{id}/detail`、`POST /v1/workflows/{id}/cancel` 和 `GET /v1/workers/{instance_id}` 面向可信调用方；跨信任边界暴露时，应在网关层增加身份认证、租户隔离和工作流归属校验（尤其需保护 `POST /v1/workflows/{id}/cancel` 写操作与运维观测接口）。
+> - **业务 HTTP**：`POST /v1/workflows`、`GET /v1/workflows/{id}`、`GET /v1/workflows/{id}/detail`、`POST /v1/workflows/{id}/cancel` 和 `GET /v1/workers/{instance_id}` 面向可信调用方；跨信任边界暴露时，应在网关层增加身份认证、租户隔离和工作流归属校验（尤其需保护 `POST /v1/workflows`、`POST /v1/workflows/{id}/cancel` 写操作与运维观测接口）。
 
 #### 3. 高可用、扩缩容与优雅停机
 
@@ -855,10 +762,10 @@ go run ./examples/order/worker \
 
 ### 常见问题速查
 
-| 现象 | 常见原因 | 排查方向 |
-| --- | --- | --- |
-| 步骤长期停在 `READY`，无人执行 | Worker 未注册匹配的 `TaskType` + `TaskVersion`，或所有槽位已占满，或 `MaxConcurrency` 已达上限 | 用 `wf.Detail` 确认步骤状态；核对 `TaskDefinition.Type`/`Version` 与 Worker `Handler` 精确一致；检查 Worker 连接与日志。 |
-| 调度后端或 Worker 跨主机启动报错 | 非回环地址未完整配置三项 TLS 文件，或证书 SAN 与连接地址不匹配 | 同时配置 Cert / Key / CA；确认服务端证书 SAN 包含 Worker 连接用的域名或 IP。 |
-| 查询工作流返回 `404` / `ErrWorkflowNotFound` | `WorkflowID` 拼写错误，或工作流进入终态已超过 `WORKFLOW_RETENTION` 被维护循环清理 | 核对工作流 ID 与是否命中 `WORKFLOW_RETENTION` 清理周期。 |
-| 某步骤失败后同工作流其他步骤突然收到 `ctx` 取消 | 该步骤耗尽 `MaxAttempts` 且下游未全部声明 `ALL_SETTLED`，触发工作流原子失败 | 这是预期防浪费行为；若希望非核心分支失败后继续执行，请将其下游步骤设为 `JoinPolicy: workflow.JoinPolicyAllSettled`。 |
-| 业务接口偶发重复执行 | Worker 节点宕机、进程被杀或心跳失联超 20 秒，服务端自动回收并派发给其他 Worker 重试 | 属于 at-least-once 故障接管语义，确保 Handler 外部副作用幂等即可。 |
+| 现象                                              | 常见原因                                                                                             | 排查方向                                                                                                                         |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 步骤长期停在 `READY`，无人执行                  | Worker 未注册匹配的 `TaskType` + `TaskVersion`，或所有槽位已占满，或 `MaxConcurrency` 已达上限 | 用 `wf.Detail` 确认步骤状态；核对 `TaskDefinition.Type`/`Version` 与 Worker `Handler` 精确一致；检查 Worker 连接与日志。 |
+| 调度后端或 Worker 跨主机启动报错                  | 非回环地址未完整配置三项 TLS 文件，或证书 SAN 与连接地址不匹配                                       | 同时配置 Cert / Key / CA；确认服务端证书 SAN 包含 Worker 连接用的域名或 IP。                                                     |
+| 查询工作流返回 `404` / `ErrWorkflowNotFound`  | `WorkflowID` 拼写错误，或工作流进入终态已超过 `WORKFLOW_RETENTION` 被维护循环清理                | 核对工作流 ID 与是否命中 `WORKFLOW_RETENTION` 清理周期。                                                                       |
+| 某步骤失败后同工作流其他步骤突然收到 `ctx` 取消 | 该步骤耗尽 `MaxAttempts` 且下游未全部声明 `ALL_SETTLED`，触发工作流原子失败                      | 这是预期防浪费行为；若希望非核心分支失败后继续执行，请将其下游步骤设为 `JoinPolicy: workflow.JoinPolicyAllSettled`。           |
+| 业务接口偶发重复执行                              | Worker 节点宕机、进程被杀或心跳失联超 20 秒，服务端自动回收并派发给其他 Worker 重试                  | 属于 at-least-once 故障接管语义，确保 Handler 外部副作用幂等即可。                                                               |

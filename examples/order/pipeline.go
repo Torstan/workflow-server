@@ -19,11 +19,11 @@ type OrderRequest struct {
 	VIP     bool   `json:"vip"`
 }
 
-// SubmitDynamicOrderDAG builds and persists the 6-step order fulfillment DAG via the Go API.
-func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRequest) (string, error) {
+// BuildDynamicOrderDAG constructs the 6-step order fulfillment DAG request.
+func BuildDynamicOrderDAG(req OrderRequest) (workflow.CreateRequest, error) {
 	rawInput, err := json.Marshal(req)
 	if err != nil {
-		return "", err
+		return workflow.CreateRequest{}, err
 	}
 	fallbackBytes := []byte(`{"status":"degraded","reason":"workflow timeout"}`)
 
@@ -32,7 +32,7 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
 		priority = 100
 	}
 
-	return wf.Create(ctx, workflow.CreateRequest{
+	return workflow.CreateRequest{
 		Type:           "order.pipeline",
 		Version:        1,
 		Priority:       priority,
@@ -94,7 +94,16 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
 				MaxAttempts: 3,
 			},
 		},
-	})
+	}, nil
+}
+
+// SubmitDynamicOrderDAG builds and persists the 6-step order fulfillment DAG via the in-process Go API.
+func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRequest) (string, error) {
+	def, err := BuildDynamicOrderDAG(req)
+	if err != nil {
+		return "", err
+	}
+	return wf.Create(ctx, def)
 }
 
 // InspectAndCancelIfNeeded prints workflow detail and steps to out (defaults to os.Stdout)

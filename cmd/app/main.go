@@ -83,9 +83,7 @@ func run() error {
 		WorkflowRetention: retention,
 	}
 
-	business := app.New(wf)
-	// Register business app.Builder implementations here (see INTEGRATION.md and examples/order).
-	httpAPI := &app.HTTPServer{App: business, WorkerStatus: sched}
+	httpAPI := &app.HTTPServer{Workflow: wf, WorkerStatus: sched}
 	srv := newHTTPServer(getenv("HTTP_ADDR", ":8080"), httpAPI.Handler())
 	workerServer := scheduler.NewWorkerServer(sched, workerOptions...)
 

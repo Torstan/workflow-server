@@ -136,14 +136,14 @@
     <div class="stage" tabindex="0" aria-label="架构总图，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 622" xmlns="http://www.w3.org/2000/svg" role="group" aria-labelledby="map-title" aria-describedby="map-desc">
         <title id="map-title">从业务提交到最终结果的分层架构</title>
-        <desc id="map-desc">提交经 Builder 构建工作流，事务提交后返回 202 和工作流 ID。查询与取消按 ID 经 HTTPServer、workflow.Service 和 Scheduler 的私有 Store 读写 PostgreSQL；Worker 在线观测经可选 WorkerStatusReader 读取 worker_session。Worker 通过 gRPC 领取、续报和结算步骤。工作流请求、维护循环及 Worker RPC 共用 Scheduler 的私有 Store。</desc>
+        <desc id="map-desc">业务调用方经 POST /v1/workflows 直接提交动态 DAG，事务提交后返回 202 和 workflow_id。查询与取消按 ID 经 HTTPServer、workflow.Service 和 Scheduler 的私有 Store 读写 PostgreSQL；Worker 在线观测经可选 WorkerStatusReader 读取 worker_session。PostgreSQL 仅由调度服务进程直接访问。Worker 通过 gRPC 领取、续报和结算步骤。工作流请求、维护循环及 Worker RPC 共用 Scheduler 的私有 Store。</desc>
         <rect class="boundary" x="99" y="104" width="965" height="414" rx="4"/>
         <text class="layer edge-label" x="117" y="109">cmd/app 进程</text>
+        <text class="edge-label" x="117" y="523">进程边界：PostgreSQL 仅由本进程直接访问</text>
         <rect class="module-boundary" x="110" y="371" width="944" height="136" rx="4"/>
         <text class="layer module-title" x="126" y="390">Scheduler 模块</text>
         <text class="layer" x="22" y="42">调用方</text>
         <text class="layer" x="22" y="153">接入</text>
-        <text class="layer" x="22" y="235">业务</text>
         <text class="layer" x="22" y="320">引擎</text>
         <text class="layer" x="22" y="582">依赖</text>
         <path class="edge worker" d="M230 60 V123"/>
@@ -161,9 +161,8 @@
         <path class="edge reply" d="M428 123 V60"/>
         <path class="edge main" d="M628 60 V123"/>
         <path class="edge main reply" d="M648 123 V60"/>
-        <path class="edge" d="M530 171 V206"/>
-        <path class="edge" d="M530 254 V290"/>
-        <path class="edge main" d="M668 161 H689 V303 H668"/>
+        <path class="edge" d="M530 171 V290"/>
+        <path class="edge main" d="M668 161 H689 V314 H668"/>
         <path class="edge main" d="M668 141 H910 V386 H630 V401"/>
         <path class="edge main" d="M530 338 V401"/>
         <path class="edge main" d="M668 425 H751"/>
@@ -172,13 +171,12 @@
         <path class="edge maintenance" d="M230 449 V492 H874 V449"/>
         <text class="edge-label mono" x="248" y="359" text-anchor="end">Scheduler.Run</text>
         <text class="edge-label" x="439" y="486">处理期限、回收执行与清理</text>
-        <text class="edge-label mono" x="443" y="79">POST /v1/submit</text>
-        <text class="edge-label mono" x="443" y="98">202 + WorkflowID</text>
+        <text class="edge-label mono" x="443" y="79">POST /v1/workflows</text>
+        <text class="edge-label mono" x="443" y="98">202 + workflow_id</text>
         <text class="edge-label mono query-label" x="662" y="79">GET /v1/workflows/{id}[/detail] · /v1/workers/{id}</text>
         <text class="edge-label query-label" x="662" y="98">POST /v1/workflows/{id}/cancel · 200 状态/取消/活性</text>
-        <text class="edge-label mono" x="543" y="194">Submit</text>
-        <text class="edge-label mono" x="543" y="277">Create</text>
-        <text class="edge-label mono query-label" x="697" y="277">GetResult / Detail / Cancel</text>
+        <text class="edge-label mono" x="543" y="235">Create</text>
+        <text class="edge-label mono query-label" x="697" y="235">GetResult / Detail / Cancel</text>
         <text class="edge-label mono query-label" x="918" y="277">GetWorkerStatus</text>
         <text class="edge-label" x="543" y="357">创建、查询、取消</text>
         <text class="edge-label" x="710" y="415" text-anchor="middle">工作流读写</text>
@@ -187,17 +185,12 @@
         <a class="node" href="#submission" aria-label="业务调用方，查看提交与查询">
           <rect x="392" y="12" width="276" height="48" rx="4"/>
           <text class="node-title" x="408" y="32">业务调用方</text>
-          <text class="sub" x="408" y="53">保存 WorkflowID</text>
+          <text class="sub" x="408" y="53">仅经 HTTP 通信，保存 workflow_id</text>
         </a>
-        <a class="node" href="#submission" aria-label="HTTPServer，查看业务提交、查询、取消和 Worker 观测入口">
+        <a class="node" href="#submission" aria-label="HTTPServer，查看业务创建、查询、取消和 Worker 观测入口">
           <rect x="392" y="123" width="276" height="48" rx="4"/>
           <text class="node-title mono" x="408" y="143">HTTPServer</text>
-          <text class="sub" x="408" y="164">提交 · 查询 · 取消 · Worker 观测</text>
-        </a>
-        <a class="node" href="#submission" aria-label="业务服务和 Builder，查看 DAG 定义">
-          <rect x="392" y="206" width="276" height="48" rx="4"/>
-          <text class="node-title" x="408" y="226">业务提交与 Builder</text>
-          <text class="sub mono" x="408" y="247">business/app · 自定义 Builder</text>
+          <text class="sub" x="408" y="164">business/app · 创建 · 查询 · 取消 · 观测</text>
         </a>
         <a class="node" href="#submission" aria-label="workflow.Service，查看进程内接口">
           <rect x="392" y="290" width="276" height="48" rx="4"/>
@@ -234,7 +227,7 @@
     <div class="legend" aria-label="连线图例">
       <span>提交工作流</span><span class="query">按 ID 查询</span><span class="worker">Worker 调度</span><span class="maintenance">后台维护</span>
     </div>
-    <figcaption><span class="fig">图 1</span>提交响应等待工作流入库。查询每次按 ID 读取 PostgreSQL 中的工作流状态与汇总结果。<a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a> · <a href="#cross-instance-query">跨实例查询验证</a></figcaption>
+    <figcaption><span class="fig">图 1</span>PostgreSQL 仅由调度服务进程直接访问；外部调用方经 HTTP 创建工作流并按 <code>workflow_id</code> 查询状态与结果。<a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a> · <a href="DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit">DB 独占与 REST 收敛决策 D031</a> · <a href="#cross-instance-query">跨实例查询验证</a></figcaption>
   </figure>
   <div class="notes">
     <div><h3>PostgreSQL 不可用</h3><p>工作流提交、步骤推进和状态查询一并受阻。</p></div>
@@ -245,40 +238,34 @@
 
 <section id="submission" tabindex="-1">
   <h2>提交工作流并按 ID 查询</h2>
-  <p>业务方发送 <code>POST /v1/submit</code>，请求包含业务类型和 Base64 编码的 protobuf 业务消息。提交成功返回 HTTP 202、<code>WorkflowID</code> 和 <code>SUBMITTED</code>，随后可通过 <code>GET /v1/workflows/{id}</code> 查询持久化状态与结果，通过 <code>GET /v1/workflows/{id}/detail</code> 查询包含步骤状态、前置依赖边（<code>depends_on</code>）与汇聚策略（<code>join_policy</code>）的完整 DAG 快照，通过 <code>POST /v1/workflows/{id}/cancel</code> 原子取消运行中的工作流及未完成步骤，或通过 <code>GET /v1/workers/{instance_id}</code> 观测 Worker 最近心跳与在线状态。</p>
+  <p>业务方发送 <code>POST /v1/workflows</code>，请求直接声明动态 DAG 定义（含 <code>tasks</code>、<code>depends_on</code>、<code>join_policy</code>、<code>max_concurrency</code>、<code>timeout_ms</code> 及 Base64 编码的 <code>input</code>/<code>fallback</code>）。提交成功返回 HTTP 202（<code>Cache-Control: no-store</code>）、<code>workflow_id</code> 和 <code>RUNNING</code>，随后可通过 <code>GET /v1/workflows/{id}</code> 查询持久化状态与结果，通过 <code>GET /v1/workflows/{id}/detail</code> 查询包含步骤状态、前置依赖边（<code>depends_on</code>）与汇聚策略（<code>join_policy</code>）的完整 DAG 快照，通过 <code>POST /v1/workflows/{id}/cancel</code> 原子取消运行中的工作流及未完成步骤，或通过 <code>GET /v1/workers/{instance_id}</code> 观测 Worker 最近心跳与在线状态。</p>
   <figure>
     <div class="stage" tabindex="0" aria-label="工作流创建路径，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 172" role="img" aria-labelledby="submit-title" xmlns="http://www.w3.org/2000/svg">
-        <title id="submit-title">业务服务选择 Builder，调度器在事务中创建工作流，HTTP 入口返回 ID</title>
-        <path class="edge main" d="M205 72 H267"/><path class="edge main" d="M473 72 H536"/>
-        <path class="edge main" d="M738 72 H800"/><path class="edge main" d="M930 104 V147 H115 V104"/>
-        <text class="edge-label mono" x="236" y="62" text-anchor="middle">Submit</text>
-        <text class="edge-label mono" x="504" y="62" text-anchor="middle">Create</text>
-        <text class="edge-label" x="769" y="62" text-anchor="middle">建图</text>
-        <text class="edge-label" x="522" y="138" text-anchor="middle">事务提交后返回工作流 ID，状态全部持久化在 PostgreSQL</text>
+        <title id="submit-title">HTTPServer 接收动态 DAG 定义，调度器在事务中创建工作流并返回 workflow_id</title>
+        <path class="edge main" d="M296 72 H396"/><path class="edge main" d="M646 72 H746"/>
+        <path class="edge main" d="M893 104 V147 H171 V104"/>
+        <text class="edge-label mono" x="346" y="62" text-anchor="middle">Create</text>
+        <text class="edge-label" x="696" y="62" text-anchor="middle">校验并建图</text>
+        <text class="edge-label" x="532" y="138" text-anchor="middle">事务提交后返回 202 + workflow_id，状态全部持久化在 PostgreSQL</text>
         <g class="node">
-          <rect x="26" y="42" width="179" height="62" rx="4"/>
-          <text class="node-title mono" x="115" y="67" text-anchor="middle">HTTPServer</text>
-          <text class="sub mono" x="115" y="88" text-anchor="middle">POST /v1/submit</text>
+          <rect x="46" y="42" width="250" height="62" rx="4"/>
+          <text class="node-title mono" x="171" y="67" text-anchor="middle">HTTPServer</text>
+          <text class="sub mono" x="171" y="88" text-anchor="middle">POST /v1/workflows</text>
         </g>
         <g class="node">
-          <rect x="267" y="42" width="206" height="62" rx="4"/>
-          <text class="node-title" x="370" y="67" text-anchor="middle">业务服务与 Builder</text>
-          <text class="sub" x="370" y="88" text-anchor="middle">验证业务输入并生成 DAG</text>
-        </g>
-        <g class="node">
-          <rect x="536" y="42" width="202" height="62" rx="4"/>
-          <text class="node-title mono" x="637" y="67" text-anchor="middle">workflow.Service</text>
-          <text class="sub" x="637" y="88" text-anchor="middle">转换为调度器命令</text>
+          <rect x="396" y="42" width="250" height="62" rx="4"/>
+          <text class="node-title mono" x="521" y="67" text-anchor="middle">workflow.Service</text>
+          <text class="sub" x="521" y="88" text-anchor="middle">转换为调度器命令</text>
         </g>
         <g class="node core">
-          <rect x="800" y="42" width="260" height="62" rx="4"/>
-          <text class="node-title" x="930" y="67" text-anchor="middle">Scheduler / Postgres Store</text>
-          <text class="sub" x="930" y="88" text-anchor="middle">写入工作流、步骤和依赖边</text>
+          <rect x="746" y="42" width="294" height="62" rx="4"/>
+          <text class="node-title" x="893" y="67" text-anchor="middle">Scheduler / Postgres Store</text>
+          <text class="sub" x="893" y="88" text-anchor="middle">校验 DAG 并写入工作流、步骤与依赖边</text>
         </g>
       </svg>
     </div>
-    <figcaption><span class="fig">图 2</span>Scheduler 先验证非空步骤列表、非空步骤类型、所有步骤的版本（1 至 2147483647）及 <code>max_concurrency</code>、<code>max_attempts</code> 与整数版本/优先级均落在 PostgreSQL <code>int32</code> 合法范围内且 <code>JoinPolicy</code> 合法，工作流总期限按数据库 <code>clock_timestamp()</code> 锚定。创建事务写入 <code>RUNNING</code> 的 <code>workflow</code>、初始 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>，按提交的依赖图完成拓扑检查后一起提交。遇到依赖环则回滚。 <a href="DECISIONS.md#d017-创建事务中按提交图校验依赖环">建图决策 D017</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a> · <a href="DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷">D021</a> · <a href="workflow/scheduler/internal/store/postgres.go">创建事务</a></figcaption>
+    <figcaption><span class="fig">图 2</span>Scheduler 先验证非空步骤列表、非空步骤类型、字段长度、所有步骤的版本（1 至 2147483647）及 <code>max_concurrency</code>、<code>max_attempts</code> 与整数版本/优先级均落在 PostgreSQL <code>int32</code> 合法范围内且 <code>JoinPolicy</code> 合法，并完成键唯一性、依赖引用与无环拓扑校验（非法输入统一包装为 <code>ErrInvalidWorkflow</code> 并由 HTTP 映射为 400）；工作流总期限按数据库 <code>clock_timestamp()</code> 锚定，单事务写入 <code>RUNNING</code> 的 <code>workflow</code>、无依赖 <code>READY</code> / 有依赖 <code>BLOCKED</code> 的 <code>task</code> 和 <code>task_dependency</code>。 <a href="DECISIONS.md#d017-创建事务中按提交图校验依赖环">建图决策 D017</a> · <a href="DECISIONS.md#d020-统一数据库时钟源修复领取依赖一致性与调度回调边界">D020</a> · <a href="DECISIONS.md#d021-聚焦高价值纯决策核的-gobra-验证并修复整数边界缺陷">D021</a> · <a href="DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit">D031</a> · <a href="workflow/scheduler/internal/store/postgres.go">创建事务</a></figcaption>
   </figure>
   <figure id="query-after-restart" tabindex="-1">
     <div class="stage" tabindex="0" aria-label="后端重启后的查询时序，可横向滚动">
@@ -294,9 +281,9 @@
         <path class="edge main" d="M644 335 H958"/>
         <path class="edge main reply" d="M958 369 H644"/>
         <path class="edge main reply" d="M644 403 H121"/>
-        <text class="edge-label mono" x="240" y="89" text-anchor="middle">POST /v1/submit</text>
+        <text class="edge-label mono" x="240" y="89" text-anchor="middle">POST /v1/workflows</text>
         <text class="edge-label" x="659" y="121" text-anchor="middle">提交建图事务</text>
-        <text class="edge-label mono" x="240" y="153" text-anchor="middle">202 + WorkflowID</text>
+        <text class="edge-label mono" x="240" y="153" text-anchor="middle">202 + workflow_id</text>
         <text class="edge-label" x="659" y="193" text-anchor="middle">写入 Worker 结果并汇总工作流终态</text>
         <text class="edge-label" x="341" y="233" text-anchor="end">原后端退出</text>
         <text class="node-title" x="360" y="234" text-anchor="middle">×</text>
@@ -332,21 +319,15 @@
   <figure>
     <div class="stage flow" role="img" aria-label="业务 DAG 的步骤定义与上游依赖透传示例，基于 examples/order。">
       <div class="track">
-        <div><strong><code>order.fulfill</code></strong><small><code>StringValue</code></small></div>
-        <div><strong><code>validate</code> · order_validate</strong><small>读取 <code>workflow_input</code></small></div>
-        <div><strong><code>dispatch</code> · order_dispatch</strong><small>读取 <code>dependencies["validate"]</code></small></div>
-        <div><strong><code>ResultTaskKey</code></strong><small>来自 <code>dispatch</code> 步骤</small></div>
-      </div>
-      <div class="track">
         <div><strong><code>order.pipeline</code></strong><small><code>OrderRequestJSON</code></small></div>
         <div><strong><code>validate → 3 路并行</code></strong><small><code>inventory / pricing v2 / coupon</code></small></div>
         <div><strong><code>aggregate</code> · ALL_SETTLED</strong><small>读取 <code>dependencies[*]</code> 容错降级</small></div>
         <div><strong><code>dispatch</code></strong><small>写入终态结果</small></div>
       </div>
     </div>
-    <figcaption><span class="fig">图 3</span>业务方通过注册 <code>Builder</code> 或调用 <code>workflow.Service.Create</code> 定义 DAG 并指定结果步骤。worker 执行前置步骤后，Scheduler 在下游领取时透传工作流输入和直接前置结果；工作流到期时使用配置的 fallback。</figcaption>
+    <figcaption><span class="fig">图 3</span>业务方通过 <code>POST /v1/workflows</code>（或自建调度后端进程内调用 <code>workflow.Service.Create</code>）定义动态 DAG 并指定结果步骤。worker 执行前置步骤后，Scheduler 在下游领取时透传工作流输入和直接前置结果；工作流到期时使用配置的 fallback。</figcaption>
   </figure>
-  <p class="refs"><a href="cmd/app/main.go">cmd/app · main</a><a href="business/app/http.go">HTTPServer.Handler</a><a href="business/app/service.go">Service.Submit</a><a href="examples/order/builder.go">order.FulfillBuilder</a><a href="examples/order/pipeline.go">order.SubmitDynamicOrderDAG</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a></p>
+  <p class="refs"><a href="cmd/app/main.go">cmd/app · main</a><a href="business/app/http.go">HTTPServer.Handler</a><a href="examples/order/pipeline.go">order.BuildDynamicOrderDAG</a><a href="examples/order/http_client.go">order.CreateWorkflow</a><a href="workflow/service.go">workflow.Service</a><a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a><a href="DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit">REST 收敛决策 D031</a></p>
 </section>
 
 <section id="scheduler" tabindex="-1">
@@ -422,10 +403,10 @@
 <section id="sources" tabindex="-1">
   <h2>源码、契约与运行边界</h2>
   <ul class="source-list">
-    <li>后端注册业务 HTTP <code>POST /v1/submit</code>、<code>GET /v1/workflows/{id}</code>、<code>GET /v1/workflows/{id}/detail</code>、<code>POST /v1/workflows/{id}/cancel</code>、<code>GET /v1/workers/{instance_id}</code> 和三个 worker gRPC 方法，不维护进程内主动回调队列。业务 HTTP 面向可信调用方；<code>GET /v1/workers/{instance_id}</code> 通过可选 <code>WorkerStatusReader</code> 接口委托给 <code>Scheduler.GetWorkerStatus</code>。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="workflow/scheduler/worker.go">Worker 活性查询</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">D014</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">移除回调决策 D024</a></li>
+    <li>后端注册业务 HTTP <code>POST /v1/workflows</code>、<code>GET /v1/workflows/{id}</code>、<code>GET /v1/workflows/{id}/detail</code>、<code>POST /v1/workflows/{id}/cancel</code>、<code>GET /v1/workers/{instance_id}</code> 和三个 worker gRPC 方法，不维护进程内主动回调队列。PostgreSQL 仅由调度服务进程直接访问；业务 HTTP 面向可信调用方；<code>GET /v1/workers/{instance_id}</code> 通过可选 <code>WorkerStatusReader</code> 接口委托给 <code>Scheduler.GetWorkerStatus</code>。 <a href="business/app/http.go">业务 HTTP 路由</a> · <a href="workflow/service.go">Workflow Go API</a> · <a href="workflow/scheduler/worker.go">Worker 活性查询</a> · <a href="proto/workflow/worker/worker.proto">worker gRPC</a> · <a href="DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置">D014</a> · <a href="DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果">移除回调决策 D024</a> · <a href="DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit">DB 独占与 REST 收敛决策 D031</a></li>
     <li>worker 领取、心跳、重试与回收的决策记录于 D006，近期包与类型收敛见 D019。 <a href="ARCHITECTURE.md">架构约束</a> · <a href="DECISIONS.md">架构决策</a> · <a href="DECISIONS.md#d019-收敛历史残留包死字段与跨层重复类型">收敛决策 D019</a> · <a href="README.md">工作流运行与配置</a></li>
-    <li>仓库通过真实 PostgreSQL 双实例契约测试与随机状态机属性测试验证调度与协议行为。 <a href="tests/contract_postgres/workflow_contract_test.go">调度行为</a> · <a href="tests/contract_postgres/stateful_pbt_test.go">状态机属性测试</a> · <a href="tests/contract_postgres/workflow_query_test.go">跨 HTTP 实例查询</a></li>
-    <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/submit</code> 向 A 提交，随后关闭 A 的 HTTP 入口。用例通过 B 的 <code>/workflow.worker.WorkerScheduler/PullTask</code> 和 <code>/workflow.worker.WorkerScheduler/ReportResult</code> 执行两步，再用 B 的 <code>GET /v1/workflows/{id}</code> 核对结果字节。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/contract_postgres/workflow_query_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>
+    <li>仓库通过真实 PostgreSQL 双实例契约测试、随机状态机属性测试与黑盒 E2E 验证调度与协议行为。 <a href="tests/contract_postgres/pull_contract_test.go">Pull 契约</a> · <a href="tests/contract_postgres/stateful_pbt_test.go">状态机属性测试</a> · <a href="tests/e2e/generality_test.go">跨 HTTP 实例查询</a></li>
+    <li id="cross-instance-query">跨实例用例通过 <code>POST /v1/workflows</code> 向 A 提交动态 DAG，随后关闭 A 的 HTTP 入口。用例通过独立 Worker 连接 B 的 gRPC 执行步骤，再用 B 的 <code>GET /v1/workflows/{id}</code>、<code>/detail</code> 与 <code>POST /cancel</code> 核对终态输出与控制契约。两个 Scheduler 共享测试 PostgreSQL。 <a href="tests/e2e/generality_test.go">测试用例</a> · <a href="README.md#跨实例查询验证">运行方式</a></li>
   </ul>
   <p class="lead">图示依据仓库源码和默认配置。部署拓扑、现场配置与外部服务可用性需以部署环境为准。</p>
 </section>

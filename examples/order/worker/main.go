@@ -38,7 +38,7 @@ func main() {
 	}
 	defer conn.Close()
 
-	handlers := append(order.PipelineHandlers(*failCoupon), order.FulfillHandlers()...)
+	handlers := order.PipelineHandlers(*failCoupon)
 	if err := worker.Run(ctx, workerpb.NewWorkerSchedulerClient(conn), *slots, handlers...); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}

@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,43 +40,64 @@ type API interface {
 	Cancel(context.Context, string) (bool, error)
 }
 
-var ErrWorkflowNotFound = errors.New("workflow not found")
+var (
+	ErrWorkflowNotFound = errors.New("workflow not found")
+	ErrInvalidWorkflow  = store.ErrInvalidWorkflow
+)
+
+const (
+	maxWorkflowTypeLen = 64
+	maxTaskTypeLen     = 64
+	maxTaskKeyLen      = 128
+)
 
 type Scheduler struct{ repo *store.Postgres }
 
 func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error) {
 	if c.Timeout <= 0 {
-		return "", errors.New("workflow timeout must be > 0")
+		return "", fmt.Errorf("%w: workflow timeout must be > 0", ErrInvalidWorkflow)
 	}
 	if c.MaxConcurrency <= 0 {
-		return "", errors.New("max_concurrency must be > 0")
+		return "", fmt.Errorf("%w: max_concurrency must be > 0", ErrInvalidWorkflow)
 	}
 	if c.MaxConcurrency > math.MaxInt32 {
-		return "", fmt.Errorf("max_concurrency %d exceeds %d", c.MaxConcurrency, math.MaxInt32)
+		return "", fmt.Errorf("%w: max_concurrency %d exceeds %d", ErrInvalidWorkflow, c.MaxConcurrency, math.MaxInt32)
 	}
 	if len(c.Tasks) == 0 {
-		return "", errors.New("workflow requires at least one task")
+		return "", fmt.Errorf("%w: workflow requires at least one task", ErrInvalidWorkflow)
+	}
+	if utf8.RuneCountInString(c.Type) > maxWorkflowTypeLen {
+		return "", fmt.Errorf("%w: workflow type exceeds %d characters", ErrInvalidWorkflow, maxWorkflowTypeLen)
+	}
+	if utf8.RuneCountInString(c.ResultTaskKey) > maxTaskKeyLen {
+		return "", fmt.Errorf("%w: result_task_key exceeds %d characters", ErrInvalidWorkflow, maxTaskKeyLen)
 	}
 	if c.Version < math.MinInt32 || c.Version > math.MaxInt32 {
-		return "", fmt.Errorf("workflow version %d out of int32 range", c.Version)
+		return "", fmt.Errorf("%w: workflow version %d out of int32 range", ErrInvalidWorkflow, c.Version)
 	}
 	if c.Priority < math.MinInt32 || c.Priority > math.MaxInt32 {
-		return "", fmt.Errorf("workflow priority %d out of int32 range", c.Priority)
+		return "", fmt.Errorf("%w: workflow priority %d out of int32 range", ErrInvalidWorkflow, c.Priority)
 	}
 	id := newID()
 	ts := make([]store.NewTask, 0, len(c.Tasks))
 	for _, t := range c.Tasks {
+		if utf8.RuneCountInString(t.Key) > maxTaskKeyLen {
+			return "", fmt.Errorf("%w: step %q key exceeds %d characters", ErrInvalidWorkflow, t.Key, maxTaskKeyLen)
+		}
 		if strings.TrimSpace(t.Type) == "" {
-			return "", fmt.Errorf("step %q requires a non-empty task type", t.Key)
+			return "", fmt.Errorf("%w: step %q requires a non-empty task type", ErrInvalidWorkflow, t.Key)
+		}
+		if utf8.RuneCountInString(t.Type) > maxTaskTypeLen {
+			return "", fmt.Errorf("%w: step %q task type exceeds %d characters", ErrInvalidWorkflow, t.Key, maxTaskTypeLen)
 		}
 		if t.Version < 1 || t.Version > math.MaxInt32 {
-			return "", fmt.Errorf("step %q has version %d, want 1..%d", t.Key, t.Version, math.MaxInt32)
+			return "", fmt.Errorf("%w: step %q has version %d, want 1..%d", ErrInvalidWorkflow, t.Key, t.Version, math.MaxInt32)
 		}
 		if t.Priority < math.MinInt32 || t.Priority > math.MaxInt32 {
-			return "", fmt.Errorf("step %q has priority %d out of int32 range", t.Key, t.Priority)
+			return "", fmt.Errorf("%w: step %q has priority %d out of int32 range", ErrInvalidWorkflow, t.Key, t.Priority)
 		}
 		if t.MaxAttempts > math.MaxInt32 {
-			return "", fmt.Errorf("step %q has max_attempts %d, want <= %d", t.Key, t.MaxAttempts, math.MaxInt32)
+			return "", fmt.Errorf("%w: step %q has max_attempts %d, want <= %d", ErrInvalidWorkflow, t.Key, t.MaxAttempts, math.MaxInt32)
 		}
 		if t.MaxAttempts <= 0 {
 			t.MaxAttempts = 3
@@ -85,7 +107,7 @@ func (s *Scheduler) Create(ctx context.Context, c CreateCommand) (string, error)
 			joinPolicy = model.JoinPolicyAllSucceeded
 		}
 		if joinPolicy != model.JoinPolicyAllSucceeded && joinPolicy != model.JoinPolicyAllSettled {
-			return "", fmt.Errorf("step %q has unsupported join policy %q", t.Key, t.JoinPolicy)
+			return "", fmt.Errorf("%w: step %q has unsupported join policy %q", ErrInvalidWorkflow, t.Key, t.JoinPolicy)
 		}
 		ts = append(ts, store.NewTask{ID: newID(), Key: t.Key, Type: t.Type, Version: t.Version,
 			DependsOn: t.DependsOn, JoinPolicy: joinPolicy, Priority: t.Priority, MaxAttempts: t.MaxAttempts})

@@ -12,6 +12,9 @@ import (
 	"workflowmvp/workflow/internal/model"
 )
 
+// ErrInvalidWorkflow marks caller-provided workflow definition or DAG errors.
+var ErrInvalidWorkflow = errors.New("invalid workflow")
+
 // Postgres locks workflow rows before task rows when a transaction updates both.
 type Postgres struct{ DB *pgxpool.Pool }
 type NewTask struct {
@@ -24,7 +27,7 @@ type NewTask struct {
 
 func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout time.Duration, tasks []NewTask) error {
 	if timeout <= 0 {
-		return errors.New("workflow timeout must be > 0")
+		return fmt.Errorf("%w: workflow timeout must be > 0", ErrInvalidWorkflow)
 	}
 	timeoutUS := timeout.Microseconds()
 	if timeoutUS <= 0 {
@@ -36,10 +39,10 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout
 	ids := make(map[string]string, len(tasks))
 	for _, t := range tasks {
 		if t.Key == "" {
-			return errors.New("task key required")
+			return fmt.Errorf("%w: task key required", ErrInvalidWorkflow)
 		}
 		if _, ok := ids[t.Key]; ok {
-			return fmt.Errorf("duplicate task key %s", t.Key)
+			return fmt.Errorf("%w: duplicate task key %s", ErrInvalidWorkflow, t.Key)
 		}
 		ids[t.Key] = t.ID
 		status := model.Ready
@@ -52,13 +55,24 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout
 			t.ID, w.ID, t.Key, t.Type, t.Version, status, t.JoinPolicy, w.Priority, t.Priority, t.MaxAttempts)
 	}
 	for _, t := range tasks {
+		seenDeps := make(map[string]struct{}, len(t.DependsOn))
 		for _, p := range t.DependsOn {
 			pid, ok := ids[p]
 			if !ok {
-				return fmt.Errorf("unknown dependency %s", p)
+				return fmt.Errorf("%w: unknown dependency %s", ErrInvalidWorkflow, p)
 			}
+			if p == t.Key {
+				return fmt.Errorf("%w: self dependency %s", ErrInvalidWorkflow, p)
+			}
+			if _, dup := seenDeps[p]; dup {
+				return fmt.Errorf("%w: duplicate dependency %s on %s", ErrInvalidWorkflow, p, t.Key)
+			}
+			seenDeps[p] = struct{}{}
 			batch.Queue(`INSERT INTO task_dependency(task_id,depends_on_task_id) VALUES($1,$2)`, t.ID, pid)
 		}
+	}
+	if e := validateAcyclic(tasks); e != nil {
+		return e
 	}
 	tx, e := s.DB.Begin(ctx)
 	if e != nil {
@@ -66,9 +80,6 @@ func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout
 	}
 	defer tx.Rollback(ctx)
 	if e = tx.SendBatch(ctx, batch).Close(); e != nil {
-		return e
-	}
-	if e = validateAcyclic(tasks); e != nil {
 		return e
 	}
 	return tx.Commit(ctx)
@@ -109,7 +120,7 @@ func validateAcyclic(tasks []NewTask) error {
 		}
 	}
 	if len(ready) != len(tasks) {
-		return errors.New("dependency cycle")
+		return fmt.Errorf("%w: dependency cycle", ErrInvalidWorkflow)
 	}
 	return nil
 }

@@ -1,3 +1,4 @@
+// Package order contains runnable business integration examples referenced by INTEGRATION.md.
 package order
 
 import (
@@ -8,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+
+	"workflowmvp/workflow"
 )
 
 // QueryResponse mirrors the JSON payload returned by GET /v1/workflows/{id}.
@@ -26,26 +30,88 @@ type QueryResponse struct {
 	} `json:"result"`
 }
 
-// SubmitOrder submits an "order.fulfill" workflow via POST /v1/submit and returns its workflow ID.
-func SubmitOrder(ctx context.Context, baseURL string, input proto.Message) (string, error) {
-	env, err := anypb.New(input)
-	if err != nil {
-		return "", err
+// WorkflowDetail mirrors the JSON payload returned by GET /v1/workflows/{id}/detail.
+type WorkflowDetail struct {
+	WorkflowID   string         `json:"workflow_id"`
+	Type         string         `json:"type"`
+	Version      int            `json:"version"`
+	Status       string         `json:"status"`
+	DeadlineAt   time.Time      `json:"deadline_at"`
+	ErrorMessage string         `json:"error_message"`
+	Steps        []WorkflowStep `json:"steps"`
+}
+
+// WorkflowStep mirrors each step entry returned by GET /v1/workflows/{id}/detail.
+type WorkflowStep struct {
+	Name                    string   `json:"name"`
+	Status                  string   `json:"status"`
+	Message                 string   `json:"message"`
+	DependsOn               []string `json:"depends_on"`
+	JoinPolicy              string   `json:"join_policy"`
+	StateChangedAtUnixMicro int64    `json:"state_changed_at_unix_micro"`
+}
+
+type createEnvelopeJSON struct {
+	TypeURL string `json:"type_url"`
+	Payload []byte `json:"payload"`
+}
+
+type createTaskJSON struct {
+	Key         string              `json:"key"`
+	Type        string              `json:"type"`
+	Version     int                 `json:"version"`
+	DependsOn   []string            `json:"depends_on,omitempty"`
+	JoinPolicy  workflow.JoinPolicy `json:"join_policy,omitempty"`
+	Priority    int                 `json:"priority,omitempty"`
+	MaxAttempts int                 `json:"max_attempts,omitempty"`
+}
+
+type createWorkflowJSON struct {
+	Type           string              `json:"type"`
+	Version        int                 `json:"version"`
+	Priority       int                 `json:"priority,omitempty"`
+	MaxConcurrency int                 `json:"max_concurrency"`
+	TimeoutMS      int64               `json:"timeout_ms"`
+	Input          *createEnvelopeJSON `json:"input,omitempty"`
+	Fallback       *createEnvelopeJSON `json:"fallback,omitempty"`
+	ResultTaskKey  string              `json:"result_task_key,omitempty"`
+	Tasks          []createTaskJSON    `json:"tasks"`
+}
+
+// CreateWorkflow submits a dynamic workflow DAG via POST /v1/workflows and returns its workflow ID.
+func CreateWorkflow(ctx context.Context, baseURL string, def workflow.CreateRequest) (string, error) {
+	payload := createWorkflowJSON{
+		Type:           def.Type,
+		Version:        def.Version,
+		Priority:       def.Priority,
+		MaxConcurrency: def.MaxConcurrency,
+		TimeoutMS:      def.Timeout.Milliseconds(),
+		ResultTaskKey:  def.ResultTaskKey,
+		Tasks:          make([]createTaskJSON, len(def.Tasks)),
 	}
-	body, err := json.Marshal(struct {
-		Type    string `json:"type"`
-		TypeURL string `json:"type_url"`
-		Payload []byte `json:"payload"`
-	}{
-		Type:    "order.fulfill",
-		TypeURL: env.GetTypeUrl(),
-		Payload: env.GetValue(),
-	})
+	if def.Input.TypeURL != "" || len(def.Input.Data) > 0 {
+		payload.Input = &createEnvelopeJSON{TypeURL: def.Input.TypeURL, Payload: def.Input.Data}
+	}
+	if def.Fallback.TypeURL != "" || len(def.Fallback.Data) > 0 {
+		payload.Fallback = &createEnvelopeJSON{TypeURL: def.Fallback.TypeURL, Payload: def.Fallback.Data}
+	}
+	for i, t := range def.Tasks {
+		payload.Tasks[i] = createTaskJSON{
+			Key:         t.Key,
+			Type:        t.Type,
+			Version:     t.Version,
+			DependsOn:   t.DependsOn,
+			JoinPolicy:  t.JoinPolicy,
+			Priority:    t.Priority,
+			MaxAttempts: t.MaxAttempts,
+		}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 
-	url := strings.TrimRight(baseURL, "/") + "/v1/submit"
+	url := strings.TrimRight(baseURL, "/") + "/v1/workflows"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -60,19 +126,89 @@ func SubmitOrder(ctx context.Context, baseURL string, input proto.Message) (stri
 
 	if resp.StatusCode != http.StatusAccepted {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("submit failed: status=%d body=%q", resp.StatusCode, msg)
+		return "", fmt.Errorf("create workflow failed: status=%d body=%q", resp.StatusCode, msg)
 	}
-	var accepted struct {
-		WorkflowID string `json:"WorkflowID"`
-		Status     string `json:"Status"`
+	var created struct {
+		WorkflowID string `json:"workflow_id"`
+		Status     string `json:"status"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&accepted); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
 		return "", err
 	}
-	if accepted.WorkflowID == "" {
-		return "", errors.New("submit returned empty workflow ID")
+	if created.WorkflowID == "" {
+		return "", errors.New("create workflow returned empty workflow_id")
 	}
-	return accepted.WorkflowID, nil
+	return created.WorkflowID, nil
+}
+
+// GetWorkflowDetail fetches step-level progress and DAG topology via GET /v1/workflows/{id}/detail.
+func GetWorkflowDetail(ctx context.Context, baseURL, workflowID string) (WorkflowDetail, error) {
+	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID + "/detail"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return WorkflowDetail{}, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return WorkflowDetail{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return WorkflowDetail{}, fmt.Errorf("workflow %s not found", workflowID)
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return WorkflowDetail{}, fmt.Errorf("detail status=%d body=%q", resp.StatusCode, msg)
+	}
+	var detail WorkflowDetail
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+		return WorkflowDetail{}, fmt.Errorf("decode detail response: %w", err)
+	}
+	return detail, nil
+}
+
+// CancelWorkflow requests atomic workflow cancellation via POST /v1/workflows/{id}/cancel.
+func CancelWorkflow(ctx context.Context, baseURL, workflowID string) (bool, error) {
+	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID + "/cancel"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return false, fmt.Errorf("workflow %s not found", workflowID)
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return false, fmt.Errorf("cancel status=%d body=%q", resp.StatusCode, msg)
+	}
+	var res struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return false, fmt.Errorf("decode cancel response: %w", err)
+	}
+	return res.Cancelled, nil
+}
+
+// PrintWorkflowDetail formats a WorkflowDetail snapshot to out (defaults to os.Stdout).
+func PrintWorkflowDetail(out io.Writer, detail WorkflowDetail) {
+	if out == nil {
+		out = os.Stdout
+	}
+	fmt.Fprintf(out, "Workflow %s [%s] status=%s deadline=%s\n",
+		detail.WorkflowID, detail.Type, detail.Status, detail.DeadlineAt.UTC().Format(time.RFC3339))
+	for _, step := range detail.Steps {
+		changedAt := time.UnixMicro(step.StateChangedAtUnixMicro).UTC().Format(time.RFC3339)
+		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q\n",
+			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message)
+	}
 }
 
 // WaitResult polls GET /v1/workflows/{id} until the workflow reaches a terminal status.

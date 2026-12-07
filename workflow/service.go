@@ -10,6 +10,9 @@ import (
 // ErrWorkflowNotFound is returned by Get, GetResult, Detail, and Cancel for an unknown workflow ID.
 var ErrWorkflowNotFound = scheduler.ErrWorkflowNotFound
 
+// ErrInvalidWorkflow is returned by Create when the workflow definition or DAG is invalid.
+var ErrInvalidWorkflow = scheduler.ErrInvalidWorkflow
+
 type CreateRequest struct {
 	Type                              string
 	Version, Priority, MaxConcurrency int

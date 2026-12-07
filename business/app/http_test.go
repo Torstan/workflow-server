@@ -1,13 +1,18 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -43,12 +48,6 @@ func (f stubWorkerStatusFunc) GetWorkerStatus(ctx context.Context, id string) (t
 	return f(ctx, id)
 }
 
-type stubBuilder struct{}
-
-func (stubBuilder) Build(context.Context, Request) (workflow.CreateRequest, error) {
-	return workflow.CreateRequest{}, nil
-}
-
 func serveReq(h http.Handler, method, target, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
@@ -56,33 +55,87 @@ func serveReq(h http.Handler, method, target, body string) *httptest.ResponseRec
 }
 
 func newTestServer(svc stubWorkflowService, ws WorkerStatusReader) http.Handler {
-	appSvc := New(svc)
-	appSvc.Register("test", stubBuilder{})
-	return (&HTTPServer{App: appSvc, WorkerStatus: ws, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}).Handler()
+	return (&HTTPServer{Workflow: svc, WorkerStatus: ws, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}).Handler()
 }
 
-func TestHTTPSubmitValidationAndErrorMapping(t *testing.T) {
+func TestHTTPWorkflowCreateValidationAndErrorMapping(t *testing.T) {
 	var calls atomic.Int32
+	var gotReq workflow.CreateRequest
 	h := newTestServer(stubWorkflowService{
-		create: func(context.Context, workflow.CreateRequest) (string, error) { calls.Add(1); return "wf-1", nil },
+		create: func(_ context.Context, r workflow.CreateRequest) (string, error) {
+			calls.Add(1)
+			gotReq = r
+			return "wf-1", nil
+		},
 	}, nil)
+
+	if rec := serveReq(h, http.MethodPost, "/v1/submit", `{"type":"test"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("removed /v1/submit returned HTTP %d, want 404", rec.Code)
+	}
+
 	for _, tc := range []struct {
 		method, body string
 		want         int
 	}{
 		{http.MethodGet, "", http.StatusMethodNotAllowed},
 		{http.MethodPost, `{bad-json`, http.StatusBadRequest},
-		{http.MethodPost, `{"type":"unknown"}`, http.StatusBadRequest},
-		{http.MethodPost, `{"type":"test"}{"trailing":true}`, http.StatusBadRequest},
-		{http.MethodPost, `{"type":"test","payload":"` + strings.Repeat("a", (4<<20)+1) + `"}`, http.StatusRequestEntityTooLarge},
-		{http.MethodPost, `{"type":"test"}` + strings.Repeat(" ", (4<<20)+1), http.StatusRequestEntityTooLarge},
+		{http.MethodPost, `{"max_concurrency":1,"timeout_ms":1000,"tasks":[{"key":"s","type":"t","version":1}]}{"trailing":true}`, http.StatusBadRequest},
+		{http.MethodPost, `{"max_concurrency":1,"timeout_ms":0,"tasks":[{"key":"s","type":"t","version":1}]}`, http.StatusBadRequest},
+		{http.MethodPost, `{"max_concurrency":1,"timeout_ms":-50,"tasks":[{"key":"s","type":"t","version":1}]}`, http.StatusBadRequest},
+		{http.MethodPost, fmt.Sprintf(`{"max_concurrency":1,"timeout_ms":%d,"tasks":[{"key":"s","type":"t","version":1}]}`, int64(math.MaxInt64)), http.StatusBadRequest},
+		{http.MethodPost, `{"type":"` + strings.Repeat("a", (4<<20)+1) + `"}`, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, `{}` + strings.Repeat(" ", (4<<20)+1), http.StatusRequestEntityTooLarge},
 	} {
-		if rec := serveReq(h, tc.method, "/v1/submit", tc.body); rec.Code != tc.want {
-			t.Fatalf("%s submit returned HTTP %d, want %d: %s", tc.method, rec.Code, tc.want, rec.Body.String())
+		if rec := serveReq(h, tc.method, "/v1/workflows", tc.body); rec.Code != tc.want {
+			t.Fatalf("%s /v1/workflows returned HTTP %d, want %d: %s", tc.method, rec.Code, tc.want, rec.Body.String())
 		}
 	}
 	if calls.Load() != 0 {
-		t.Fatalf("rejected submits triggered %d Create calls, want 0", calls.Load())
+		t.Fatalf("rejected creates triggered %d Create calls, want 0", calls.Load())
+	}
+
+	validBody := fmt.Sprintf(`{
+		"type":"order.pipeline","version":2,"priority":100,"max_concurrency":3,"timeout_ms":90000,
+		"input":{"type_url":"type.googleapis.com/order.In","payload":%q},
+		"fallback":{"type_url":"type.googleapis.com/order.Fallback","payload":%q},
+		"result_task_key":"join",
+		"tasks":[
+			{"key":"prep","type":"order.prep","version":1,"priority":5,"max_attempts":2},
+			{"key":"join","type":"order.join","version":2,"depends_on":["prep"],"join_policy":"ALL_SETTLED","priority":1,"max_attempts":4}
+		]
+	}`, base64.StdEncoding.EncodeToString([]byte("in-bytes")), base64.StdEncoding.EncodeToString([]byte("fb-bytes")))
+	rec := serveReq(h, http.MethodPost, "/v1/workflows", validBody)
+	if rec.Code != http.StatusAccepted || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("valid create = (HTTP %d, cc=%q, body=%s)", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+	var created struct {
+		WorkflowID string `json:"workflow_id"`
+		Status     string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.WorkflowID != "wf-1" || created.Status != "RUNNING" {
+		t.Fatalf("create response = (%+v, %v), want wf-1 RUNNING", created, err)
+	}
+	wantReq := workflow.CreateRequest{
+		Type: "order.pipeline", Version: 2, Priority: 100, MaxConcurrency: 3, Timeout: 90 * time.Second,
+		Input:         workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/order.In", Data: []byte("in-bytes")},
+		Fallback:      workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/order.Fallback", Data: []byte("fb-bytes")},
+		ResultTaskKey: "join",
+		Tasks: []workflow.TaskDefinition{
+			{Key: "prep", Type: "order.prep", Version: 1, Priority: 5, MaxAttempts: 2},
+			{Key: "join", Type: "order.join", Version: 2, DependsOn: []string{"prep"}, JoinPolicy: workflow.JoinPolicyAllSettled, Priority: 1, MaxAttempts: 4},
+		},
+	}
+	if !reflect.DeepEqual(gotReq, wantReq) || !bytes.Equal(gotReq.Input.Data, []byte("in-bytes")) {
+		t.Fatalf("CreateRequest mismatch:\ngot  %+v\nwant %+v", gotReq, wantReq)
+	}
+
+	invalidH := newTestServer(stubWorkflowService{
+		create: func(context.Context, workflow.CreateRequest) (string, error) {
+			return "", fmt.Errorf("%w: dependency cycle", workflow.ErrInvalidWorkflow)
+		},
+	}, nil)
+	if rec := serveReq(invalidH, http.MethodPost, "/v1/workflows", `{"max_concurrency":1,"timeout_ms":1000,"tasks":[{"key":"s","type":"t","version":1}]}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "dependency cycle") {
+		t.Fatalf("ErrInvalidWorkflow create = (HTTP %d, %q), want 400 with reason", rec.Code, rec.Body.String())
 	}
 
 	dbErr := errors.New("pgx: dial tcp 10.0.0.5:5432: connection refused")
@@ -93,7 +146,7 @@ func TestHTTPSubmitValidationAndErrorMapping(t *testing.T) {
 		cancel:    func(context.Context, string) (bool, error) { return false, dbErr },
 	}, stubWorkerStatusFunc(func(context.Context, string) (time.Time, bool, error) { return time.Time{}, false, dbErr }))
 	for _, tc := range []struct{ method, path, body string }{
-		{http.MethodPost, "/v1/submit", `{"type":"test"}`},
+		{http.MethodPost, "/v1/workflows", `{"max_concurrency":1,"timeout_ms":1000,"tasks":[{"key":"s","type":"t","version":1}]}`},
 		{http.MethodGet, "/v1/workflows/wf-1", ""},
 		{http.MethodGet, "/v1/workflows/wf-1/detail", ""},
 		{http.MethodPost, "/v1/workflows/wf-1/cancel", ""},

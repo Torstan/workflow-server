@@ -18,19 +18,6 @@ import (
 	"workflowmvp/workflow/scheduler"
 )
 
-type e2eStringBuilder struct{}
-
-func (e2eStringBuilder) Build(_ context.Context, r app.Request) (workflow.CreateRequest, error) {
-	return workflow.CreateRequest{
-		Type: "e2e.async", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
-		Input: r.Payload, ResultTaskKey: "format",
-		Tasks: []workflow.TaskDefinition{
-			{Key: "enrich", Type: "e2e_enrich", Version: 1, MaxAttempts: 3},
-			{Key: "format", Type: "e2e_format", Version: 1, MaxAttempts: 3, DependsOn: []string{"enrich"}},
-		},
-	}, nil
-}
-
 type localInstance struct {
 	wf                workflow.Service
 	grpcAddr, httpURL string
@@ -62,9 +49,7 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) *localCluster {
 		grpcSrv := scheduler.NewWorkerServer(sched)
 		gDone := make(chan error, 1)
 		go func() { gDone <- grpcSrv.Serve(lis) }()
-		biz := app.New(wf)
-		biz.Register("e2e.async", e2eStringBuilder{})
-		httpSrv := httptest.NewServer((&app.HTTPServer{App: biz, WorkerStatus: sched, Log: quiet}).Handler())
+		httpSrv := httptest.NewServer((&app.HTTPServer{Workflow: wf, WorkerStatus: sched, Log: quiet}).Handler())
 		inst := &localInstance{
 			wf: wf, grpcAddr: lis.Addr().String(), httpURL: httpSrv.URL,
 			stop: sync.OnceFunc(func() {

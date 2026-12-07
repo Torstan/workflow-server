@@ -42,30 +42,38 @@ go run ./examples/order/worker -scheduler scheduler.example.internal:9090 -slots
 
 ## 业务提交与结果
 
-`cmd/app` 默认不内置业务 `Builder`。业务接入时，通过实现 `business/app.Builder` 并在组装入口调用 `business.Register(typeName, builder)` 注册自有 DAG，或直接通过进程内 Go API `workflow.Service.Create` 动态提交（完整可执行参考见 [业务接入指南](INTEGRATION.md) 与 [examples/order](examples/order)）。首步成功后，Scheduler 在下游领取时透传工作流输入与直接前置步骤结果，由下游 worker 直接解码处理。[汇聚与透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚)
+PostgreSQL 仅由调度服务进程（如 `cmd/app`）直接访问；外部业务调用方均通过 `POST /v1/workflows` 提交动态 DAG 并获取 `workflow_id`（完整可执行参考见 [业务接入指南](INTEGRATION.md) 与 [examples/order](examples/order)）。首步成功后，Scheduler 在下游领取时透传工作流输入与直接前置步骤结果，由下游 worker 直接解码处理。[汇聚与透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [DB 独占与 REST 收敛决策 D031](DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit)
 
-注册自定义 `Builder`（例如 `order.fulfill`）后，可通过 `POST /v1/submit` 提交工作流。下例的 `payload` 是 `StringValue("hello")` 的二进制 protobuf 经 Base64 编码的结果。
+下例通过 `POST /v1/workflows` 提交一个 2 步订单工作流（可直接由上方启动的 `examples/order/worker` 执行），其中 `input.payload` 是 JSON `{"order_id":"ord-1001","user_id":"usr-42","vip":true}` 经 Base64 编码的结果。
 
 ```bash
-curl -i http://127.0.0.1:8080/v1/submit \
+curl -i http://127.0.0.1:8080/v1/workflows \
   -H 'Content-Type: application/json' \
-  -d '{"type":"order.fulfill","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":"CgVoZWxsbw=="}'
+  -d '{
+    "type":"order.pipeline","version":1,"max_concurrency":2,"timeout_ms":120000,
+    "input":{"type_url":"type.googleapis.com/order.OrderRequestJSON","payload":"eyJvcmRlcl9pZCI6Im9yZC0xMDAxIiwidXNlcl9pZCI6InVzci00MiIsInZpcCI6dHJ1ZX0="},
+    "result_task_key":"inventory",
+    "tasks":[
+      {"key":"validate","type":"order.validate","version":1,"max_attempts":2},
+      {"key":"inventory","type":"order.inventory","version":1,"depends_on":["validate"],"max_attempts":3}
+    ]
+  }'
 ```
 
-后端完成建图事务后返回 HTTP 202，正文形如 `{"WorkflowID":"…","Status":"SUBMITTED"}`。业务方持久保存返回的 `WorkflowID`，用它向任一连接同一 PostgreSQL 的后端定期查询。
+后端完成建图事务后返回 HTTP 202（带 `Cache-Control: no-store`），正文形如 `{"workflow_id":"…","status":"RUNNING"}`。业务方持久保存返回的 `workflow_id`，用它向任一连接同一 PostgreSQL 的后端定期查询。
 
 ```bash
 curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"
 ```
 
-查询返回 HTTP 200 和 JSON `workflow_id`、`status`，处理中只返回这两个字段。`SUCCEEDED`、`FAILED` 或 `CANCELLED` 表示可以停止轮询。成功或失败时若有输出，`result` 包含 `type_url` 和 Base64 编码的 `payload`。工作流到期可同时返回 fallback 和 `error_message`。取消时可返回原因。未知 ID 返回 404，存储异常返回 500。若需查询步骤级实时状态与完整 DAG 依赖边（`depends_on`、`join_policy`），可调用 `GET /v1/workflows/{id}/detail`；若需主动取消运行中的工作流及全部未完成步骤，可调用 `POST /v1/workflows/{id}/cancel`（返回 HTTP 200 与 `{"workflow_id","cancelled"}`，已终态幂等返回 `cancelled: false`，未知 ID 返回 404）；若需观测指定 Worker 实例活性，可调用 `GET /v1/workers/{instance_id}`（返回 HTTP 200 与 `{"instance_id","online","last_heartbeat_at"?}`，未知或已清理实例返回 `online: false` 并省略 `last_heartbeat_at`）。上述查询与取消路由均携带 `Cache-Control: no-store`，存储异常返回脱敏 500；进程内 Go API 同样提供 `workflow.Service.Cancel` 与 `Scheduler.GetWorkerStatus`。[查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果) · [workflow.Service](workflow/service.go)
+查询返回 HTTP 200 和 JSON `workflow_id`、`status`，处理中只返回这两个字段。`SUCCEEDED`、`FAILED` 或 `CANCELLED` 表示可以停止轮询。成功或失败时若有输出，`result` 包含 `type_url` 和 Base64 编码的 `payload`。工作流到期可同时返回 fallback 和 `error_message`。取消时可返回原因。未知 ID 返回 404，存储异常返回 500。若需查询步骤级实时状态与完整 DAG 依赖边（`depends_on`、`join_policy`），可调用 `GET /v1/workflows/{id}/detail`；若需主动取消运行中的工作流及全部未完成步骤，可调用 `POST /v1/workflows/{id}/cancel`（返回 HTTP 200 与 `{"workflow_id","cancelled"}`，已终态幂等返回 `cancelled: false`，未知 ID 返回 404）；若需观测指定 Worker 实例活性，可调用 `GET /v1/workers/{instance_id}`（返回 HTTP 200 与 `{"instance_id","online","last_heartbeat_at"?}`，未知或已清理实例返回 `online: false` 并省略 `last_heartbeat_at`）。上述创建、查询与取消路由均携带 `Cache-Control: no-store`，存储异常返回脱敏 500；自建调度服务端进程组装仍可通过进程内 Go API 调用 `workflow.Service` 与 `Scheduler.GetWorkerStatus`。[查询决策 D009](DECISIONS.md#d009-业务方按工作流-id-查询状态和结果) · [workflow.Service](workflow/service.go)
 
-业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。`POST /v1/submit` 限制请求体上限为 4 MiB（超限返回 413），参数或载荷校验失败返回 400，底层存储故障返回通用 500。
+业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。`POST /v1/workflows` 限制请求体上限为 4 MiB（超限返回 413），参数、长度或 DAG 校验失败返回 400，底层存储故障返回通用 500。
 
-可使用订单示例 CLI 快速体验完整动态 DAG 编排、容错降级与状态查询（详见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)）：
+可使用订单示例 CLI 通过 HTTP 快速体验完整动态 DAG 编排、容错降级与状态查询（不依赖 `DATABASE_URL`，默认连接 `http://127.0.0.1:8080`，详见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)）：
 
 ```bash
-DATABASE_URL="$DATABASE_URL" go run ./examples/order/pipeline-demo
+go run ./examples/order/pipeline-demo
 ```
 
 ## Worker 执行与故障接管
@@ -234,7 +242,7 @@ make test
 
 ### 跨实例查询验证
 
-现有黑盒 E2E 测试从第一个 HTTP 入口提交两步工作流，关闭该入口后，从共享同一 PostgreSQL 的第二个实例领取步骤并查询原工作流 ID，同时验证跨实例取消与 Worker 在线观测。[跨实例用例](tests/e2e/generality_test.go)
+现有黑盒 E2E 测试从第一个 HTTP 入口提交三步动态 DAG（含 `ALL_SETTLED` 降级），关闭该入口后，从共享同一 PostgreSQL 的第二个实例领取步骤并查询原工作流 ID，同时验证跨实例详情、取消、非法成环拒绝与 Worker 在线观测。[跨实例用例](tests/e2e/generality_test.go)
 
 按下文配置 `TEST_DATABASE_URL` 后，可单独运行该用例。
 
@@ -257,7 +265,7 @@ TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:54329/workflow_test?ss
 
 ### 黑盒契约 E2E 与实时性压测
 
-`tests/e2e` 仅通过公开契约（`workflow.Service`、业务 HTTP `/v1/submit` & `/v1/workflows/{id}`、`WorkerScheduler` gRPC 及独立 OS 进程运行的真实 `workflow/worker.Run`）验证复杂 DAG 通用性（串行、宽并行、`MaxConcurrency`、`ALL_SUCCEEDED`/`ALL_SETTLED`、多版本路由与跨实例 HTTP 提交/查询闭环）、常态并发加速比与优先级效率，以及稳定性（三端边界防 Panic、错误重试与兄弟实时 `ctx` 取消、真实 20s 窗口下的 Worker `SIGKILL`/handler `panic`/`SIGSTOP` 脑裂恢复与双活 Scheduler 切换）。常规用例随 `make test` 自动执行（`-race` + 0 `ERROR` 日志门禁）。
+`tests/e2e` 仅通过公开契约（`workflow.Service`、业务 HTTP `/v1/workflows*`、`WorkerScheduler` gRPC 及独立 OS 进程运行的真实 `workflow/worker.Run`）验证复杂 DAG 通用性（串行、宽并行、`MaxConcurrency`、`ALL_SUCCEEDED`/`ALL_SETTLED`、多版本路由与跨实例 HTTP 创建/查询/详情/取消闭环）、常态并发加速比与优先级效率，以及稳定性（三端边界防 Panic、错误重试与兄弟实时 `ctx` 取消、真实 20s 窗口下的 Worker `SIGKILL`/handler `panic`/`SIGSTOP` 脑裂恢复与双活 Scheduler 切换）。常规用例随 `make test` 自动执行（`-race` + 0 `ERROR` 日志门禁）。
 
 如需在无 `-race` 失真条件下量化批量菱形 DAG 吞吐（`tasks/s`）与调度服务端步骤推进/RPC 延迟分位数（P50/P95/P99，与 `workflow/worker` 默认 1 秒空轮询休眠区分测量），可运行：
 
@@ -271,7 +279,7 @@ make e2e-perf
 
 修改 `.proto` 后运行 `make proto`。仓库使用 `protoc-gen-go v1.36.11` 和 `protoc-gen-go-grpc v1.6.2` 生成 `gen/` 下的代码。新字段使用新编号。
 
-后端开放业务 HTTP 提交和查询，以及三个 worker gRPC 方法。进程内调用使用 `workflow.Service`。Scheduler 按二进制 `google.protobuf.Any` 透传工作流输入和上游结果，不依赖业务消息类型注册。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。[Worker 协议消息](proto/workflow/worker/worker.proto) · [旧工作流声明退役决策 D014](DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置) · [透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [移除回调决策 D024](DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果)
+后端开放业务 HTTP 工作流创建/查询/取消/Worker 活性观测，以及三个 worker gRPC 方法。进程内组装调用使用 `workflow.Service`。Scheduler 按二进制 `google.protobuf.Any` 透传工作流输入和上游结果，不依赖业务消息类型注册。`CompleteRequest` 使用字段 7 传递 worker 实例 ID。[Worker 协议消息](proto/workflow/worker/worker.proto) · [旧工作流声明退役决策 D014](DECISIONS.md#d014-退役未接线的-workflowapi-协议与-reporter-配置) · [透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚) · [移除回调决策 D024](DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果) · [DB 独占与 REST 收敛决策 D031](DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit)
 
 ## 当前实现边界
 

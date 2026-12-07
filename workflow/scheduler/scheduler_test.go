@@ -2,7 +2,9 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +28,10 @@ func TestCreateRejectsInvalidCommandsBeforeStore(t *testing.T) {
 		{"blank_task_type", func(c *CreateCommand) { c.Tasks[0].Type = "   " }},
 		{"zero_task_version", func(c *CreateCommand) { c.Tasks[0].Version = 0 }},
 		{"invalid_join_policy", func(c *CreateCommand) { c.Tasks[0].JoinPolicy = "ANY_OF" }},
+		{"wf_type_too_long", func(c *CreateCommand) { c.Type = strings.Repeat("a", 65) }},
+		{"result_task_key_too_long", func(c *CreateCommand) { c.ResultTaskKey = strings.Repeat("r", 129) }},
+		{"task_key_too_long", func(c *CreateCommand) { c.Tasks[0].Key = strings.Repeat("k", 129) }},
+		{"task_type_too_long", func(c *CreateCommand) { c.Tasks[0].Type = strings.Repeat("t", 65) }},
 	}
 	if math.MaxInt > math.MaxInt32 {
 		over, under := int(int64(math.MaxInt32)+1), int(int64(math.MinInt32)-1)
@@ -45,8 +51,8 @@ func TestCreateRejectsInvalidCommandsBeforeStore(t *testing.T) {
 			Tasks: []TaskDefinition{{Key: "s0", Type: "work", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 3}},
 		}
 		tc.mutate(&cmd)
-		if _, err := s.Create(context.Background(), cmd); err == nil {
-			t.Errorf("%s: Create accepted invalid command", tc.name)
+		if _, err := s.Create(context.Background(), cmd); !errors.Is(err, ErrInvalidWorkflow) {
+			t.Errorf("%s: Create error = %v, want ErrInvalidWorkflow", tc.name, err)
 		}
 	}
 	for _, cfg := range []RunConfig{{PollInterval: 0}, {PollInterval: -time.Millisecond}, {PollInterval: time.Second, WorkflowRetention: -time.Second}} {

@@ -64,8 +64,8 @@ func TestCreateWorkflowRejectsInvalidGraphsAndRollsBack(t *testing.T) {
 				Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/google.protobuf.StringValue"},
 				Tasks: tc.tasks,
 			})
-			if err == nil {
-				t.Fatalf("create invalid DAG succeeded: id=%q", id)
+			if !errors.Is(err, workflow.ErrInvalidWorkflow) {
+				t.Fatalf("create invalid DAG: id=%q err=%v, want ErrInvalidWorkflow", id, err)
 			}
 			if id != "" {
 				if _, err := client.GetResult(ctx, id); !errors.Is(err, workflow.ErrWorkflowNotFound) {
