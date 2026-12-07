@@ -101,7 +101,7 @@ curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
 
 #### 第一步：在后端注册业务 DAG 构建器
 
-实现 `business/app.Builder` 接口，把业务请求转换成 `workflow.CreateRequest`（参考 [business/demo/async_builder.go](business/demo/async_builder.go)）：
+实现 `business/app.Builder` 接口，把业务请求转换成 `workflow.CreateRequest`（完整可编译源码见 [examples/order/builder.go](examples/order/builder.go)，另可参考内置示例 [business/demo/async_builder.go](business/demo/async_builder.go)）：
 
 ```go
 package order
@@ -170,18 +170,20 @@ business.Register("order.fulfill", order.FulfillBuilder{})
   - `413 Request Entity Too Large`：请求体超过 4 MiB。
   - `500 Internal Server Error`：后端存储写入失败。
 
-Go 调用示例：
+Go 调用示例（完整源码见 [examples/order/http_client.go](examples/order/http_client.go)）：
 
 ```go
-package client
+package order
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -205,7 +207,8 @@ func SubmitOrder(ctx context.Context, baseURL string, input proto.Message) (stri
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/submit", bytes.NewReader(body))
+	url := strings.TrimRight(baseURL, "/") + "/v1/submit"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -227,6 +230,9 @@ func SubmitOrder(ctx context.Context, baseURL string, input proto.Message) (stri
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&accepted); err != nil {
 		return "", err
+	}
+	if accepted.WorkflowID == "" {
+		return "", errors.New("submit returned empty workflow ID")
 	}
 	return accepted.WorkflowID, nil
 }
@@ -260,17 +266,17 @@ flowchart LR
   aggregate --> dispatch
 ```
 
+完整源码见 [examples/order/pipeline.go](examples/order/pipeline.go)，配套可执行演示程序见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)（先启动 `cmd/app` 与 `go run ./examples/order/worker -fail-coupon`，再执行 `go run ./examples/order/pipeline-demo` 即可端到端体验 `ALL_SETTLED` 降级链路）：
+
 ```go
-package orderflow
+package order
 
 import (
 	"context"
 	"encoding/json"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"workflowmvp/workflow"
-	"workflowmvp/workflow/scheduler"
 )
 
 type OrderRequest struct {
@@ -279,9 +285,8 @@ type OrderRequest struct {
 	VIP     bool   `json:"vip"`
 }
 
-func SubmitDynamicOrderDAG(ctx context.Context, pool *pgxpool.Pool, req OrderRequest) (string, error) {
-	wf := workflow.NewService(scheduler.NewPostgres(pool))
-
+func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRequest) (string, error) {
+	// 调用方进程内初始化一次 wf := workflow.NewService(scheduler.NewPostgres(pool)) 后复用。
 	// Scheduler 透传任意 TypeURL + Data 字节，既可用标准 Protobuf（workflow.MarshalMessage），
 	// 也可以用自定义 TypeURL 透传 JSON 等结构化字节。
 	rawInput, err := json.Marshal(req)
@@ -437,16 +442,19 @@ func SubmitDynamicOrderDAG(ctx context.Context, pool *pgxpool.Pool, req OrderReq
   ```
 - **其他状态码**：`404 Not Found` 表示工作流 ID 不存在或已超过保留期（`WORKFLOW_RETENTION`）被清理；`500` 表示数据库查询异常。
 
-Go 轮询并解码 Protobuf 结果示例（参考 [cmd/demo/async-client/main.go](cmd/demo/async-client/main.go)）：
+Go 轮询并解码 Protobuf 结果示例（完整源码见 [examples/order/http_client.go](examples/order/http_client.go)，另可参考 [cmd/demo/async-client/main.go](cmd/demo/async-client/main.go)）：
 
 ```go
-package client
+package order
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -464,29 +472,18 @@ type QueryResponse struct {
 }
 
 func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.Duration, out proto.Message) (QueryResponse, error) {
+	if interval <= 0 {
+		return QueryResponse{}, errors.New("poll interval must be > 0")
+	}
+	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/workflows/"+workflowID, nil)
+		cur, err := queryWorkflowOnce(ctx, url, workflowID)
 		if err != nil {
 			return QueryResponse{}, err
 		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return QueryResponse{}, err
-		}
-		var cur QueryResponse
-		decodeErr := json.NewDecoder(resp.Body).Decode(&cur)
-		resp.Body.Close()
-
-		if resp.StatusCode == http.StatusNotFound {
-			return QueryResponse{}, fmt.Errorf("workflow %s not found", workflowID)
-		}
-		if resp.StatusCode != http.StatusOK || decodeErr != nil {
-			return QueryResponse{}, fmt.Errorf("query status=%d err=%v", resp.StatusCode, decodeErr)
-		}
-
 		switch cur.Status {
 		case "SUCCEEDED":
 			if out != nil && cur.Result != nil {
@@ -620,21 +617,26 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
 - `Detail(ctx, id)`：在单次数据库快照内同时返回工作流摘要和**全部步骤的当前状态**（`BLOCKED` / `READY` / `WAITING` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`）、有序直接前置依赖（`DependsOn`，根步骤为 `nil`）、汇聚策略（`JoinPolicy`）、步骤消息及最近一次状态变更时间（`StateChangedAtUnixMicro`），适合 DAG 可视化渲染、进度条展示和排障。HTTP 侧对应 `GET /v1/workflows/{id}/detail`。
 - `Cancel(ctx, id)`：原子取消运行中的工作流及全部未完成步骤，返回 `(true, nil)`；若工作流已处于终态则返回 `(false, nil)`。
 
-所有方法在遇到未知或已过期清理的工作流 ID 时，均统一返回 `workflow.ErrWorkflowNotFound`：
+所有方法在遇到未知或已过期清理的工作流 ID 时，均统一返回 `workflow.ErrWorkflowNotFound`（完整源码见 [examples/order/pipeline.go](examples/order/pipeline.go)）：
 
 ```go
-package inspector
+package order
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"workflowmvp/workflow"
 )
 
-func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflowID string, cancelNow bool) error {
+func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflowID string, cancelNow bool, out io.Writer) error {
+	if out == nil {
+		out = os.Stdout
+	}
 	detail, err := wf.Detail(ctx, workflowID)
 	if errors.Is(err, workflow.ErrWorkflowNotFound) {
 		return fmt.Errorf("workflow %s does not exist or has been pruned", workflowID)
@@ -643,11 +645,11 @@ func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflow
 		return err
 	}
 
-	fmt.Printf("Workflow %s [%s] status=%s deadline=%s\n",
-		detail.Info.ID, detail.Info.Type, detail.Info.Status, detail.Info.DeadlineAt.Format(time.RFC3339))
+	fmt.Fprintf(out, "Workflow %s [%s] status=%s deadline=%s\n",
+		detail.Info.ID, detail.Info.Type, detail.Info.Status, detail.Info.DeadlineAt.UTC().Format(time.RFC3339))
 	for _, step := range detail.Steps {
 		changedAt := time.UnixMicro(step.StateChangedAtUnixMicro).UTC().Format(time.RFC3339)
-		fmt.Printf("  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q\n",
+		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q\n",
 			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message)
 	}
 
@@ -656,7 +658,7 @@ func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflow
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Cancel requested: transitioned=%v\n", cancelled)
+		fmt.Fprintf(out, "Cancel requested: transitioned=%v\n", cancelled)
 	}
 	return nil
 }
@@ -674,133 +676,100 @@ func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflow
 2. **响应 `ctx.Done()`**：工作流取消、到期、兄弟失败、本地心跳连续 19 秒失联或进程收到停机信号时，`ctx` 会被立即取消，Handler 应尽快停止下游调用并返回。
 3. **外部副作用做幂等**：遇到节点宕机或网络分区，步骤会在 20 秒后由其他 Worker 重试；对外写入（扣库存、发通知、写账单等）应以 `workflow_id + step_name + 业务操作标识` 作为幂等键。
 
-完整 Worker 示例（展示普通步骤、多版本注册以及 `ALL_SETTLED` 容错汇聚步骤）：
+完整可执行 Worker 源码见 [examples/order/worker/main.go](examples/order/worker/main.go) 与 [examples/order/handlers.go](examples/order/handlers.go)（覆盖 4.2 全部 6 个步骤与 4.1 的 `order.fulfill` 步骤，并由 [examples/order/example_test.go](examples/order/example_test.go) 在真实 PostgreSQL 上端到端验证）：
+
+```bash
+# 本地启动完整订单 Worker（加 -fail-coupon 可演示 ALL_SETTLED 容错降级）
+go run ./examples/order/worker -scheduler 127.0.0.1:9090 -slots 8 -fail-coupon
+
+# 另开终端提交 4.2 动态订单流水线并打印步骤详情与终态输出
+DATABASE_URL="$DATABASE_URL" go run ./examples/order/pipeline-demo
+```
+
+核心启动与 Handler 注册结构（`examples/order/worker/main.go` 与 `examples/order/handlers.go` 节选）：
 
 ```go
 package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
 	"errors"
-	"fmt"
+	"flag"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/protobuf/types/known/anypb"
-
+	"workflowmvp/examples/order"
 	workerpb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow/worker"
 )
 
 func main() {
+	schedulerAddr := flag.String("scheduler", getenv("SCHEDULER_ADDR", "127.0.0.1:9090"), "Scheduler gRPC address")
+	slots := flag.Int("slots", 8, "maximum concurrent task slots")
+	failCoupon := flag.Bool("fail-coupon", false, "force order.coupon to fail to demonstrate ALL_SETTLED degradation")
+	certFile := flag.String("tls-cert", os.Getenv("WORKER_TLS_CERT"), "worker client TLS certificate PEM")
+	keyFile := flag.String("tls-key", os.Getenv("WORKER_TLS_KEY"), "worker client TLS private key PEM")
+	caFile := flag.String("tls-ca", os.Getenv("SCHEDULER_TLS_CA"), "scheduler server TLS CA PEM")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := dialScheduler(
-		os.Getenv("SCHEDULER_ADDR"), // 例如 "127.0.0.1:9090" 或 "scheduler.internal:9090"
-		os.Getenv("WORKER_TLS_CERT"),
-		os.Getenv("WORKER_TLS_KEY"),
-		os.Getenv("SCHEDULER_TLS_CA"),
-	)
+	conn, err := dialScheduler(*schedulerAddr, *certFile, *keyFile, *caFile)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer conn.Close()
 
 	// 单进程可注册多个 TaskType / TaskVersion，最多同时并发执行 slots 个任务
-	err = worker.Run(ctx, workerpb.NewWorkerSchedulerClient(conn), 8,
-		worker.Handler{TaskType: "order.validate", TaskVersion: 1, Execute: handleValidate},
-		worker.Handler{TaskType: "order.pricing", TaskVersion: 2, Execute: handlePricingV2},
-		worker.Handler{TaskType: "order.aggregate", TaskVersion: 1, Execute: handleAggregate},
-	)
-	if err != nil && !errors.Is(err, context.Canceled) {
+	handlers := append(order.PipelineHandlers(*failCoupon), order.FulfillHandlers()...)
+	if err := worker.Run(ctx, workerpb.NewWorkerSchedulerClient(conn), *slots, handlers...); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
 }
+```
 
-func handleValidate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
-	// 1. 外部调用务必透传 ctx，并利用 WorkflowId + StepName 构造幂等键
-	idempotencyKey := task.GetWorkflowId() + ":" + task.GetStepName()
-	_ = idempotencyKey
+其中 `ALL_SETTLED` 汇聚步骤在 [examples/order/handlers.go](examples/order/handlers.go) 中的实现要点：
 
-	// 2. 读取工作流原始输入（标准 Protobuf 可用 task.GetWorkflowInput().UnmarshalTo(&msg)）
-	raw := task.GetWorkflowInput().GetValue()
-	if len(raw) == 0 {
-		return nil, errors.New("empty order input")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	out, _ := json.Marshal(map[string]any{"valid": true})
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.ValidateOutJSON", Value: out}, nil
-}
-
-func handlePricingV2(ctx context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	out, _ := json.Marshal(map[string]any{"amount_cents": 19900, "engine": "v2"})
-	return &anypb.Any{TypeUrl: "type.googleapis.com/order.PricingOutJSON", Value: out}, nil
-}
-
+```go
 // ALL_SETTLED 汇聚步骤：上游某个分支失败时不会被中止，可检查每个前置步骤的终态决定如何降级
 func handleAggregate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.Any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	deps := task.GetDependencies()
 
-	// 核心依赖必须成功
-	if dep := deps["pricing"]; dep == nil || dep.GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
-		return nil, fmt.Errorf("pricing branch failed: %s", dep.GetErrorMessage())
+	// 核心依赖（inventory / pricing）必须成功
+	for _, required := range []string{"inventory", "pricing"} {
+		dep := deps[required]
+		if dep == nil || dep.GetStatus() != workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
+			return nil, fmt.Errorf("%s branch failed: %s", required, dep.GetErrorMessage())
+		}
 	}
 
 	// 非核心依赖（coupon）允许降级
 	couponApplied := false
+	var couponRaw json.RawMessage
 	if c := deps["coupon"]; c != nil && c.GetStatus() == workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED {
 		couponApplied = true
-	} else if c != nil {
-		log.Printf("workflow=%s coupon degraded: %s", task.GetWorkflowId(), c.GetErrorMessage())
+		couponRaw = json.RawMessage(c.GetOutput().GetValue())
 	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	out, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
+		"inventory":      json.RawMessage(deps["inventory"].GetOutput().GetValue()),
 		"pricing":        json.RawMessage(deps["pricing"].GetOutput().GetValue()),
 		"coupon_applied": couponApplied,
-	})
+	}
+	if couponApplied {
+		payload["coupon"] = couponRaw
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
 	return &anypb.Any{TypeUrl: "type.googleapis.com/order.AggregateOutJSON", Value: out}, nil
-}
-
-func dialScheduler(addr, certFile, keyFile, caFile string) (*grpc.ClientConn, error) {
-	if certFile == "" && keyFile == "" && caFile == "" {
-		// 仅限本机回环地址使用明文连接
-		return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, err
-	}
-	caPEM, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		return nil, errors.New("invalid scheduler CA pem")
-	}
-	return grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      pool,
-	})))
 }
 ```
 
