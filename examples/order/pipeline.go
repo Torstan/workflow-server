@@ -121,11 +121,12 @@ func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflow
 	}
 
 	fmt.Fprintf(out, "Workflow %s [%s] status=%s deadline=%s\n",
-		detail.Info.ID, detail.Info.Type, detail.Info.Status, detail.Info.DeadlineAt.UTC().Format(time.RFC3339))
+		detail.Info.ID, detail.Info.Type, detail.Info.Status, formatLocalMicro(detail.Info.DeadlineAt))
 	for _, step := range detail.Steps {
-		changedAt := time.UnixMicro(step.StateChangedAtUnixMicro).UTC().Format(time.RFC3339)
-		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q\n",
-			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message)
+		changedAt := formatLocalMicro(time.UnixMicro(step.StateChangedAtUnixMicro))
+		resultSummary := formatStepResult(step.Output.TypeURL, step.Output.Data)
+		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q%s\n",
+			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message, resultSummary)
 	}
 
 	if cancelNow && detail.Info.Status == workflow.Running {

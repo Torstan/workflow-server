@@ -180,6 +180,10 @@ func TestHTTPWorkflowCreateValidationAndErrorMapping(t *testing.T) {
 }
 
 func TestHTTPQueryAndCancelWireContracts(t *testing.T) {
+	origLocal := time.Local
+	time.Local = time.FixedZone("CST", 8*3600)
+	t.Cleanup(func() { time.Local = origLocal })
+
 	deadline := time.Date(2026, 12, 7, 6, 5, 0, 0, time.UTC)
 	seenLocal := time.Date(2026, 12, 7, 14, 30, 0, 123456000, time.FixedZone("CST", 8*3600))
 	h := newTestServer(stubWorkflowService{
@@ -197,7 +201,13 @@ func TestHTTPQueryAndCancelWireContracts(t *testing.T) {
 			return workflow.Detail{
 				Info: workflow.Info{ID: id, Type: "order.process", Version: 2, Status: workflow.Running, DeadlineAt: deadline},
 				Steps: []workflow.Step{
-					{Name: "fetch", Status: workflow.Succeeded, JoinPolicy: workflow.JoinPolicyAllSucceeded, StateChangedAtUnixMicro: 1796594401200000},
+					{
+						Name:                    "fetch",
+						Status:                  workflow.Succeeded,
+						Output:                  workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.Fetch", Data: []byte(`{"ok":true}`)},
+						JoinPolicy:              workflow.JoinPolicyAllSucceeded,
+						StateChangedAtUnixMicro: 1796594401200000,
+					},
 					{Name: "join", Status: workflow.Blocked, Message: "waiting", DependsOn: []string{"branch_a", "branch_b"}, JoinPolicy: workflow.JoinPolicyAllSettled, StateChangedAtUnixMicro: 1796594402800000},
 				},
 			}, nil
@@ -221,7 +231,17 @@ func TestHTTPQueryAndCancelWireContracts(t *testing.T) {
 		{http.MethodGet, "/v1/workflows/run", []string{`"status":"RUNNING"`}, []string{`"result":`}},
 		{http.MethodGet, "/v1/workflows/cancel", []string{`"status":"CANCELLED"`, `"error_message":"workflow cancelled"`}, nil},
 		{http.MethodGet, "/v1/workflows/ok", []string{`"status":"SUCCEEDED"`, `"type_url":"type.googleapis.com/demo.Out"`}, nil},
-		{http.MethodGet, "/v1/workflows/wf-dag/detail", []string{`"workflow_id":"wf-dag"`, `"version":2`, `"depends_on":[]`, `"depends_on":["branch_a","branch_b"]`, `"join_policy":"ALL_SETTLED"`, `"state_changed_at_unix_micro":1796594402800000`}, nil},
+		{
+			http.MethodGet, "/v1/workflows/wf-dag/detail",
+			[]string{
+				`"workflow_id":"wf-dag"`, `"version":2`,
+				`"depends_on":[]`, `"depends_on":["branch_a","branch_b"]`, `"join_policy":"ALL_SETTLED"`,
+				`"result":{"type_url":"type.googleapis.com/demo.Fetch","payload":"eyJvayI6dHJ1ZX0="}`,
+				`"state_changed_at":"2026-12-07T06:00:01.200000+08:00"`,
+				`"state_changed_at":"2026-12-07T06:00:02.800000+08:00"`,
+			},
+			[]string{`"state_changed_at_unix_micro"`},
+		},
 		{http.MethodPost, "/v1/workflows/wf-run/cancel", []string{`"workflow_id":"wf-run"`, `"cancelled":true`}, nil},
 		{http.MethodPost, "/v1/workflows/wf-done/cancel", []string{`"workflow_id":"wf-done"`, `"cancelled":false`}, nil},
 		{http.MethodGet, "/v1/workers/w-online", []string{`"instance_id":"w-online"`, `"online":true`, `"last_heartbeat_at":"2026-12-07T06:30:00.123456Z"`}, nil},
@@ -244,5 +264,30 @@ func TestHTTPQueryAndCancelWireContracts(t *testing.T) {
 				t.Fatalf("%s %s body = %s, must not contain %s", tc.method, tc.path, body, f)
 			}
 		}
+	}
+
+	detailRec := serveReq(h, http.MethodGet, "/v1/workflows/wf-dag/detail", "")
+	var parsed struct {
+		Steps []struct {
+			Name           string `json:"name"`
+			StateChangedAt string `json:"state_changed_at"`
+			Result         *struct {
+				TypeURL string `json:"type_url"`
+				Payload []byte `json:"payload"`
+			} `json:"result"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &parsed); err != nil || len(parsed.Steps) != 2 {
+		t.Fatalf("decode detail = (%+v, %v)", parsed, err)
+	}
+	ts, err := time.Parse(time.RFC3339Nano, parsed.Steps[0].StateChangedAt)
+	if err != nil || ts.UnixMicro() != 1796594401200000 {
+		t.Fatalf("fetch state_changed_at = (%q, %v), want unix micro 1796594401200000", parsed.Steps[0].StateChangedAt, err)
+	}
+	if parsed.Steps[0].Result == nil || string(parsed.Steps[0].Result.Payload) != `{"ok":true}` {
+		t.Fatalf("fetch result = %+v, want decoded json payload", parsed.Steps[0].Result)
+	}
+	if parsed.Steps[1].Result != nil {
+		t.Fatalf("join step without output must omit result, got %+v", parsed.Steps[1].Result)
 	}
 }

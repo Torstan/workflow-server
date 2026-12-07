@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -43,12 +44,16 @@ type WorkflowDetail struct {
 
 // WorkflowStep mirrors each step entry returned by GET /v1/workflows/{id}/detail.
 type WorkflowStep struct {
-	Name                    string   `json:"name"`
-	Status                  string   `json:"status"`
-	Message                 string   `json:"message"`
-	DependsOn               []string `json:"depends_on"`
-	JoinPolicy              string   `json:"join_policy"`
-	StateChangedAtUnixMicro int64    `json:"state_changed_at_unix_micro"`
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Result  *struct {
+		TypeURL string `json:"type_url"`
+		Payload []byte `json:"payload"`
+	} `json:"result"`
+	DependsOn      []string `json:"depends_on"`
+	JoinPolicy     string   `json:"join_policy"`
+	StateChangedAt string   `json:"state_changed_at"`
 }
 
 type createEnvelopeJSON struct {
@@ -197,17 +202,42 @@ func CancelWorkflow(ctx context.Context, baseURL, workflowID string) (bool, erro
 	return res.Cancelled, nil
 }
 
+const localMicroLayout = "2006-01-02T15:04:05.000000Z07:00"
+
+func formatLocalMicro(t time.Time) string {
+	return t.Local().Format(localMicroLayout)
+}
+
+func formatStepResult(typeURL string, data []byte) string {
+	if typeURL == "" && len(data) == 0 {
+		return ""
+	}
+	if utf8.Valid(data) {
+		return fmt.Sprintf(" result=%s(%s)", typeURL, string(data))
+	}
+	return fmt.Sprintf(" result=%s(<%d bytes>)", typeURL, len(data))
+}
+
 // PrintWorkflowDetail formats a WorkflowDetail snapshot to out (defaults to os.Stdout).
 func PrintWorkflowDetail(out io.Writer, detail WorkflowDetail) {
 	if out == nil {
 		out = os.Stdout
 	}
 	fmt.Fprintf(out, "Workflow %s [%s] status=%s deadline=%s\n",
-		detail.WorkflowID, detail.Type, detail.Status, detail.DeadlineAt.UTC().Format(time.RFC3339))
+		detail.WorkflowID, detail.Type, detail.Status, formatLocalMicro(detail.DeadlineAt))
 	for _, step := range detail.Steps {
-		changedAt := time.UnixMicro(step.StateChangedAtUnixMicro).UTC().Format(time.RFC3339)
-		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q\n",
-			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message)
+		changedAt := step.StateChangedAt
+		if parsed, err := time.Parse(time.RFC3339Nano, changedAt); err == nil {
+			changedAt = formatLocalMicro(parsed)
+		} else if changedAt == "" {
+			changedAt = "-"
+		}
+		var resultSummary string
+		if step.Result != nil {
+			resultSummary = formatStepResult(step.Result.TypeURL, step.Result.Payload)
+		}
+		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q%s\n",
+			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message, resultSummary)
 	}
 }
 

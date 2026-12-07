@@ -50,6 +50,7 @@ type Step struct {
 	Name       string
 	Status     Status
 	Message    string
+	Output     ProtoEnvelope
 	DependsOn  []string
 	JoinPolicy JoinPolicy
 	// StateChangedAtUnixMicro is when the step last entered its current status.

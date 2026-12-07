@@ -190,6 +190,23 @@ func TestParallelMergeAllSettled(t *testing.T) {
 			return err == nil && r.Status == workflow.Succeeded && r.Output.TypeURL == degraded.TypeURL && bytes.Equal(r.Output.Data, degraded.Data)
 		})
 		assertSteps(t, ctx, c, id, workflow.Succeeded, map[string]workflow.Status{"A": workflow.Failed, "B": workflow.Succeeded, "C": workflow.Succeeded})
+		finalDetail, err := c.Detail(ctx, id)
+		if err != nil {
+			t.Fatalf("final detail: %v", err)
+		}
+		gotSteps := make(map[string]workflow.Step, len(finalDetail.Steps))
+		for _, s := range finalDetail.Steps {
+			gotSteps[s.Name] = s
+		}
+		if aStep := gotSteps["A"]; aStep.Message != "upstream a failed" || aStep.Output.TypeURL != "" || len(aStep.Output.Data) != 0 {
+			t.Fatalf("failed step A detail = %+v, want error message and empty output", aStep)
+		}
+		if bStep := gotSteps["B"]; bStep.Message != "" || bStep.Output.TypeURL != outB.TypeURL || !bytes.Equal(bStep.Output.Data, outB.Data) {
+			t.Fatalf("succeeded step B detail = %+v, want output %+v", bStep, outB)
+		}
+		if cStep := gotSteps["C"]; cStep.Message != "" || cStep.Output.TypeURL != degraded.TypeURL || !bytes.Equal(cStep.Output.Data, degraded.Data) {
+			t.Fatalf("succeeded step C detail = %+v, want output %+v", cStep, degraded)
+		}
 	})
 
 	t.Run("mixed_downstream_fails_fast", func(t *testing.T) {

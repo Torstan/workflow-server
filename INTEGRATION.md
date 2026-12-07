@@ -91,14 +91,14 @@ curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
 
 PostgreSQL 仅由调度服务进程（如 `cmd/app`）直接访问；外部业务调用方与 Worker 进程均通过调度服务网络接口通信，不持有 `DATABASE_URL`（[D031](DECISIONS.md#d031-确立调度服务独占数据库边界并以-post-v1workflows-替代-post-v1submit)）。
 
-| 维度                 | 业务调用方（推荐：统一 HTTP REST 接口）                                                  | 自建/定制调度服务端进程（进程内组装 `workflow.Service`）                                                  |
-| -------------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| 适用场景             | 跨语言业务服务、按请求动态编排 DAG、前端查询实时 DAG 与运维观测（零 DB 依赖）           | 需要自行组装调度服务进程（与 `cmd/app` 同级，内置 `Scheduler.Run` 与 Worker gRPC 服务）                    |
-| 创建工作流           | `POST /v1/workflows`（JSON 动态 DAG 定义 + Base64 载荷）                                 | `wf.Create(ctx, workflow.CreateRequest{...})`                                                              |
-| 查询状态与结果       | `GET /v1/workflows/{id}`                                                                 | `wf.Get` / `wf.GetResult`                                                                                  |
-| 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail`                                                          | `wf.Detail(ctx, id)` 返回每个步骤状态、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）与状态变更时间   |
-| 主动取消工作流       | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤                              | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤                                                            |
-| Worker 在线观测      | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态                               | `sched.GetWorkerStatus(ctx, instanceID)`                                                                   |
+| 维度                 | 业务调用方（推荐：统一 HTTP REST 接口）                                       | 自建/定制调度服务端进程（进程内组装 `workflow.Service`）                                                   |
+| -------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 适用场景             | 跨语言业务服务、按请求动态编排 DAG、前端查询实时 DAG 与运维观测（零 DB 依赖） | 需要自行组装调度服务进程（与 `cmd/app` 同级，内置 `Scheduler.Run` 与 Worker gRPC 服务）                  |
+| 创建工作流           | `POST /v1/workflows`（JSON 动态 DAG 定义 + Base64 载荷）                    | `wf.Create(ctx, workflow.CreateRequest{...})`                                                              |
+| 查询状态与结果       | `GET /v1/workflows/{id}`                                                    | `wf.Get` / `wf.GetResult`                                                                                |
+| 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail`                                             | `wf.Detail(ctx, id)` 返回每个步骤状态、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）、步骤输出（`result`）与本地微秒级状态变更时间（`state_changed_at`） |
+| 主动取消工作流       | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤                 | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤                                                            |
+| Worker 在线观测      | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态                  | `sched.GetWorkerStatus(ctx, instanceID)`                                                                   |
 
 ---
 
@@ -421,35 +421,45 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
         "message": "coupon service timeout",
         "depends_on": ["validate"],
         "join_policy": "ALL_SUCCEEDED",
-        "state_changed_at_unix_micro": 1796594402800000
+        "state_changed_at": "2026-12-07T06:00:02.800000+08:00"
       },
       {
         "name": "inventory",
         "status": "RUNNING",
         "depends_on": ["validate"],
         "join_policy": "ALL_SUCCEEDED",
-        "state_changed_at_unix_micro": 1796594402100000
+        "state_changed_at": "2026-12-07T06:00:02.100000+08:00"
       },
       {
         "name": "validate",
         "status": "SUCCEEDED",
+        "result": {
+          "type_url": "type.googleapis.com/order.ValidateOutJSON",
+          "payload": "eyJvcmRlcl9pZCI6Im9yZC0xMDAxIiwidmFsaWQiOnRydWV9"
+        },
         "depends_on": [],
         "join_policy": "ALL_SUCCEEDED",
-        "state_changed_at_unix_micro": 1796594401200000
+        "state_changed_at": "2026-12-07T06:00:01.200000+08:00"
       },
       {
         "name": "aggregate",
         "status": "BLOCKED",
         "depends_on": ["coupon", "inventory"],
         "join_policy": "ALL_SETTLED",
-        "state_changed_at_unix_micro": 1796594400000000
+        "state_changed_at": "2026-12-07T06:00:00.000000+08:00"
       }
     ]
   }
   ```
 - **字段与状态码约定**：
   - `steps` 按 `(created_at, task_key)` 稳定排序；无前置依赖的根步骤 `depends_on` 固定序列化为 `[]`（不会为 `null`），多依赖步骤的 `depends_on` 按步骤名升序排列。
-  - 可用两趟遍历直接生成前端图库（React Flow / Dagre / Cytoscape / ECharts 等）所需的节点与有向边：每个 `step` 作为节点（`id = step.name`，按 `step.status` 着色、按 `step.join_policy` 标注汇聚规则、按 `step.message` 展示失败/取消原因）；对每个 `dep ∈ step.depends_on` 生成一条有向边 `dep -> step.name`。
+  - `state_changed_at` 为固定 6 位小数微秒、携带服务端本地时区偏移的 RFC3339 时间戳（如 `2026-12-07T06:00:01.200000+08:00`；服务端处于 UTC 时输出 `Z`），既直观反映微秒级执行先后，又可被标准 RFC3339 解析器无损还原。
+  - `result` 复用 `GET /v1/workflows/{id}` 的 `{"type_url","payload"}`（Base64）契约，仅在步骤成功并上报输出时出现；未完成或失败/取消步骤省略 `result`，失败/取消原因在 `message` 字段返回。若载荷为 UTF-8/JSON（如 `examples/order`），可在终端按时间排序并一键解码排查：
+    ```bash
+    curl -s "http://127.0.0.1:8080/v1/workflows/$WF_ID/detail" \
+      | jq '.steps | sort_by(.state_changed_at) | map({name, status, state_changed_at, message, result: (.result.payload? | if . then @base64d else null end)})'
+    ```
+  - 可用两趟遍历直接生成前端图库（React Flow / Dagre / Cytoscape / ECharts 等）所需的节点与有向边：每个 `step` 作为节点（`id = step.name`，按 `step.status` 着色、按 `step.join_policy` 标注汇聚规则、按 `step.message` / `step.result` 展示结果或失败原因）；对每个 `dep ∈ step.depends_on` 生成一条有向边 `dep -> step.name`。
   - `404 Not Found` 表示工作流 ID 不存在或已超过保留期被清理；`500` 表示数据库查询异常（错误细节仅记录在服务端日志，不向响应体泄露）。
 
 ### 5.3 通过 HTTP 主动取消工作流
@@ -509,7 +519,7 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
 
 - `Get(ctx, id)`：返回工作流摘要（状态、`DeadlineAt`、`ErrorMessage`）。
 - `GetResult(ctx, id)`：返回终态状态、输出 `ProtoEnvelope` 与 `ErrorMessage`。
-- `Detail(ctx, id)`：在单次数据库快照内同时返回工作流摘要和**全部步骤的当前状态**（`BLOCKED` / `READY` / `WAITING` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`）、有序直接前置依赖（`DependsOn`，根步骤为 `nil`）、汇聚策略（`JoinPolicy`）、步骤消息及最近一次状态变更时间（`StateChangedAtUnixMicro`），适合 DAG 可视化渲染、进度条展示和排障。HTTP 侧对应 `GET /v1/workflows/{id}/detail`。
+- `Detail(ctx, id)`：在单次数据库快照内同时返回工作流摘要和**全部步骤的当前状态**（`BLOCKED` / `READY` / `WAITING` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`）、有序直接前置依赖（`DependsOn`，根步骤为 `nil`）、汇聚策略（`JoinPolicy`）、步骤输出（`Output`，`ProtoEnvelope`）、步骤消息及最近一次状态变更时间（`StateChangedAtUnixMicro`），适合 DAG 可视化渲染、进度条展示和排障。HTTP 侧对应 `GET /v1/workflows/{id}/detail`（时间戳以服务端本地微秒级 RFC3339 字段 `state_changed_at` 返回）。
 - `Cancel(ctx, id)`：原子取消运行中的工作流及全部未完成步骤，返回 `(true, nil)`；若工作流已处于终态则返回 `(false, nil)`。
 
 所有方法在遇到未知或已过期清理的工作流 ID 时，均统一返回 `workflow.ErrWorkflowNotFound`（完整源码见 [examples/order/pipeline.go](examples/order/pipeline.go)）：
@@ -541,11 +551,12 @@ func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflow
 	}
 
 	fmt.Fprintf(out, "Workflow %s [%s] status=%s deadline=%s\n",
-		detail.Info.ID, detail.Info.Type, detail.Info.Status, detail.Info.DeadlineAt.UTC().Format(time.RFC3339))
+		detail.Info.ID, detail.Info.Type, detail.Info.Status, formatLocalMicro(detail.Info.DeadlineAt))
 	for _, step := range detail.Steps {
-		changedAt := time.UnixMicro(step.StateChangedAtUnixMicro).UTC().Format(time.RFC3339)
-		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q\n",
-			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message)
+		changedAt := formatLocalMicro(time.UnixMicro(step.StateChangedAtUnixMicro))
+		resultSummary := formatStepResult(step.Output.TypeURL, step.Output.Data)
+		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q%s\n",
+			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message, resultSummary)
 	}
 
 	if cancelNow && detail.Info.Status == workflow.Running {

@@ -126,15 +126,47 @@ func TestE2EBusinessHTTPCreateAndQuery(t *testing.T) {
 		WorkflowID string `json:"workflow_id"`
 		Status     string `json:"status"`
 		Steps      []struct {
-			Name       string   `json:"name"`
-			Status     string   `json:"status"`
-			DependsOn  []string `json:"depends_on"`
-			JoinPolicy string   `json:"join_policy"`
+			Name           string   `json:"name"`
+			Status         string   `json:"status"`
+			Message        string   `json:"message"`
+			DependsOn      []string `json:"depends_on"`
+			JoinPolicy     string   `json:"join_policy"`
+			StateChangedAt string   `json:"state_changed_at"`
+			Result         *struct {
+				TypeURL string `json:"type_url"`
+				Payload []byte `json:"payload"`
+			} `json:"result"`
 		} `json:"steps"`
 	}
 	doJSON(http.MethodGet, sys.HTTPBaseURL(1)+"/v1/workflows/"+created.WorkflowID+"/detail", "", http.StatusOK, &detail)
 	if detail.WorkflowID != created.WorkflowID || detail.Status != string(workflow.Succeeded) || len(detail.Steps) != 3 {
 		t.Fatalf("unexpected cross-instance detail: %+v", detail)
+	}
+	stepByName := make(map[string]int, len(detail.Steps))
+	for i, s := range detail.Steps {
+		stepByName[s.Name] = i
+		parsed, err := time.Parse("2006-01-02T15:04:05.000000Z07:00", s.StateChangedAt)
+		if err != nil || parsed.IsZero() {
+			t.Fatalf("step %s state_changed_at = %q, err=%v, want RFC3339 microsecond timestamp", s.Name, s.StateChangedAt, err)
+		}
+	}
+	enrichStep := detail.Steps[stepByName["enrich"]]
+	if enrichStep.Result == nil {
+		t.Fatalf("enrich step missing result: %+v", enrichStep)
+	}
+	if out, err := unmarshalStr(&anypb.Any{TypeUrl: enrichStep.Result.TypeURL, Value: enrichStep.Result.Payload}); err != nil || out != "hello-e2e-ok" {
+		t.Fatalf("enrich step output = (%q, %v), want hello-e2e-ok", out, err)
+	}
+	optionalStep := detail.Steps[stepByName["optional"]]
+	if optionalStep.Status != string(workflow.Failed) || optionalStep.Message != "optional branch unavailable" || optionalStep.Result != nil {
+		t.Fatalf("optional step = %+v, want FAILED with error message and nil result", optionalStep)
+	}
+	formatStep := detail.Steps[stepByName["format"]]
+	if formatStep.Result == nil {
+		t.Fatalf("format step missing result: %+v", formatStep)
+	}
+	if out, err := unmarshalStr(&anypb.Any{TypeUrl: formatStep.Result.TypeURL, Value: formatStep.Result.Payload}); err != nil || out != "[grpc:hello-e2e-ok:degraded]" {
+		t.Fatalf("format step output = (%q, %v), want [grpc:hello-e2e-ok:degraded]", out, err)
 	}
 
 	// Verify HTTP cancel flow on Instance 1.

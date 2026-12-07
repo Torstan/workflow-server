@@ -238,8 +238,8 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflo
 		w.result_type_url,
 		CASE WHEN row_number() OVER (ORDER BY t.created_at,t.task_key) = 1 THEN w.result_data END,
 		w.deadline_at,COALESCE(w.error_message,''),
-		t.task_key,t.status,COALESCE(t.error_message,''),t.state_changed_at_us,
-		t.join_policy,
+		t.task_key,t.status,COALESCE(t.error_message,''),t.result_type_url,t.result_data,
+		t.state_changed_at_us,t.join_policy,
 		COALESCE(ARRAY(
 			SELECT up.task_key
 			FROM task_dependency d
@@ -262,13 +262,14 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflo
 		var wdeadline time.Time
 		var resultType *string
 		var resultData []byte
-		var stepName, stepStatus, stepJoinPolicy *string
+		var stepName, stepStatus, stepResultType, stepJoinPolicy *string
 		var stepMsg string
+		var stepResultData []byte
 		var stepChangedAt *int64
 		var stepDeps []string
 		if err := rows.Scan(
 			&wid, &wtype, &wver, &wstatus, &resultType, &resultData, &wdeadline, &werr,
-			&stepName, &stepStatus, &stepMsg, &stepChangedAt, &stepJoinPolicy, &stepDeps,
+			&stepName, &stepStatus, &stepMsg, &stepResultType, &stepResultData, &stepChangedAt, &stepJoinPolicy, &stepDeps,
 		); err != nil {
 			return model.Workflow{}, nil, err
 		}
@@ -287,10 +288,16 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflo
 			if len(stepDeps) == 0 {
 				stepDeps = nil
 			}
+			var output model.ProtoEnvelope
+			if stepResultType != nil {
+				output.TypeURL = *stepResultType
+				output.Data = stepResultData
+			}
 			steps = append(steps, model.Step{
 				Name:                    *stepName,
 				Status:                  model.Status(*stepStatus),
 				Message:                 stepMsg,
+				Output:                  output,
 				DependsOn:               stepDeps,
 				JoinPolicy:              model.JoinPolicy(*stepJoinPolicy),
 				StateChangedAtUnixMicro: *stepChangedAt,

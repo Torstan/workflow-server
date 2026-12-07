@@ -14,7 +14,10 @@ import (
 	"workflowmvp/workflow"
 )
 
-const maxCreateBodyBytes = 4 << 20
+const (
+	maxCreateBodyBytes = 4 << 20
+	rfc3339Micro       = "2006-01-02T15:04:05.000000Z07:00"
+)
 
 // WorkerStatusReader queries worker session liveness from the scheduler.
 type WorkerStatusReader interface {
@@ -89,12 +92,13 @@ type httpWorkflowDetail struct {
 }
 
 type httpWorkflowStep struct {
-	Name                    string              `json:"name"`
-	Status                  workflow.Status     `json:"status"`
-	Message                 string              `json:"message,omitempty"`
-	DependsOn               []string            `json:"depends_on"`
-	JoinPolicy              workflow.JoinPolicy `json:"join_policy"`
-	StateChangedAtUnixMicro int64               `json:"state_changed_at_unix_micro"`
+	Name           string              `json:"name"`
+	Status         workflow.Status     `json:"status"`
+	Message        string              `json:"message,omitempty"`
+	Result         *httpResult         `json:"result,omitempty"`
+	DependsOn      []string            `json:"depends_on"`
+	JoinPolicy     workflow.JoinPolicy `json:"join_policy"`
+	StateChangedAt string              `json:"state_changed_at,omitempty"`
 }
 
 type httpWorkflowCancel struct {
@@ -237,13 +241,25 @@ func (s *HTTPServer) getWorkflowDetail(w http.ResponseWriter, r *http.Request) {
 		if deps == nil {
 			deps = []string{}
 		}
+		var res *httpResult
+		if step.Output.TypeURL != "" || len(step.Output.Data) > 0 {
+			res = &httpResult{
+				TypeURL: step.Output.TypeURL,
+				Payload: base64.StdEncoding.EncodeToString(step.Output.Data),
+			}
+		}
+		var changedAt string
+		if step.StateChangedAtUnixMicro != 0 {
+			changedAt = time.UnixMicro(step.StateChangedAtUnixMicro).Local().Format(rfc3339Micro)
+		}
 		steps[i] = httpWorkflowStep{
-			Name:                    step.Name,
-			Status:                  step.Status,
-			Message:                 step.Message,
-			DependsOn:               deps,
-			JoinPolicy:              step.JoinPolicy,
-			StateChangedAtUnixMicro: step.StateChangedAtUnixMicro,
+			Name:           step.Name,
+			Status:         step.Status,
+			Message:        step.Message,
+			Result:         res,
+			DependsOn:      deps,
+			JoinPolicy:     step.JoinPolicy,
+			StateChangedAt: changedAt,
 		}
 	}
 	out := httpWorkflowDetail{
