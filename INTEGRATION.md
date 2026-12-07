@@ -1,6 +1,6 @@
 # 业务接入指南
 
-本指南面向接入 **Go Workflow V12** 调度服务的业务研发与运维同学，完整说明如何定义并提交工作流、查询执行进展与终态结果、开发与部署 Worker 服务，以及如何利用调度器的 DAG 编排、容错汇聚、多版本路由和并发控制等能力。
+本指南面向接入 **Workflow Server** 调度服务的业务研发与运维同学，完整说明如何定义并提交工作流、查询执行进展与终态结果、开发与部署 Worker 服务，以及如何利用调度器的 DAG 编排、容错汇聚、多版本路由和并发控制等能力。
 
 > 架构硬约束见 [ARCHITECTURE.md](ARCHITECTURE.md)，底层实现与运维升级细节见 [README.md](README.md)，设计决策见 [DECISIONS.md](DECISIONS.md)，交互式架构图见 [architecture.html](architecture.html)。
 

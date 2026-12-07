@@ -1,4 +1,4 @@
-# Go Workflow V12
+# Workflow Serve
 
 这是一个 Go 和 PostgreSQL 工作流引擎。业务方提交 DAG 后取得工作流 ID，随后可以按 ID 查询状态与终态结果或取消工作流。Scheduler 推进 DAG，自有 worker 通过 gRPC 领取步骤、上报心跳和最终结果。[业务接入指南](INTEGRATION.md) · [架构图](architecture.html) · [Pull 决策](DECISIONS.md#d006-worker-通过-grpc-独占领取步骤) · [移除回调决策 D024](DECISIONS.md#d024-移除业务层进程内主动回调通知并统一按工作流-id-查询结果)
 
