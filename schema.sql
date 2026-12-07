@@ -139,6 +139,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE 
 
 CREATE INDEX IF NOT EXISTS idx_workflow_schedule ON workflow(priority DESC,last_scheduled_at ASC NULLS FIRST,created_at,id) WHERE status='RUNNING';
 CREATE INDEX IF NOT EXISTS idx_workflow_running_id ON workflow(id) WHERE status='RUNNING';
+CREATE INDEX IF NOT EXISTS idx_workflow_completed ON workflow(completed_at,id) WHERE completed_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS worker_session (
   instance_id text PRIMARY KEY,
@@ -156,5 +157,5 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_task_execution ON task(execution_id) WHERE
 CREATE INDEX IF NOT EXISTS idx_task_first_report ON task(lease_expires_at) WHERE lease_expires_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_task_running_owner ON task(lease_owner) WHERE status='RUNNING';
 CREATE INDEX IF NOT EXISTS idx_task_blocked ON task(workflow_id,created_at,id) WHERE status='BLOCKED';
-CREATE INDEX IF NOT EXISTS idx_task_open_workflow ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED');
+CREATE INDEX IF NOT EXISTS idx_task_open_workflow ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED','CANCELLED');
 CREATE INDEX IF NOT EXISTS idx_task_dependency_upstream ON task_dependency(depends_on_task_id,task_id);

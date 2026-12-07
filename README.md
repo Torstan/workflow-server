@@ -11,7 +11,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
 go run ./cmd/app
 ```
 
-后端使用必填的 `DATABASE_URL`。业务 HTTP 监听 `HTTP_ADDR`（默认 `:8080`），worker gRPC 监听 `WORKER_GRPC_ADDR`（默认 `127.0.0.1:9090`）。明文 gRPC 仅允许回环地址。另开终端启动支持下列两个 DAG 的示例 worker。
+后端使用必填的 `DATABASE_URL`（启动前执行 5 秒 `Ping` 探活；未在 DSN 中显式指定时，默认设置 `pool_max_conns=max(16,4*NumCPU)`、`statement_timeout=30s`、`lock_timeout=5s`、`idle_in_transaction_session_timeout=30s`）。业务 HTTP 监听 `HTTP_ADDR`（默认 `:8080`），worker gRPC 监听 `WORKER_GRPC_ADDR`（默认 `127.0.0.1:9090`），明文 gRPC 仅允许回环地址。可选 `WORKFLOW_RETENTION` 控制终态工作流保留期（默认 `168h` 即 7 天，设为 `0` 可关闭清理；超期清理后查询对应工作流 ID 返回 404）。另开终端启动支持下列两个 DAG 的示例 worker。
 
 ```bash
 go run ./cmd/demo/pull-worker -scheduler 127.0.0.1:9090 -slots 2
@@ -151,8 +151,12 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_schedule_v2
 DROP INDEX CONCURRENTLY IF EXISTS idx_workflow_schedule;
 ALTER INDEX idx_workflow_schedule_v2 RENAME TO idx_workflow_schedule;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_running_id ON workflow(id) WHERE status='RUNNING';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_workflow_completed ON workflow(completed_at, id) WHERE completed_at IS NOT NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_blocked ON task(workflow_id, created_at, id) WHERE status='BLOCKED';
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_open_workflow ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_open_workflow_v2 ON task(workflow_id) WHERE status NOT IN ('SUCCEEDED','FAILED','CANCELLED');
+-- 滚动升级时待全部 Scheduler 实例升级完毕后再执行以下两行删除旧索引并重命名：
+DROP INDEX CONCURRENTLY IF EXISTS idx_task_open_workflow;
+ALTER INDEX idx_task_open_workflow_v2 RENAME TO idx_task_open_workflow;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_dependency_upstream ON task_dependency(depends_on_task_id, task_id);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_worker_session_heartbeat ON worker_session(last_heartbeat_at, instance_id);
 ```

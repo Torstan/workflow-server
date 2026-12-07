@@ -4,15 +4,19 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -21,6 +25,11 @@ import (
 	"workflowmvp/cmd/internal/workertls"
 	"workflowmvp/workflow"
 	"workflowmvp/workflow/scheduler"
+)
+
+const (
+	defaultWorkflowRetention = 7 * 24 * time.Hour
+	dbPingTimeout            = 5 * time.Second
 )
 
 func main() {
@@ -36,22 +45,15 @@ func run() error {
 	if dsn == "" {
 		return errors.New("DATABASE_URL required")
 	}
-	pool, err := pgxpool.New(ctx, dsn)
+	retention, err := parseWorkflowRetention(os.Getenv("WORKFLOW_RETENTION"))
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
-	sched := scheduler.NewPostgres(pool)
-	wf := workflow.NewService(sched)
-
-	runCfg := scheduler.RunConfig{PollInterval: time.Second}
-
-	business := app.New(wf)
-	business.Register("demo.process", demo.Builder{})
-	business.Register("demo.async", demo.AsyncBuilder{})
-	httpAPI := &app.HTTPServer{App: business}
-	srv := newHTTPServer(getenv("HTTP_ADDR", ":8080"), httpAPI.Handler())
-	listener, workerOptions, err := listenWorker(getenv("WORKER_GRPC_ADDR", "127.0.0.1:9090"), workertls.Files{
+	poolCfg, err := parsePoolConfig(dsn)
+	if err != nil {
+		return err
+	}
+	workerAddr, workerOptions, err := prepareWorkerListener(getenv("WORKER_GRPC_ADDR", "127.0.0.1:9090"), workertls.Files{
 		Cert: os.Getenv("WORKER_GRPC_TLS_CERT"),
 		Key:  os.Getenv("WORKER_GRPC_TLS_KEY"),
 		CA:   os.Getenv("WORKER_GRPC_CLIENT_CA"),
@@ -59,6 +61,34 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	pingCtx, cancelPing := context.WithTimeout(ctx, dbPingTimeout)
+	err = pool.Ping(pingCtx)
+	cancelPing()
+	if err != nil {
+		return fmt.Errorf("database ping: %w", err)
+	}
+	listener, err := net.ListenTCP("tcp", workerAddr)
+	if err != nil {
+		return err
+	}
+	sched := scheduler.NewPostgres(pool)
+	wf := workflow.NewService(sched)
+
+	runCfg := scheduler.RunConfig{
+		PollInterval:      time.Second,
+		WorkflowRetention: retention,
+	}
+
+	business := app.New(wf)
+	business.Register("demo.process", demo.Builder{})
+	business.Register("demo.async", demo.AsyncBuilder{})
+	httpAPI := &app.HTTPServer{App: business}
+	srv := newHTTPServer(getenv("HTTP_ADDR", ":8080"), httpAPI.Handler())
 	workerServer := scheduler.NewWorkerServer(sched, workerOptions...)
 
 	errCh := make(chan error, 3)
@@ -134,7 +164,7 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
-func listenWorker(address string, files workertls.Files) (net.Listener, []grpc.ServerOption, error) {
+func prepareWorkerListener(address string, files workertls.Files) (*net.TCPAddr, []grpc.ServerOption, error) {
 	addr, err := net.ResolveTCPAddr("tcp", address)
 	if err != nil {
 		return nil, nil, err
@@ -155,11 +185,54 @@ func listenWorker(address string, files workertls.Files) (net.Listener, []grpc.S
 			ClientCAs:    ca,
 		})))
 	}
-	listener, err := net.ListenTCP("tcp", addr)
-	if err != nil {
-		return nil, nil, err
+	return addr, options, nil
+}
+
+func parseWorkflowRetention(raw string) (time.Duration, error) {
+	if raw == "" {
+		return defaultWorkflowRetention, nil
 	}
-	return listener, options, nil
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid WORKFLOW_RETENTION %q: must be a non-negative duration (or 0 to disable)", raw)
+	}
+	return d, nil
+}
+
+func parsePoolConfig(dsn string) (*pgxpool.Config, error) {
+	rawCfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if _, hasMax := rawCfg.RuntimeParams["pool_max_conns"]; !hasMax {
+		cfg.MaxConns = int32(max(16, 4*runtime.NumCPU()))
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string, 3)
+	}
+	for k, v := range map[string]string{
+		"statement_timeout":                   "30s",
+		"lock_timeout":                        "5s",
+		"idle_in_transaction_session_timeout": "30s",
+	} {
+		if !hasRuntimeParam(cfg.ConnConfig.RuntimeParams, k) {
+			cfg.ConnConfig.RuntimeParams[k] = v
+		}
+	}
+	return cfg, nil
+}
+
+func hasRuntimeParam(params map[string]string, key string) bool {
+	for k := range params {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func getenv(k, d string) string {

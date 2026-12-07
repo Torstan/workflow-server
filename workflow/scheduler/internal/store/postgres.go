@@ -125,7 +125,7 @@ const (
 	reconcileReadyWorkflowsSQL = `SELECT w.id FROM workflow w
 		WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
 		AND EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id)
-		AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','FAILED'))
+		AND NOT EXISTS (SELECT 1 FROM task WHERE workflow_id=w.id AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED'))
 		ORDER BY w.id LIMIT 100 FOR UPDATE OF w SKIP LOCKED`
 )
 
@@ -192,6 +192,28 @@ func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
 		)
 		FROM ready WHERE w.id=ready.id AND w.deadline_at>clock_timestamp()`)
 	return e
+}
+
+// PruneCompletedWorkflows deletes up to 100 terminal workflows whose
+// completed_at is older than retention; task and task_dependency rows are
+// removed via ON DELETE CASCADE.
+func (s *Postgres) PruneCompletedWorkflows(ctx context.Context, retention time.Duration) error {
+	if retention <= 0 {
+		return errors.New("workflow retention must be > 0")
+	}
+	retentionUS := retention.Microseconds()
+	if retentionUS <= 0 {
+		retentionUS = 1
+	}
+	_, err := s.DB.Exec(ctx, `WITH stale AS (
+		SELECT w.id FROM workflow w
+		WHERE w.completed_at IS NOT NULL
+		AND w.completed_at<=statement_timestamp()-($1::bigint*interval '1 microsecond')
+		ORDER BY w.completed_at,w.id
+		LIMIT 100
+		FOR UPDATE OF w SKIP LOCKED
+	) DELETE FROM workflow w USING stale WHERE w.id=stale.id`, retentionUS)
+	return err
 }
 
 func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, error) {

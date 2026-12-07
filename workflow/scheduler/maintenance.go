@@ -8,29 +8,49 @@ import (
 	"time"
 )
 
-const workerSessionRetention = 24 * time.Hour
+const (
+	workerSessionRetention = 24 * time.Hour
+	maintenanceStepTimeout = 30 * time.Second
+)
 
 // RunConfig controls periodic DAG maintenance.
 type RunConfig struct {
 	PollInterval time.Duration
+	// WorkflowRetention deletes terminal workflows older than this duration when > 0.
+	// Zero disables completed-workflow pruning.
+	WorkflowRetention time.Duration
 }
 
 func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 	if c.PollInterval <= 0 {
 		return errors.New("scheduler poll interval must be positive")
 	}
+	if c.WorkflowRetention < 0 {
+		return errors.New("scheduler workflow retention must be non-negative")
+	}
 	log := slog.Default()
 	maint := time.NewTicker(c.PollInterval)
 	defer maint.Stop()
-	steps := []struct {
+	type maintenanceStep struct {
 		name string
-		fn   func() error
-	}{
-		{"expire workflows", func() error { return s.repo.ExpireWorkflows(ctx) }},
-		{"reclaim worker executions", func() error { return s.repo.ReclaimExpiredTasks(ctx) }},
-		{"promote dependencies", func() error { return s.repo.PromoteDependencies(ctx) }},
-		{"reconcile workflows", func() error { return s.repo.ReconcileWorkflows(ctx) }},
-		{"prune worker sessions", func() error { return s.repo.PruneExpiredWorkerSessions(ctx, workerSessionRetention) }},
+		fn   func(context.Context) error
+	}
+	steps := []maintenanceStep{
+		{"expire workflows", s.repo.ExpireWorkflows},
+		{"reclaim worker executions", s.repo.ReclaimExpiredTasks},
+		{"promote dependencies", s.repo.PromoteDependencies},
+		{"reconcile workflows", s.repo.ReconcileWorkflows},
+		{"prune worker sessions", func(stepCtx context.Context) error {
+			return s.repo.PruneExpiredWorkerSessions(stepCtx, workerSessionRetention)
+		}},
+	}
+	if c.WorkflowRetention > 0 {
+		steps = append(steps, maintenanceStep{
+			"prune completed workflows",
+			func(stepCtx context.Context) error {
+				return s.repo.PruneCompletedWorkflows(stepCtx, c.WorkflowRetention)
+			},
+		})
 	}
 	for {
 		select {
@@ -41,7 +61,10 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 				if ctx.Err() != nil {
 					return nil
 				}
-				if err := step.fn(); err != nil {
+				stepCtx, cancelStep := context.WithTimeout(ctx, maintenanceStepTimeout)
+				err := step.fn(stepCtx)
+				cancelStep()
+				if err != nil {
 					logMaintenanceError(log, ctx, step.name, err)
 				}
 			}

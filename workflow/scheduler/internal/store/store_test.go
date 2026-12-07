@@ -824,3 +824,112 @@ func TestHeartbeatFastPathReturningAndConcurrentConfirm(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneCompletedWorkflows(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := newStoreTestPool(t)
+	s := &Postgres{DB: pool}
+
+	for _, bad := range []time.Duration{0, -time.Second} {
+		if err := s.PruneCompletedWorkflows(ctx, bad); err == nil {
+			t.Fatalf("PruneCompletedWorkflows(%v) succeeded, want error", bad)
+		}
+	}
+
+	seedDAG := func(wid string) {
+		t.Helper()
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: wid, Type: "prune", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Hour, []NewTask{
+			{ID: wid + "-t1", Key: "s1", Type: "tp-prune", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+			{ID: wid + "-t2", Key: "s2", Type: "tp-prune", Version: 1, DependsOn: []string{"s1"}, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed 105 expired terminal workflows (SUCCEEDED / FAILED / CANCELLED) + 1 locked expired + 1 recent + 1 RUNNING.
+	const totalExpired = 105
+	terminalStatuses := []model.Status{model.Succeeded, model.Failed, model.Cancelled}
+	for i := range totalExpired {
+		wid := fmt.Sprintf("wf-prn-%03d", i)
+		seedDAG(wid)
+		st := terminalStatuses[i%len(terminalStatuses)]
+		ageSec := 3600 + (totalExpired - i)
+		if _, err := pool.Exec(ctx,
+			`UPDATE workflow SET status=$2,completed_at=clock_timestamp()-($3::int*interval '1 second') WHERE id=$1`,
+			wid, st, ageSec,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedDAG("wf-prn-locked")
+	if _, err := pool.Exec(ctx,
+		`UPDATE workflow SET status='SUCCEEDED',completed_at=clock_timestamp()-interval '2 hours' WHERE id='wf-prn-locked'`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	seedDAG("wf-prn-recent")
+	if _, err := pool.Exec(ctx,
+		`UPDATE workflow SET status='SUCCEEDED',completed_at=clock_timestamp()-interval '5 minutes' WHERE id='wf-prn-recent'`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	seedDAG("wf-prn-running")
+
+	// Hold a FOR UPDATE lock on wf-prn-locked so the first batch skips it.
+	lockTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback(ctx)
+	if _, err := lockTx.Exec(ctx, `SELECT id FROM workflow WHERE id='wf-prn-locked' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+
+	// First prune removes 100 earliest unlocked expired workflows and cascades tasks/dependencies.
+	if err := s.PruneCompletedWorkflows(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var remExpired, lockedExists, deferredRem int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM workflow WHERE id LIKE 'wf-prn-0%' OR id LIKE 'wf-prn-1%'),
+		(SELECT count(*) FROM workflow WHERE id='wf-prn-locked'),
+		(SELECT count(*) FROM workflow WHERE id >= 'wf-prn-100' AND id <= 'wf-prn-104')`,
+	).Scan(&remExpired, &lockedExists, &deferredRem); err != nil {
+		t.Fatal(err)
+	}
+	if remExpired != 5 || lockedExists != 1 || deferredRem != 5 {
+		t.Fatalf("after first prune: remExpired=%d lockedExists=%d deferredRem=%d, want 5/1/5", remExpired, lockedExists, deferredRem)
+	}
+
+	// Release lock and drain the remaining 6 expired workflows (5 deferred + 1 unlocked).
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PruneCompletedWorkflows(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var wfCount, taskCount, depCount int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM workflow WHERE id LIKE 'wf-prn-%'),
+		(SELECT count(*) FROM task WHERE workflow_id LIKE 'wf-prn-%'),
+		(SELECT count(*) FROM task_dependency WHERE task_id LIKE 'wf-prn-%')`,
+	).Scan(&wfCount, &taskCount, &depCount); err != nil {
+		t.Fatal(err)
+	}
+	// Only wf-prn-recent and wf-prn-running remain (2 workflows, 4 tasks, 2 dependencies).
+	if wfCount != 2 || taskCount != 4 || depCount != 2 {
+		t.Fatalf("after second prune: wf=%d task=%d dep=%d, want 2/4/2", wfCount, taskCount, depCount)
+	}
+	for _, kept := range []string{"wf-prn-recent", "wf-prn-running"} {
+		if _, err := s.GetWorkflow(ctx, kept); err != nil {
+			t.Fatalf("expected %s to remain after prune: %v", kept, err)
+		}
+	}
+	if _, err := s.GetWorkflow(ctx, "wf-prn-000"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("pruned workflow lookup err = %v, want pgx.ErrNoRows", err)
+	}
+}

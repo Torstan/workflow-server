@@ -16,6 +16,7 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 	for _, cfg := range []RunConfig{
 		{PollInterval: 0},
 		{PollInterval: -time.Millisecond},
+		{PollInterval: time.Second, WorkflowRetention: -time.Second},
 	} {
 		if err := (&Scheduler{}).Run(context.Background(), cfg); err == nil {
 			t.Fatalf("Run accepted invalid config %+v", cfg)
@@ -59,7 +60,7 @@ func TestOnlyContextErrorAndMaintenanceLogging(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "level=INFO ") {
 		t.Fatalf("shutdown maintenance error logged %q, want INFO", logBuf.String())
 	}
-	for _, err := range []error{context.Canceled, dbFailure} {
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded, dbFailure} {
 		logBuf.Reset()
 		logMaintenanceError(log, running, "op", err)
 		if !strings.Contains(logBuf.String(), "level=ERROR ") {

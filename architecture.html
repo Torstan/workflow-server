@@ -349,7 +349,7 @@
 
 <section id="scheduler" tabindex="-1">
   <h2>Scheduler 拥有步骤状态和数据库事务</h2>
-  <p><code>Scheduler.Run</code> 在 <code>workflow/scheduler</code> 内运行周期维护循环。请求入口和维护循环调用同一个私有 Postgres Store，由 Store 持有数据库事务和锁。每轮维护先处理工作流总期限，再回收到期执行、推进依赖并汇总结果。同一个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。业务方可在等待期间查询或取消工作流。</p>
+  <p><code>Scheduler.Run</code> 在 <code>workflow/scheduler</code> 内运行周期维护循环（每步受 30 秒单步超时保护）。请求入口和维护循环调用同一个私有 Postgres Store，由 Store 持有数据库事务和锁。每轮维护先处理工作流总期限，再回收到期执行、推进依赖、汇总结果，并按批清理超期 <code>worker_session</code> 及（开启 <code>WorkflowRetention</code> 时）超期终态工作流。同一个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。业务方可在等待期间查询或取消工作流。</p>
   <figure>
     <div class="stage" tabindex="0" aria-label="当前可发生的步骤状态转换，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 196" role="img" aria-labelledby="state-title" xmlns="http://www.w3.org/2000/svg">
@@ -382,14 +382,14 @@
     <table>
       <thead><tr><th scope="col">状态归属</th><th scope="col">数据与用途</th></tr></thead>
       <tbody>
-        <tr><td><code>workflow</code></td><td>输入、终态、结果、fallback、总期限和工作流并发计数。</td></tr>
+        <tr><td><code>workflow</code></td><td>输入、终态、结果、fallback、总期限和工作流并发计数；开启 <code>WorkflowRetention</code> 后按 <code>completed_at</code> 定期级联清理（<code>cmd/app</code> 默认 7 天，超期后查询返回 404）。</td></tr>
         <tr><td><code>task</code></td><td>业务定义、汇聚策略（<code>join_policy</code>）、当前状态与 Unix 微秒、当前执行 ID、领取者、首报截止、已确认尝试数与结果。</td></tr>
         <tr><td><code>worker_session</code></td><td>每个活跃进程一行，由 <code>Heartbeat</code> 唯一写入最后一次有效心跳接收时间；离线超过 24 小时且无 <code>RUNNING</code> 任务后由维护循环清理。</td></tr>
         <tr><td><code>task_dependency</code></td><td>工作流内部的依赖边，供调度推进读取。</td></tr>
       </tbody>
     </table>
   </div>
-  <p class="refs"><a href="workflow/scheduler/scheduler.go">Scheduler.Run</a><a href="workflow/scheduler/maintenance.go">维护循环</a><a href="workflow/scheduler/internal/store/postgres.go">Postgres Store</a><a href="schema.sql">数据库结构</a><a href="DECISIONS.md#d001-调度状态由-scheduler-持有">状态归属决策</a><a href="DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发">回收决策 D008</a></p>
+  <p class="refs"><a href="workflow/scheduler/scheduler.go">Scheduler.Run</a><a href="workflow/scheduler/maintenance.go">维护循环</a><a href="workflow/scheduler/internal/store/postgres.go">Postgres Store</a><a href="schema.sql">数据库结构</a><a href="DECISIONS.md#d001-调度状态由-scheduler-持有">状态归属决策</a><a href="DECISIONS.md#d008-全局执行回收由-scheduler-维护循环触发">回收决策 D008</a><a href="DECISIONS.md#d028-加固数据库连接池与启动探活收紧开放任务索引并按完成时间清理终态工作流">韧性与清理决策 D028</a></p>
 </section>
 
 <section id="worker" tabindex="-1">

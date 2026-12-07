@@ -528,6 +528,7 @@ func (f *pbtFixture) checkStorageInvariants(ctx context.Context) error {
 		{"waiting_lease_set", `SELECT count(*) FROM task WHERE status='WAITING' AND lease_expires_at IS NULL`},
 		{"running_lease_and_attempt", `SELECT count(*) FROM task WHERE status='RUNNING' AND (lease_expires_at IS NOT NULL OR attempt<1 OR lease_owner IS NULL OR execution_id IS NULL)`},
 		{"terminal_wf_clean", `SELECT count(*) FROM workflow w WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')))`},
+		{"running_wf_no_cancelled_tasks", `SELECT count(*) FROM workflow w JOIN task t ON t.workflow_id=w.id WHERE w.status='RUNNING' AND t.status='CANCELLED'`},
 		{"succeeded_settled", `SELECT count(*) FROM workflow w WHERE w.status='SUCCEEDED' AND (w.running_tasks<>0 OR EXISTS (SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.status NOT IN ('SUCCEEDED','FAILED')))`},
 		{"dag_join_policy", `SELECT count(*) FROM task t JOIN task_dependency d ON d.task_id=t.id JOIN task p ON p.id=d.depends_on_task_id
 			WHERE t.status IN ('READY','WAITING','RUNNING','SUCCEEDED','FAILED') AND ((t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED') OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED')))`},
