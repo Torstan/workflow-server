@@ -2,7 +2,6 @@ package e2e_test
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"workflowmvp/business/app"
 	"workflowmvp/tests/pgtest"
@@ -23,20 +21,9 @@ import (
 type e2eStringBuilder struct{}
 
 func (e2eStringBuilder) Build(_ context.Context, r app.Request) (workflow.CreateRequest, error) {
-	msg, err := workflow.NewMessage(r.Payload)
-	if err != nil {
-		return workflow.CreateRequest{}, err
-	}
-	if _, ok := msg.(*wrapperspb.StringValue); !ok {
-		return workflow.CreateRequest{}, fmt.Errorf("e2e.async requires google.protobuf.StringValue")
-	}
-	fallback, err := workflow.MarshalMessage(wrapperspb.String("e2e_fallback"))
-	if err != nil {
-		return workflow.CreateRequest{}, err
-	}
 	return workflow.CreateRequest{
 		Type: "e2e.async", Version: 1, MaxConcurrency: 1, Timeout: time.Minute,
-		Input: r.Payload, Fallback: fallback, ResultTaskKey: "format",
+		Input: r.Payload, ResultTaskKey: "format",
 		Tasks: []workflow.TaskDefinition{
 			{Key: "enrich", Type: "e2e_enrich", Version: 1, MaxAttempts: 3},
 			{Key: "format", Type: "e2e_format", Version: 1, MaxAttempts: 3, DependsOn: []string{"enrich"}},

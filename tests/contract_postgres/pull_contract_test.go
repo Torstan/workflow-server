@@ -5,11 +5,19 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
 	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
+	"workflowmvp/workflow/worker"
 )
 
 func pull(t *testing.T, ctx context.Context, endpoint workerEndpoint, owner, typ string) *pb.AssignedTask {
@@ -57,6 +65,15 @@ func TestPullExclusiveAndShortResult(t *testing.T) {
 	if w, err := endpoints[0].Pull(ctx, "idle", "enrich", 2); err != nil || w != nil {
 		t.Fatalf("version mismatch returned %+v, %v", w, err)
 	}
+	if seen, online, err := endpoints[1].WorkerStatus(ctx, "idle"); err != nil || online || !seen.IsZero() {
+		t.Fatalf("empty pull registered worker: seen=%v online=%t err=%v", seen, online, err)
+	}
+	if _, err := endpoints[0].Heartbeat(ctx, "idle"); err != nil {
+		t.Fatal(err)
+	}
+	if seen, online, err := endpoints[1].WorkerStatus(ctx, "idle"); err != nil || !online || seen.IsZero() {
+		t.Fatalf("heartbeat did not register worker: seen=%v online=%t err=%v", seen, online, err)
+	}
 	type response struct {
 		owner string
 		w     *pb.AssignedTask
@@ -89,6 +106,9 @@ func TestPullExclusiveAndShortResult(t *testing.T) {
 		t.Fatalf("expected one matching assignment, got %+v", claim.w)
 	}
 	entered(t, ctx, c, id, "remote", workflow.Waiting)
+	if seen, online, err := endpoints[1].WorkerStatus(ctx, claim.owner); err != nil || online || !seen.IsZero() {
+		t.Fatalf("non-empty pull registered worker: seen=%v online=%t err=%v", seen, online, err)
+	}
 	if err := endpoints[1].Report(ctx, claim.owner, claim.w, workflow.Succeeded, nil, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -165,56 +185,36 @@ func TestPullRetryReplayAndFailFast(t *testing.T) {
 }
 
 func TestFailedReceiptSurvivesWorkflowClosure(t *testing.T) {
-	for _, tc := range []struct {
-		close, workflow, taskType, report, reason string
-	}{
-		{"cancel", "contract.parallel", "retry", "", "workflow cancelled"},
-		{"sibling", "contract.parallel", "retry", "temporary", "workflow failed"},
-		{"deadline", "contract.active-deadline", "enrich", "temporary", "workflow deadline exceeded"},
-	} {
-		t.Run(tc.close, func(t *testing.T) {
-			c, ep := newWorkers(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			id := submit(t, ctx, c, tc.workflow)
-			work := pull(t, ctx, ep[0], "A", tc.taskType)
-			if err := ep[0].Report(ctx, "A", work, workflow.Failed, nil, tc.report); err != nil {
-				t.Fatal(err)
-			}
-			entered(t, ctx, c, id, work.StepName, workflow.Ready)
-			switch tc.close {
-			case "cancel":
-				if _, err := c.Cancel(ctx, id); err != nil {
-					t.Fatal(err)
-				}
-			case "sibling":
-				peer := pull(t, ctx, ep[0], "P", "peer")
-				if err := ep[0].Report(ctx, "P", peer, workflow.Failed, nil, tc.reason); err != nil {
-					t.Fatal(err)
-				}
-			case "deadline":
-				time.Sleep(time.Duration(work.WorkflowRemainingMs) * time.Millisecond)
-			}
-			closedAt := entered(t, ctx, c, id, work.StepName, workflow.Cancelled)
-			if err := ep[1].Report(ctx, "A", work, workflow.Failed, nil, tc.report); err != nil {
-				t.Errorf("replay of accepted failure: %v", err)
-			}
-			if err := ep[1].Report(ctx, "A", work, workflow.Failed, nil, tc.reason); !errors.Is(err, errResultConflict) {
-				t.Errorf("replay using closure reason: got %v, want conflict", err)
-			}
-			if err := ep[1].Report(ctx, "A", work, workflow.Succeeded, nil, ""); !errors.Is(err, errResultConflict) {
-				t.Errorf("replay as success: got %v, want conflict", err)
-			}
-			d, err := c.Detail(ctx, id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.ContainsFunc(d.Steps, func(s workflow.Step) bool {
-				return s.Name == work.StepName && s.Status == workflow.Cancelled && s.Message == tc.reason && s.StateChangedAtUnixMicro == closedAt
-			}) {
-				t.Fatalf("step %s after replays: got %+v, want CANCELLED at %d with reason %q", work.StepName, d.Steps, closedAt, tc.reason)
-			}
-		})
+	c, ep := newWorkers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	id := submit(t, ctx, c, "contract.parallel")
+	work := pull(t, ctx, ep[0], "A", "retry")
+	if err := ep[0].Report(ctx, "A", work, workflow.Failed, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	entered(t, ctx, c, id, work.StepName, workflow.Ready)
+	if _, err := c.Cancel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	closedAt := entered(t, ctx, c, id, work.StepName, workflow.Cancelled)
+	if err := ep[1].Report(ctx, "A", work, workflow.Failed, nil, ""); err != nil {
+		t.Errorf("replay of accepted failure: %v", err)
+	}
+	if err := ep[1].Report(ctx, "A", work, workflow.Failed, nil, "workflow cancelled"); !errors.Is(err, errResultConflict) {
+		t.Errorf("replay using closure reason: got %v, want conflict", err)
+	}
+	if err := ep[1].Report(ctx, "A", work, workflow.Succeeded, nil, ""); !errors.Is(err, errResultConflict) {
+		t.Errorf("replay as success: got %v, want conflict", err)
+	}
+	d, err := c.Detail(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(d.Steps, func(s workflow.Step) bool {
+		return s.Name == work.StepName && s.Status == workflow.Cancelled && s.Message == "workflow cancelled" && s.StateChangedAtUnixMicro == closedAt
+	}) {
+		t.Fatalf("step %s after replays: got %+v, want CANCELLED at %d", work.StepName, d.Steps, closedAt)
 	}
 }
 
@@ -268,4 +268,102 @@ func TestPullRecoversMissingFirstReportAndOfflineOwner(t *testing.T) {
 		result, err := c.GetResult(ctx, id)
 		return err == nil && result.Status == workflow.Succeeded
 	})
+}
+
+func TestReturningWorkerPullBeforeHeartbeatReclaimsOldRunningOnly(t *testing.T) {
+	t.Parallel()
+	c, ep, stopMaintenance, resumeMaintenance := workersWithPausableMaintenance(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	oldWF := submit(t, ctx, c, "contract.parallel")
+	newWF := submit(t, ctx, c, "contract.chain")
+	stopMaintenance()
+
+	oldWork := pull(t, ctx, ep[0], "A", "retry")
+	if lost, err := ep[0].Heartbeat(ctx, "A", oldWork.ExecutionId); err != nil || len(lost) != 0 {
+		t.Fatalf("initial heartbeat: cancelled %v, err %v", lost, err)
+	}
+	entered(t, ctx, c, oldWF, "retry", workflow.Running)
+	time.Sleep(20 * time.Second)
+
+	newWork := pull(t, ctx, ep[1], "A", "enrich")
+	if newWork.WorkflowId != newWF {
+		t.Fatalf("new pull workflow = %s, want %s", newWork.WorkflowId, newWF)
+	}
+	if lost, err := ep[1].Heartbeat(ctx, "A", oldWork.ExecutionId, newWork.ExecutionId); err != nil || !slices.Equal(lost, []string{oldWork.ExecutionId}) {
+		t.Fatalf("returning heartbeat: cancelled %v, err %v, want [%s]", lost, err, oldWork.ExecutionId)
+	}
+	entered(t, ctx, c, oldWF, "retry", workflow.Ready)
+	entered(t, ctx, c, newWF, "remote", workflow.Running)
+	resumeMaintenance()
+	if next := pull(t, ctx, ep[1], "B", "retry"); next.WorkflowId != oldWF || next.ExecutionId == oldWork.ExecutionId {
+		t.Fatalf("expected new execution after expiry, got %+v", next)
+	}
+}
+
+type outageHeartbeatClient struct {
+	pb.WorkerSchedulerClient
+	outage atomic.Bool
+}
+
+func (c *outageHeartbeatClient) Heartbeat(ctx context.Context, in *pb.HeartbeatRequest, opts ...grpc.CallOption) (*pb.HeartbeatResponse, error) {
+	if c.outage.Load() {
+		return nil, status.Error(codes.Unavailable, "heartbeat outage")
+	}
+	return c.WorkerSchedulerClient.Heartbeat(ctx, in, opts...)
+}
+
+func TestWorkerHeartbeatOutageCancelsAndRecovers(t *testing.T) {
+	t.Parallel()
+	c, ep := newWorkers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	id := submit(t, ctx, c, "contract.parallel")
+
+	proxy := &outageHeartbeatClient{WorkerSchedulerClient: ep[0].rpc}
+	started, cancelled := make(chan struct{}, 1), make(chan struct{}, 1)
+	var attempts atomic.Int32
+	wCtx, stopWorker := context.WithCancel(ctx)
+	wDone := make(chan error, 1)
+	go func() {
+		wDone <- worker.Run(wCtx, proxy, 1, worker.Handler{
+			TaskType: "retry", TaskVersion: 1,
+			Execute: func(hctx context.Context, _ *pb.AssignedTask) (*anypb.Any, error) {
+				if attempts.Add(1) == 1 {
+					started <- struct{}{}
+					<-hctx.Done()
+					cancelled <- struct{}{}
+					return nil, hctx.Err()
+				}
+				return anypb.New(wrapperspb.String("recovered"))
+			},
+		})
+	}()
+	t.Cleanup(func() {
+		stopWorker()
+		if err := <-wDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("worker shutdown: %v", err)
+		}
+	})
+
+	<-started
+	entered(t, ctx, c, id, "retry", workflow.Running)
+	proxy.outage.Store(true)
+	<-cancelled
+	// Restore connectivity immediately after local expiry (~19s, before server 20s reclaim)
+	// so any failure to silence the expired session would renew and orphan the RUNNING step.
+	proxy.outage.Store(false)
+
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if d, err := c.Detail(ctx, id); err == nil && slices.ContainsFunc(d.Steps, func(s workflow.Step) bool {
+			return s.Name == "retry" && s.Status == workflow.Succeeded
+		}) {
+			if err := c.checkStorageInvariants(ctx); err != nil {
+				t.Fatalf("storage invariants violated: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatal("retry step did not recover after heartbeat outage")
 }

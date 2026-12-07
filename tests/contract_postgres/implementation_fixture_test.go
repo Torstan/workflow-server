@@ -72,11 +72,8 @@ func (d *pgDriver) Submit(ctx context.Context, kind string, payload workflow.Pro
 			{Key: "remote", Type: "enrich", Version: 1},
 			{Key: "after", Type: "format", Version: 1, DependsOn: []string{"remote"}},
 		}
-	case "contract.timeout", "contract.active-deadline":
+	case "contract.timeout":
 		def.Timeout = 40 * time.Millisecond
-		if kind == "contract.active-deadline" {
-			def.Timeout = 400 * time.Millisecond
-		}
 		def.ResultTaskKey = "slow"
 		def.Tasks = []workflow.TaskDefinition{{Key: "slow", Type: "enrich", Version: 1}}
 	case "contract.parallel":

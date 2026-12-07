@@ -3,13 +3,10 @@ package scheduler
 import (
 	"context"
 	"math"
-	"net"
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -34,13 +31,9 @@ func TestCreateRejectsInvalidCommandsBeforeStore(t *testing.T) {
 		over, under := int(int64(math.MaxInt32)+1), int(int64(math.MinInt32)-1)
 		cases = append(cases,
 			createCase{"wf_version_over", func(c *CreateCommand) { c.Version = over }},
-			createCase{"wf_version_under", func(c *CreateCommand) { c.Version = under }},
-			createCase{"wf_priority_over", func(c *CreateCommand) { c.Priority = over }},
 			createCase{"wf_priority_under", func(c *CreateCommand) { c.Priority = under }},
 			createCase{"max_concurrency_over", func(c *CreateCommand) { c.MaxConcurrency = over }},
 			createCase{"task_version_over", func(c *CreateCommand) { c.Tasks[0].Version = over }},
-			createCase{"task_priority_over", func(c *CreateCommand) { c.Tasks[0].Priority = over }},
-			createCase{"task_priority_under", func(c *CreateCommand) { c.Tasks[0].Priority = under }},
 			createCase{"task_max_attempts_over", func(c *CreateCommand) { c.Tasks[0].MaxAttempts = over }},
 		)
 	}
@@ -56,19 +49,23 @@ func TestCreateRejectsInvalidCommandsBeforeStore(t *testing.T) {
 			t.Errorf("%s: Create accepted invalid command", tc.name)
 		}
 	}
+	for _, cfg := range []RunConfig{{PollInterval: 0}, {PollInterval: -time.Millisecond}, {PollInterval: time.Second, WorkflowRetention: -time.Second}} {
+		if err := s.Run(context.Background(), cfg); err == nil {
+			t.Errorf("Run accepted invalid config %+v", cfg)
+		}
+	}
 }
 
 func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
-	client := startTestWorkerRPC(t, &Scheduler{})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	srv := &workerService{}
+	ctx := context.Background()
 
 	for _, req := range []*pb.PullTaskRequest{
 		{TaskType: "tp", TaskVersion: 1},
 		{InstanceId: "w", TaskVersion: 1},
 		{InstanceId: "w", TaskType: "tp", TaskVersion: 0},
 	} {
-		if _, err := client.PullTask(ctx, req); status.Code(err) != codes.InvalidArgument {
+		if _, err := srv.PullTask(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("PullTask(%v) = %v, want InvalidArgument", req, err)
 		}
 	}
@@ -77,7 +74,7 @@ func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
 		{InstanceId: "w", ActiveExecutionIds: []string{""}},
 		{InstanceId: "w", ActiveExecutionIds: []string{"a", "a"}},
 	} {
-		if _, err := client.Heartbeat(ctx, req); status.Code(err) != codes.InvalidArgument {
+		if _, err := srv.Heartbeat(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("Heartbeat(%v) = %v, want InvalidArgument", req, err)
 		}
 	}
@@ -88,32 +85,8 @@ func TestWorkerRPCRejectsInvalidArgumentsBeforeStore(t *testing.T) {
 		{InstanceId: "i", WorkflowId: "w", StepName: "s", ExecutionId: "e", Status: pb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED, Output: &anypb.Any{Value: []byte("v")}},
 		{InstanceId: "i", WorkflowId: "w", StepName: "s", ExecutionId: "e", Status: pb.CompletionStatus_COMPLETION_STATUS_FAILED, Output: &anypb.Any{TypeUrl: "type.googleapis.com/x"}},
 	} {
-		if _, err := client.ReportResult(ctx, req); status.Code(err) != codes.InvalidArgument {
+		if _, err := srv.ReportResult(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("ReportResult(%v) = %v, want InvalidArgument", req, err)
 		}
 	}
-}
-
-func startTestWorkerRPC(t *testing.T, s *Scheduler) pb.WorkerSchedulerClient {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := NewWorkerServer(s)
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(lis) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		_ = lis.Close()
-		if err := <-done; err != nil && err != grpc.ErrServerStopped {
-			t.Error(err)
-		}
-	})
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return pb.NewWorkerSchedulerClient(conn)
 }

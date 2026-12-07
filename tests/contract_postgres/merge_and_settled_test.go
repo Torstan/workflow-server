@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +27,7 @@ func mergeWorkflow(t *testing.T, ctx context.Context, allSettled bool, maxConcur
 	tasks := []workflow.TaskDefinition{
 		{Key: "A", Type: "fetch_a", Version: 1, MaxAttempts: 1},
 		{Key: "B", Type: "fetch_b", Version: 1, MaxAttempts: 1},
-		{Key: "C", Type: "merge", Version: 1, DependsOn: []string{"A", "B"}, JoinPolicy: policy, MaxAttempts: 1},
+		{Key: "C", Type: "merge", Version: 1, DependsOn: []string{"B", "A"}, JoinPolicy: policy, MaxAttempts: 1},
 	}
 	if strictChildOnA {
 		tasks = append(tasks, workflow.TaskDefinition{Key: "D", Type: "strict_d", Version: 1, DependsOn: []string{"A"}, JoinPolicy: workflow.JoinPolicyAllSucceeded, MaxAttempts: 1})
@@ -90,11 +92,66 @@ func TestParallelMergeAllSucceeded(t *testing.T) {
 	assertSteps(t, ctx, c, id, workflow.Succeeded, map[string]workflow.Status{"A": workflow.Succeeded, "B": workflow.Succeeded, "C": workflow.Succeeded})
 }
 
+func TestConcurrentBranchCompletionsPromoteJoin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c, ep := newWorkers(t)
+	for round := range 20 {
+		id, err := c.Create(ctx, workflow.CreateRequest{
+			Type: "diamond", Version: 1, MaxConcurrency: 2, Timeout: time.Minute,
+			Input: mergeWorkflowInput(), ResultTaskKey: "join",
+			Tasks: []workflow.TaskDefinition{
+				{Key: "left", Type: "d-branch", Version: 1, MaxAttempts: 1},
+				{Key: "right", Type: "d-branch", Version: 1, MaxAttempts: 1},
+				{Key: "join", Type: "d-join", Version: 1, DependsOn: []string{"left", "right"}, MaxAttempts: 1},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a1, a2 := pull(t, ctx, ep[0], "w", "d-branch"), pull(t, ctx, ep[1], "w", "d-branch")
+		gate := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for i, job := range []*pb.AssignedTask{a1, a2} {
+			wg.Add(1)
+			go func(idx int, job *pb.AssignedTask) {
+				defer wg.Done()
+				<-gate
+				out := &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.Out", Data: []byte(job.StepName)}
+				if err := ep[idx].Report(ctx, "w", job, workflow.Succeeded, out, ""); err != nil {
+					errs <- err
+				}
+			}(i, job)
+		}
+		close(gate)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d branch report: %v", round, err)
+		}
+		join, err := ep[0].Pull(ctx, "w", "d-join", 1)
+		if err != nil || join == nil || join.WorkflowId != id {
+			t.Fatalf("round %d join not promoted after concurrent branches: (%+v, %v)", round, join, err)
+		}
+		out := &workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.Out", Data: []byte("joined")}
+		if err := ep[1].Report(ctx, "w", join, workflow.Succeeded, out, ""); err != nil {
+			t.Fatalf("round %d join report: %v", round, err)
+		}
+	}
+}
+
 func TestParallelMergeAllSettled(t *testing.T) {
 	t.Run("degraded_merge_and_slot_release", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		c, worker, id := mergeWorkflow(t, ctx, true, 1, false)
+		detail, err := c.Detail(ctx, id)
+		if err != nil || len(detail.Steps) != 3 || detail.Steps[0].DependsOn != nil ||
+			detail.Steps[2].Name != "C" || detail.Steps[2].JoinPolicy != workflow.JoinPolicyAllSettled ||
+			!slices.Equal(detail.Steps[2].DependsOn, []string{"A", "B"}) {
+			t.Fatalf("initial merge detail = (%+v, %v), want sorted DependsOn [A B] and ALL_SETTLED", detail, err)
+		}
 
 		a := pull(t, ctx, worker, "A", "fetch_a")
 		if got, err := worker.Pull(ctx, "B", "fetch_b", 1); err != nil || got != nil {
