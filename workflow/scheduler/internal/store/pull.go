@@ -117,8 +117,64 @@ const (
 	FROM observed o
 	WHERE w.id=$1`
 
-	reclaimCandidatesSQL = `WITH RECURSIVE active_owners(owner) AS (
-		(SELECT lease_owner FROM task WHERE status='RUNNING' AND lease_owner IS NOT NULL ORDER BY lease_owner LIMIT 1)
+	// reclaimWaitingAndProbeRunningSQL atomically batch-reclaims up to 100 overdue
+	// WAITING reservations (locking distinct workflows in ID order with SKIP LOCKED)
+	// and, when fewer than 100 WAITING candidates existed, probes remaining budget
+	// for overdue RUNNING executions via recursive index skip scan over active
+	// lease_owners so 0-expired ticks stay 1 RTT with zero writes and zero workflow
+	// or 24h-offline-session scans. In reclaimed_waiting, coalesce(lease_expires_at,
+	// 'infinity') avoids matching partial index idx_task_first_report so PostgreSQL
+	// updates candidates via idx_task_execution/task_pkey point lookups.
+	reclaimWaitingAndProbeRunningSQL = `WITH RECURSIVE waiting_candidates AS MATERIALIZED (
+		SELECT t.id,t.workflow_id,t.execution_id
+		FROM task t
+		WHERE t.lease_expires_at IS NOT NULL AND t.lease_expires_at<=statement_timestamp()
+		ORDER BY t.lease_expires_at,t.id
+		LIMIT 100
+	),
+	waiting_wf_ids AS MATERIALIZED (
+		SELECT DISTINCT workflow_id FROM waiting_candidates ORDER BY workflow_id
+	),
+	locked_wf AS MATERIALIZED (
+		SELECT w.id
+		FROM waiting_wf_ids wf
+		JOIN workflow w ON w.id=wf.workflow_id
+		WHERE w.status='RUNNING' AND w.deadline_at>clock_timestamp()
+		ORDER BY w.id
+		FOR UPDATE OF w SKIP LOCKED
+	),
+	locked_waiting AS MATERIALIZED (
+		SELECT wc.id,wc.workflow_id,wc.execution_id
+		FROM waiting_candidates wc
+		JOIN locked_wf lw ON lw.id=wc.workflow_id
+	),
+	reclaimed_waiting AS (
+		UPDATE task t SET status='READY',lease_expires_at=NULL,
+			lease_owner=NULL,execution_id=NULL,
+			result_type_url=NULL,result_data=NULL,
+			error_message='first task report not received',
+			state_changed_at_us=` + stateTimeSQL + `,
+			completed_at=NULL
+		FROM locked_waiting lw
+		WHERE t.id=lw.id AND t.status='WAITING' AND t.execution_id=lw.execution_id
+			AND coalesce(t.lease_expires_at,'infinity'::timestamptz)<=clock_timestamp()
+		RETURNING t.workflow_id
+	),
+	waiting_counts AS (
+		SELECT workflow_id,count(*)::int AS cnt
+		FROM reclaimed_waiting
+		GROUP BY workflow_id
+	),
+	updated_wf AS (
+		UPDATE workflow w SET running_tasks=w.running_tasks-wc.cnt
+		FROM waiting_counts wc
+		WHERE w.id=wc.workflow_id
+	),
+	active_owners(owner) AS (
+		(SELECT lease_owner FROM task
+		 WHERE status='RUNNING' AND lease_owner IS NOT NULL
+		   AND (SELECT count(*) FROM waiting_candidates)<100
+		 ORDER BY lease_owner LIMIT 1)
 		UNION ALL
 		SELECT next_owner.lease_owner
 		FROM active_owners ao
@@ -127,13 +183,6 @@ const (
 			WHERE t.status='RUNNING' AND t.lease_owner>ao.owner
 			ORDER BY t.lease_owner LIMIT 1
 		) next_owner
-	),
-	expired_waiting AS (
-		SELECT t.execution_id,t.workflow_id,''::text AS lease_owner,false AS running
-		FROM task t
-		WHERE t.lease_expires_at IS NOT NULL AND t.lease_expires_at<=statement_timestamp()
-		ORDER BY t.lease_expires_at,t.id
-		LIMIT 100
 	),
 	dead_owners AS MATERIALIZED (
 		SELECT s.instance_id,s.last_heartbeat_at
@@ -146,23 +195,17 @@ const (
 			LIMIT 1
 		) s
 		ORDER BY s.last_heartbeat_at,s.instance_id
-	),
-	expired_running AS (
-		SELECT rt.execution_id,rt.workflow_id,d.instance_id AS lease_owner,true AS running
-		FROM dead_owners d
-		CROSS JOIN LATERAL (
-			SELECT t.execution_id,t.workflow_id
-			FROM task t
-			WHERE t.status='RUNNING' AND t.lease_owner=d.instance_id
-			ORDER BY t.id
-			LIMIT 100
-		) rt
-		LIMIT 100
 	)
-	SELECT execution_id,workflow_id,lease_owner,running FROM expired_waiting
-	UNION ALL
-	SELECT execution_id,workflow_id,lease_owner,running FROM expired_running
-	LIMIT 100`
+	SELECT rt.execution_id,rt.workflow_id,d.instance_id AS lease_owner
+	FROM dead_owners d
+	CROSS JOIN LATERAL (
+		SELECT t.execution_id,t.workflow_id
+		FROM task t
+		WHERE t.status='RUNNING' AND t.lease_owner=d.instance_id
+		ORDER BY t.id
+		LIMIT 100
+	) rt
+	LIMIT GREATEST(0, 100-(SELECT count(*) FROM waiting_candidates))`
 )
 
 // ClaimTask reserves one workflow slot, attaches workflow input and direct
@@ -297,7 +340,7 @@ func observeWorker(ctx context.Context, tx pgx.Tx, owner string, receivedAgeUS i
 			return err
 		}
 		for _, id := range ids {
-			if err := expireExecution(ctx, tx, id, true); err != nil {
+			if err := expireRunningExecution(ctx, tx, id); err != nil {
 				return err
 			}
 		}
@@ -602,7 +645,7 @@ func (x execution) finish(ctx context.Context, tx pgx.Tx, id string, result *wor
 	return tx.SendBatch(ctx, batch).Close()
 }
 
-func expireExecution(ctx context.Context, tx pgx.Tx, id string, wasRunning bool) error {
+func expireRunningExecution(ctx context.Context, tx pgx.Tx, id string) error {
 	x, err := currentExecution(ctx, tx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -610,35 +653,30 @@ func expireExecution(ctx context.Context, tx pgx.Tx, id string, wasRunning bool)
 	if err != nil {
 		return err
 	}
-	if x.open && !x.live {
-		if wasRunning && x.status == model.Running {
-			return x.finish(ctx, tx, id, nil, "worker heartbeat expired")
-		}
-		if !wasRunning && x.pending {
-			return x.finish(ctx, tx, id, nil, "first task report not received")
-		}
+	if x.open && !x.live && x.status == model.Running {
+		return x.finish(ctx, tx, id, nil, "worker heartbeat expired")
 	}
 	return nil
 }
 
-type reclaimCandidate struct {
+type runningCandidate struct {
 	executionID string
 	workflowID  string
 	leaseOwner  string
-	running     bool
 }
 
-// ReclaimExpiredTasks fetches up to 100 overdue WAITING/RUNNING candidates in
-// one lock-free read query (1 RTT when idle) and then reclaims each candidate
-// in a targeted PK-locked transaction preserving worker_session -> workflow lock order.
+// ReclaimExpiredTasks batch-reclaims up to 100 overdue WAITING reservations in
+// one SQL statement (1 RTT when idle or WAITING-only) and then reclaims any
+// returned overdue RUNNING candidates in targeted PK-locked transactions
+// preserving worker_session -> workflow lock order.
 func (s *Postgres) ReclaimExpiredTasks(ctx context.Context) error {
-	rows, err := s.DB.Query(ctx, reclaimCandidatesSQL)
+	rows, err := s.DB.Query(ctx, reclaimWaitingAndProbeRunningSQL)
 	if err != nil {
 		return err
 	}
-	candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (reclaimCandidate, error) {
-		var c reclaimCandidate
-		err := r.Scan(&c.executionID, &c.workflowID, &c.leaseOwner, &c.running)
+	candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (runningCandidate, error) {
+		var c runningCandidate
+		err := r.Scan(&c.executionID, &c.workflowID, &c.leaseOwner)
 		return c, err
 	})
 	if err != nil {
@@ -646,25 +684,23 @@ func (s *Postgres) ReclaimExpiredTasks(ctx context.Context) error {
 	}
 	for _, c := range candidates {
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-			if c.running {
-				var lockedOwner string
-				err := tx.QueryRow(ctx, `SELECT instance_id FROM worker_session WHERE instance_id=$1 FOR UPDATE SKIP LOCKED`, c.leaseOwner).Scan(&lockedOwner)
-				if errors.Is(err, pgx.ErrNoRows) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-			}
-			var lockedWF string
-			err := tx.QueryRow(ctx, `SELECT id FROM workflow WHERE id=$1 FOR UPDATE SKIP LOCKED`, c.workflowID).Scan(&lockedWF)
+			var lockedOwner string
+			err := tx.QueryRow(ctx, `SELECT instance_id FROM worker_session WHERE instance_id=$1 FOR UPDATE SKIP LOCKED`, c.leaseOwner).Scan(&lockedOwner)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
 			if err != nil {
 				return err
 			}
-			return expireExecution(ctx, tx, c.executionID, c.running)
+			var lockedWF string
+			err = tx.QueryRow(ctx, `SELECT id FROM workflow WHERE id=$1 FOR UPDATE SKIP LOCKED`, c.workflowID).Scan(&lockedWF)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return expireRunningExecution(ctx, tx, c.executionID)
 		})
 		if err != nil {
 			return err

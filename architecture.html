@@ -349,7 +349,7 @@
 
 <section id="scheduler" tabindex="-1">
   <h2>Scheduler 拥有步骤状态和数据库事务</h2>
-  <p><code>Scheduler.Run</code> 在 <code>workflow/scheduler</code> 内运行纯时间驱动的周期维护循环（每步受 30 秒单步超时保护）。请求入口和维护循环调用同一个私有 Postgres Store，由 Store 持有数据库事务和锁。依赖推进与工作流成功收尾在创建和步骤结算写事务内同步完成；每轮维护负责处理工作流总期限、以无锁探针 + 主键点查加锁回收到期执行，并按批清理超期 <code>worker_session</code> 及（开启 <code>WorkflowRetention</code> 时）超期终态工作流。同一个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。业务方可在等待期间查询或取消工作流。</p>
+  <p><code>Scheduler.Run</code> 在 <code>workflow/scheduler</code> 内运行纯时间驱动的周期维护循环（每步受 30 秒单步超时保护）。请求入口和维护循环调用同一个私有 Postgres Store，由 Store 持有数据库事务和锁。依赖推进与工作流成功收尾在创建和步骤结算写事务内同步完成；每轮维护负责处理工作流总期限、以单句 1 RTT 批量回收超时 <code>WAITING</code> 并探针 + 主键点查加锁回收失联 <code>RUNNING</code>，并按批清理超期 <code>worker_session</code> 及（开启 <code>WorkflowRetention</code> 时）超期终态工作流。同一个 PostgreSQL 数据库至少需要一个 Scheduler 运行维护循环。业务方可在等待期间查询或取消工作流。</p>
   <figure>
     <div class="stage" tabindex="0" aria-label="当前可发生的步骤状态转换，可横向滚动">
       <svg class="diagram" viewBox="0 0 1086 196" role="img" aria-labelledby="state-title" xmlns="http://www.w3.org/2000/svg">

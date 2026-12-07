@@ -1379,3 +1379,209 @@ func TestReclaimExpiredTasksBatchAndOfflineSessionNoise(t *testing.T) {
 		t.Fatalf("zero-expired ReclaimExpiredTasks: %v", err)
 	}
 }
+
+func TestReclaimWaitingBatchMultiStepMixedQuotaAndRace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := newStoreTestPool(t)
+	s := &Postgres{DB: pool}
+
+	// 1. Multiple expired WAITING tasks in the same workflow decrement running_tasks by exact count.
+	if err := s.CreateWorkflow(ctx, model.Workflow{
+		ID: "wf-wb-multi", Type: "wb", Version: 1, MaxConcurrency: 4,
+		Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+	}, time.Hour, []NewTask{
+		{ID: "t-wb-m1", Key: "s1", Type: "tp-wb", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		{ID: "t-wb-m2", Key: "s2", Type: "tp-wb", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		{ID: "t-wb-m3", Key: "s3", Type: "tp-wb", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		{ID: "t-wb-m4", Key: "s4", Type: "tp-wb", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task SET status='WAITING',lease_owner='w-wb',
+		execution_id='exec-'||id,
+		lease_expires_at=CASE WHEN id='t-wb-m4' THEN clock_timestamp()+interval '1 minute' ELSE clock_timestamp()-interval '30 seconds' END
+		WHERE workflow_id='wf-wb-multi'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=4 WHERE id='wf-wb-multi'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var runningTasks, readyClean, liveStillWaiting int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT running_tasks FROM workflow WHERE id='wf-wb-multi'),
+		(SELECT count(*) FROM task WHERE workflow_id='wf-wb-multi' AND id<>'t-wb-m4'
+			AND status='READY' AND attempt=0 AND lease_owner IS NULL AND execution_id IS NULL
+			AND lease_expires_at IS NULL AND error_message='first task report not received'),
+		(SELECT count(*) FROM task WHERE id='t-wb-m4' AND status='WAITING' AND lease_expires_at IS NOT NULL)`,
+	).Scan(&runningTasks, &readyClean, &liveStillWaiting); err != nil {
+		t.Fatal(err)
+	}
+	if runningTasks != 1 || readyClean != 3 || liveStillWaiting != 1 {
+		t.Fatalf("multi-waiting same workflow: running_tasks=%d readyClean=%d liveWaiting=%d, want 1/3/1",
+			runningTasks, readyClean, liveStillWaiting)
+	}
+
+	// 2. Mixed batch quota: 30 expired WAITING + 80 expired RUNNING -> first call reclaims 30 WAITING + 70 RUNNING, second drains remaining 10 RUNNING.
+	if _, err := pool.Exec(ctx, `INSERT INTO worker_session(instance_id,last_heartbeat_at) VALUES
+		('dead-mix-owner', clock_timestamp()-interval '60 seconds')`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 30 {
+		wid := fmt.Sprintf("wf-mix-w-%02d", i)
+		tid := fmt.Sprintf("t-mix-w-%02d", i)
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: wid, Type: "mix", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Hour, []NewTask{{
+			ID: tid, Key: "s0", Type: "tp-mix", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE task SET status='WAITING',lease_owner='w-mix',execution_id=$2,
+			lease_expires_at=clock_timestamp()-interval '30 seconds' WHERE id=$1`, tid, "exec-"+tid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=1 WHERE id=$1`, wid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 80 {
+		wid := fmt.Sprintf("wf-mix-r-%02d", i)
+		tid := fmt.Sprintf("t-mix-r-%02d", i)
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: wid, Type: "mix", Version: 1, MaxConcurrency: 1,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Hour, []NewTask{{
+			ID: tid, Key: "s0", Type: "tp-mix", Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE task SET status='RUNNING',attempt=1,lease_owner='dead-mix-owner',execution_id=$2 WHERE id=$1`,
+			tid, "exec-"+tid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE workflow SET running_tasks=1 WHERE id=$1`, wid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var remW, reclaimedR, remR int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM task WHERE id LIKE 't-mix-w-%' AND status='WAITING'),
+		(SELECT count(*) FROM task WHERE id LIKE 't-mix-r-%' AND status='READY'),
+		(SELECT count(*) FROM task WHERE id LIKE 't-mix-r-%' AND status='RUNNING')`,
+	).Scan(&remW, &reclaimedR, &remR); err != nil {
+		t.Fatal(err)
+	}
+	if remW != 0 || reclaimedR != 70 || remR != 10 {
+		t.Fatalf("after mixed first reclaim: remW=%d reclaimedR=%d remR=%d, want 0/70/10", remW, reclaimedR, remR)
+	}
+	if err := s.ReclaimExpiredTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task WHERE id LIKE 't-mix-r-%' AND status='RUNNING'`).Scan(&remR); err != nil || remR != 0 {
+		t.Fatalf("after mixed second reclaim: remR=%d (err=%v), want 0", remR, err)
+	}
+
+	// 3. Race batch WAITING reclaim concurrently against Heartbeat, FinishExecution, sibling ClaimTask,
+	// and CancelWorkflow across the expiry boundary (exercises reclaimed_waiting and updated_wf EPQ).
+	const raceCount = 15
+	for i := range raceCount {
+		wid := fmt.Sprintf("wf-wb-race-%02d", i)
+		tid := fmt.Sprintf("t-wb-race-%02d", i)
+		sibID := fmt.Sprintf("t-wb-sib-%02d", i)
+		owner := fmt.Sprintf("w-wb-race-%02d", i)
+		execID := fmt.Sprintf("exec-wb-race-%02d", i)
+		if _, err := s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: owner}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateWorkflow(ctx, model.Workflow{
+			ID: wid, Type: "wb-race", Version: 1, MaxConcurrency: 2,
+			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, time.Hour, []NewTask{
+			{ID: tid, Key: "s0", Type: "tp-wb-race-" + wid, Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2},
+			{ID: sibID, Key: "s1", Type: "tp-wb-sib-" + wid, Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
+			InstanceId: owner, TaskType: "tp-wb-race-" + wid, TaskVersion: 1,
+		}, execID); err != nil || assigned == nil {
+			t.Fatalf("ClaimTask(%s): %v, %v", wid, assigned, err)
+		}
+		// Place lease_expires_at in a tiny future window (+2ms) so Heartbeat/FinishExecution can genuinely
+		// win before expiry while concurrent ReclaimExpiredTasks races right across the boundary.
+		if _, err := pool.Exec(ctx, `UPDATE task SET lease_expires_at=clock_timestamp()+interval '2 milliseconds' WHERE id=$1`, tid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, raceCount*2+2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(2 * time.Millisecond)
+			if err := s.ReclaimExpiredTasks(ctx); err != nil {
+				errCh <- fmt.Errorf("reclaim: %w", err)
+			}
+		}()
+	}
+	for i := range raceCount {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			wid := fmt.Sprintf("wf-wb-race-%02d", idx)
+			owner := fmt.Sprintf("w-wb-race-%02d", idx)
+			execID := fmt.Sprintf("exec-wb-race-%02d", idx)
+			switch idx % 3 {
+			case 0:
+				if _, err := s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: owner, ActiveExecutionIds: []string{execID}}, time.Now()); err != nil {
+					errCh <- fmt.Errorf("heartbeat %d: %w", idx, err)
+				}
+			case 1:
+				if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
+					InstanceId: owner, ExecutionId: execID, WorkflowId: wid, StepName: "s0",
+					Status: workerpb.CompletionStatus_COMPLETION_STATUS_SUCCEEDED,
+				}); err != nil && !errors.Is(err, ErrLeaseLost) {
+					errCh <- fmt.Errorf("finish %d: %w", idx, err)
+				}
+			case 2:
+				if _, err := s.CancelWorkflow(ctx, wid); err != nil {
+					errCh <- fmt.Errorf("cancel %d: %w", idx, err)
+				}
+			}
+		}(i)
+		// Concurrently claim sibling s1 on the same workflow to mutate running_tasks and trigger updated_wf EPQ.
+		go func(idx int) {
+			defer wg.Done()
+			wid := fmt.Sprintf("wf-wb-race-%02d", idx)
+			owner := fmt.Sprintf("w-wb-race-%02d", idx)
+			if _, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
+				InstanceId: owner, TaskType: "tp-wb-sib-" + wid, TaskVersion: 1,
+			}, fmt.Sprintf("exec-wb-sib-%02d", idx)); err != nil {
+				errCh <- fmt.Errorf("claim sibling %d: %w", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	var badConservation int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM (
+		SELECT w.id FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
+		WHERE w.id LIKE 'wf-wb-race-%'
+		GROUP BY w.id,w.running_tasks
+		HAVING w.running_tasks<>count(t.id) FILTER (WHERE t.status IN ('WAITING','RUNNING'))
+	) b`).Scan(&badConservation); err != nil || badConservation != 0 {
+		t.Fatalf("running_tasks conservation violated after concurrent WAITING batch reclaim: bad=%d err=%v", badConservation, err)
+	}
+}
