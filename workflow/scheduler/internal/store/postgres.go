@@ -135,16 +135,19 @@ func (s *Postgres) PromoteDependencies(ctx context.Context) error {
 	return err
 }
 
-// Callers hold the workflow row. A READY step with an execution ID holds an
-// accepted failure receipt. For other open steps the subquery returns no row,
-// clearing all three receipt fields and revoking any active grant.
+// Callers hold the workflow row (alias t is required). A READY step with an
+// execution ID holds an accepted failure receipt. For other open steps the
+// subquery returns no row, clearing all three receipt fields and revoking any
+// active grant.
+const cancelOpenStepsSetSQL = `status='CANCELLED',completed_at=clock_timestamp(),error_message=$1,
+	state_changed_at_us=` + stateTimeSQL + `,lease_expires_at=NULL,
+	(lease_owner,execution_id,receipt_error_message) = (
+		SELECT t.lease_owner,t.execution_id,coalesce(t.error_message,'')
+		WHERE t.status='READY' AND t.lease_expires_at IS NULL AND t.execution_id IS NOT NULL)`
+
 func cancelOpenSteps(ctx context.Context, tx pgx.Tx, wid, reason string) error {
-	_, err := tx.Exec(ctx, `UPDATE task t SET status='CANCELLED',completed_at=clock_timestamp(),error_message=$2,
-		state_changed_at_us=`+stateTimeSQL+`,lease_expires_at=NULL,
-		(lease_owner,execution_id,receipt_error_message) = (
-			SELECT t.lease_owner,t.execution_id,coalesce(t.error_message,'')
-			WHERE t.status='READY' AND t.lease_expires_at IS NULL AND t.execution_id IS NOT NULL)
-		WHERE workflow_id=$1 AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`, wid, reason)
+	_, err := tx.Exec(ctx, `UPDATE task t SET `+cancelOpenStepsSetSQL+`
+		WHERE workflow_id=$2 AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`, reason, wid)
 	return err
 }
 
@@ -157,31 +160,27 @@ func failWorkflow(ctx context.Context, tx pgx.Tx, wid string) error {
 	return err
 }
 
+// ExpireWorkflows transitions up to 100 overdue workflows and their open steps
+// in one statement. Locking and updating workflow before task preserves the
+// workflow->task lock order and expires workflows with zero open tasks;
+// statement_timestamp() with ORDER BY deadline_at LIMIT 100 keeps idx_workflow_deadline
+// index range scans. Single-statement EPQ safety relies on tasks being created
+// atomically with the workflow and terminal task states being irreversible.
 func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
-	tx, e := s.DB.Begin(ctx)
-	if e != nil {
-		return e
-	}
-	defer tx.Rollback(ctx)
-	rows, e := tx.Query(ctx, `SELECT id FROM workflow WHERE status='RUNNING'
-		AND deadline_at<=clock_timestamp() ORDER BY id FOR UPDATE SKIP LOCKED`)
-	if e != nil {
-		return e
-	}
-	ids, e := pgx.CollectRows(rows, pgx.RowTo[string])
-	if e != nil {
-		return e
-	}
-	for _, id := range ids {
-		if e = cancelOpenSteps(ctx, tx, id, "workflow deadline exceeded"); e != nil {
-			return e
-		}
-		_, e = tx.Exec(ctx, `UPDATE workflow SET status='FAILED',running_tasks=0,result_type_url=fallback_type_url,result_data=fallback_data,error_message='workflow deadline exceeded',completed_at=now() WHERE id=$1`, id)
-		if e != nil {
-			return e
-		}
-	}
-	return tx.Commit(ctx)
+	_, e := s.DB.Exec(ctx, `WITH locked AS (
+			SELECT id FROM workflow
+			WHERE status='RUNNING' AND deadline_at<=statement_timestamp()
+			ORDER BY deadline_at LIMIT 100 FOR UPDATE SKIP LOCKED
+		), expired AS (
+			UPDATE workflow w SET status='FAILED',running_tasks=0,
+				result_type_url=fallback_type_url,result_data=fallback_data,
+				error_message=$1,completed_at=clock_timestamp()
+			FROM locked WHERE w.id=locked.id
+			RETURNING w.id
+		) UPDATE task t SET `+cancelOpenStepsSetSQL+`
+		FROM expired WHERE t.workflow_id=expired.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`,
+		"workflow deadline exceeded")
+	return e
 }
 
 func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
@@ -195,19 +194,13 @@ func (s *Postgres) ReconcileWorkflows(ctx context.Context) error {
 	return e
 }
 
-const workflowQuery = `SELECT id,workflow_type,workflow_version,status,
-		result_type_url,result_data,deadline_at,COALESCE(error_message,'')
-		FROM workflow WHERE id=$1`
-
 func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, error) {
-	return scanWorkflow(s.DB.QueryRow(ctx, workflowQuery, id))
-}
-
-func scanWorkflow(row pgx.Row) (model.Workflow, error) {
 	var w model.Workflow
 	var resultType *string
 	var resultData []byte
-	e := row.Scan(
+	e := s.DB.QueryRow(ctx, `SELECT id,workflow_type,workflow_version,status,
+		result_type_url,result_data,deadline_at,COALESCE(error_message,'')
+		FROM workflow WHERE id=$1`, id).Scan(
 		&w.ID, &w.Type, &w.Version, &w.Status,
 		&resultType, &resultData, &w.DeadlineAt, &w.ErrorMessage)
 	if e != nil {
@@ -220,54 +213,85 @@ func scanWorkflow(row pgx.Row) (model.Workflow, error) {
 	return w, nil
 }
 
+// CancelWorkflow cancels a running workflow and its open steps in one statement,
+// preserving workflow->task lock order, zero-open-task cancellation, and the
+// three-way return contract (ErrNoRows / false / true).
 func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) {
-	tx, e := s.DB.Begin(ctx)
+	var cancelled bool
+	e := s.DB.QueryRow(ctx, `WITH target AS (
+			SELECT id,status FROM workflow WHERE id=$2 FOR UPDATE
+		), cancelled_wf AS (
+			UPDATE workflow w SET status='CANCELLED',running_tasks=0,error_message=$1,
+				completed_at=clock_timestamp(),updated_at=clock_timestamp()
+			FROM target WHERE w.id=target.id AND target.status='RUNNING'
+			RETURNING w.id
+		), cancelled_steps AS (
+			UPDATE task t SET `+cancelOpenStepsSetSQL+`
+			FROM cancelled_wf WHERE t.workflow_id=cancelled_wf.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+		) SELECT status='RUNNING' FROM target`, "workflow cancelled", id).Scan(&cancelled)
 	if e != nil {
 		return false, e
 	}
-	defer tx.Rollback(ctx)
-	var status model.Status
-	e = tx.QueryRow(ctx, `SELECT status FROM workflow WHERE id=$1 FOR UPDATE`, id).Scan(&status)
-	if e != nil {
-		return false, e
-	}
-	if status == model.Succeeded || status == model.Failed || status == model.Cancelled {
-		return false, nil
-	}
-	e = cancelOpenSteps(ctx, tx, id, "workflow cancelled")
-	if e != nil {
-		return false, e
-	}
-	_, e = tx.Exec(ctx, `UPDATE workflow SET status='CANCELLED',running_tasks=0,error_message='workflow cancelled',
-		completed_at=now(),updated_at=now() WHERE id=$1`, id)
-	if e != nil {
-		return false, e
-	}
-	return true, tx.Commit(ctx)
+	return cancelled, nil
 }
 
-// WorkflowDetail reads both portions of the public detail from one snapshot:
-// concurrent terminal transitions may change the workflow and several steps.
+// WorkflowDetail reads both portions of the public detail from one snapshot
+// via a single SQL statement, returning result_data only on the first row.
 func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflow, []model.Step, error) {
-	var w model.Workflow
-	var steps []model.Step
-	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
-	err := pgx.BeginTxFunc(ctx, s.DB, opts, func(tx pgx.Tx) error {
-		var err error
-		w, err = scanWorkflow(tx.QueryRow(ctx, workflowQuery, id))
-		if err != nil {
-			return err
-		}
-		rows, err := tx.Query(ctx, `SELECT task_key,status,COALESCE(error_message,''),state_changed_at_us
-			FROM task WHERE workflow_id=$1 ORDER BY created_at`, id)
-		if err != nil {
-			return err
-		}
-		steps, err = pgx.CollectRows(rows, pgx.RowToStructByPos[model.Step])
-		return err
-	})
+	rows, err := s.DB.Query(ctx, `SELECT w.id,w.workflow_type,w.workflow_version,w.status,
+		w.result_type_url,
+		CASE WHEN row_number() OVER (ORDER BY t.created_at) = 1 THEN w.result_data END,
+		w.deadline_at,COALESCE(w.error_message,''),
+		t.task_key,t.status,COALESCE(t.error_message,''),t.state_changed_at_us
+		FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
+		WHERE w.id=$1 ORDER BY t.created_at`, id)
 	if err != nil {
 		return model.Workflow{}, nil, err
+	}
+	defer rows.Close()
+	var w model.Workflow
+	var steps []model.Step
+	found := false
+	for rows.Next() {
+		var wid, wtype, wstatus, werr string
+		var wver int
+		var wdeadline time.Time
+		var resultType *string
+		var resultData []byte
+		var stepName, stepStatus *string
+		var stepMsg string
+		var stepChangedAt *int64
+		if err := rows.Scan(
+			&wid, &wtype, &wver, &wstatus, &resultType, &resultData, &wdeadline, &werr,
+			&stepName, &stepStatus, &stepMsg, &stepChangedAt,
+		); err != nil {
+			return model.Workflow{}, nil, err
+		}
+		if !found {
+			found = true
+			w = model.Workflow{
+				ID: wid, Type: wtype, Version: wver, Status: model.Status(wstatus),
+				DeadlineAt: wdeadline, ErrorMessage: werr,
+			}
+			if resultType != nil {
+				w.Result.TypeURL = *resultType
+				w.Result.Data = resultData
+			}
+		}
+		if stepName != nil {
+			steps = append(steps, model.Step{
+				Name:                    *stepName,
+				Status:                  model.Status(*stepStatus),
+				Message:                 stepMsg,
+				StateChangedAtUnixMicro: *stepChangedAt,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return model.Workflow{}, nil, err
+	}
+	if !found {
+		return model.Workflow{}, nil, pgx.ErrNoRows
 	}
 	return w, steps, nil
 }

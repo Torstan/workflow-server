@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	workerpb "workflowmvp/gen/workflow/worker"
@@ -152,6 +153,24 @@ func elapsedMicros(at time.Time) int64 {
 	return d.Microseconds()
 }
 
+const (
+	renewWorkerSessionSQL = `INSERT INTO worker_session(instance_id,last_heartbeat_at)
+		SELECT $1,at FROM obs
+		ON CONFLICT(instance_id) DO UPDATE SET
+			last_heartbeat_at=CASE
+				WHEN worker_session.last_heartbeat_at+` + faultInterval + `>clock_timestamp()
+					THEN GREATEST(worker_session.last_heartbeat_at,EXCLUDED.last_heartbeat_at)
+				ELSE worker_session.last_heartbeat_at
+			END`
+
+	confirmWaitingTaskSQL = `UPDATE task t SET status='RUNNING',attempt=attempt+1,lease_expires_at=NULL,
+		state_changed_at_us=` + stateTimeSQL + `
+		FROM active a WHERE t.id=a.id AND a.status='WAITING'
+		AND t.status='WAITING' AND t.lease_owner=$1 AND t.execution_id=a.execution_id
+		AND t.lease_expires_at>clock_timestamp()
+		RETURNING t.execution_id`
+)
+
 // An instance row serializes renewal with expiry. A returning instance first
 // relinquishes its previous RUNNING executions, then publishes its new heartbeat.
 // Workflows needing writes are locked in ID order before any of their tasks.
@@ -173,16 +192,13 @@ func observeWorker(ctx context.Context, tx pgx.Tx, owner string, receivedAgeUS i
 	if err != nil {
 		return err
 	}
-	if returning || len(executionIDs) > 0 {
-		_, err = tx.Exec(ctx, `SELECT w.id FROM workflow w WHERE w.status='RUNNING' AND EXISTS (
+	if returning {
+		if _, err = tx.Exec(ctx, `SELECT w.id FROM workflow w WHERE w.status='RUNNING' AND EXISTS (
 			SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.lease_owner=$1 AND
-			(($2 AND t.status='RUNNING') OR (t.lease_expires_at IS NOT NULL AND t.execution_id=ANY($3::text[]))))
-			ORDER BY w.id FOR UPDATE OF w`, owner, returning, executionIDs)
-		if err != nil {
+			(t.status='RUNNING' OR (t.lease_expires_at IS NOT NULL AND t.execution_id=ANY($2::text[]))))
+			ORDER BY w.id FOR UPDATE OF w`, owner, executionIDs); err != nil {
 			return err
 		}
-	}
-	if returning {
 		rows, err := tx.Query(ctx, `SELECT execution_id FROM task WHERE lease_owner=$1 AND status='RUNNING'
 			ORDER BY workflow_id,id`, owner)
 		if err != nil {
@@ -197,11 +213,36 @@ func observeWorker(ctx context.Context, tx pgx.Tx, owner string, receivedAgeUS i
 				return err
 			}
 		}
+	} else if len(executionIDs) > 0 {
+		if _, err = tx.Exec(ctx, `SELECT w.id FROM workflow w WHERE w.status='RUNNING' AND EXISTS (
+			SELECT 1 FROM task t WHERE t.workflow_id=w.id AND t.lease_owner=$1
+			AND t.lease_expires_at IS NOT NULL AND t.execution_id=ANY($2::text[]))
+			ORDER BY w.id FOR UPDATE OF w`, owner, executionIDs); err != nil {
+			return err
+		}
 	}
 	_, err = tx.Exec(ctx, `UPDATE worker_session SET last_heartbeat_at=$2 WHERE instance_id=$1 AND last_heartbeat_at<$2`, owner, observedAt)
 	return err
 }
 
+func unacceptedExecutions(requested, valid []string) []string {
+	accepted := make(map[string]bool, len(valid))
+	for _, id := range valid {
+		accepted[id] = true
+	}
+	var cancelled []string
+	for _, id := range requested {
+		if !accepted[id] {
+			cancelled = append(cancelled, id)
+		}
+	}
+	return cancelled
+}
+
+// Heartbeat handles healthy workers (both idle and active) in a single SQL
+// statement while preserving worker_session -> workflow -> task lock order.
+// Workers returning after >20s offline fall back to a transaction that reclaims
+// old RUNNING tasks before advancing last_heartbeat_at.
 func (s *Postgres) Heartbeat(ctx context.Context, req *workerpb.HeartbeatRequest, receivedAt time.Time) ([]string, error) {
 	conn, err := s.DB.Acquire(ctx)
 	if err != nil {
@@ -209,27 +250,104 @@ func (s *Postgres) Heartbeat(ctx context.Context, req *workerpb.HeartbeatRequest
 	}
 	defer conn.Release()
 	receivedAgeUS := elapsedMicros(receivedAt)
+	if len(req.ActiveExecutionIds) == 0 {
+		var returning bool
+		err = conn.QueryRow(ctx, `WITH obs AS MATERIALIZED (
+			SELECT now()-($2::bigint*interval '1 microsecond') AS at
+		) `+renewWorkerSessionSQL+`
+			RETURNING last_heartbeat_at+`+faultInterval+`<=clock_timestamp()`,
+			req.InstanceId, receivedAgeUS).Scan(&returning)
+		if err != nil || !returning {
+			return nil, err
+		}
+		return s.heartbeatReturning(ctx, conn, req, receivedAt)
+	}
+
+	returning, valid, err := heartbeatActiveFastPath(ctx, conn, req.InstanceId, receivedAgeUS, req.ActiveExecutionIds)
+	if err != nil {
+		return nil, err
+	}
+	if returning {
+		return s.heartbeatReturning(ctx, conn, req, receivedAt)
+	}
+	return unacceptedExecutions(req.ActiveExecutionIds, valid), nil
+}
+
+func heartbeatActiveFastPath(ctx context.Context, conn *pgxpool.Conn, owner string, receivedAgeUS int64, executionIDs []string) (bool, []string, error) {
+	rows, err := conn.Query(ctx, `WITH obs AS MATERIALIZED (
+			SELECT now()-($2::bigint*interval '1 microsecond') AS at
+		), session AS (
+			`+renewWorkerSessionSQL+`
+			RETURNING last_heartbeat_at,last_heartbeat_at+`+faultInterval+`<=clock_timestamp() AS returning
+		), locked_wf AS MATERIALIZED (
+			SELECT w.id FROM workflow w
+			WHERE w.status='RUNNING'
+				AND EXISTS (SELECT 1 FROM session s WHERE NOT s.returning)
+				AND EXISTS (
+					SELECT 1 FROM task t
+					WHERE t.workflow_id=w.id AND t.lease_owner=$1
+						AND t.lease_expires_at IS NOT NULL AND t.execution_id=ANY($3::text[])
+				)
+			ORDER BY w.id FOR UPDATE OF w
+		), active AS MATERIALIZED (
+			SELECT t.id,t.execution_id,t.status
+			FROM session s
+			JOIN task t ON t.lease_owner=$1 AND t.execution_id=ANY($3::text[])
+			JOIN workflow w ON w.id=t.workflow_id
+			WHERE NOT s.returning
+				AND w.status='RUNNING' AND w.deadline_at>clock_timestamp()
+				AND s.last_heartbeat_at+`+faultInterval+`>clock_timestamp()
+				AND (t.status='RUNNING' OR (t.status='WAITING' AND t.lease_expires_at>clock_timestamp()
+					AND EXISTS (SELECT 1 FROM locked_wf lw WHERE lw.id=w.id)))
+		), confirmed AS (`+confirmWaitingTaskSQL+`)
+		SELECT s.returning,NULL::text AS execution_id FROM session s WHERE s.returning
+		UNION ALL
+		SELECT false,execution_id FROM confirmed
+		UNION ALL
+		SELECT false,execution_id FROM active WHERE status='RUNNING'`,
+		owner, receivedAgeUS, executionIDs)
+	if err != nil {
+		return false, nil, err
+	}
+	defer rows.Close()
+	var returning bool
+	var valid []string
+	for rows.Next() {
+		var isReturning bool
+		var execID *string
+		if err := rows.Scan(&isReturning, &execID); err != nil {
+			return false, nil, err
+		}
+		if isReturning {
+			returning = true
+		} else if execID != nil {
+			valid = append(valid, *execID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, nil, err
+	}
+	return returning, valid, nil
+}
+
+func (s *Postgres) heartbeatReturning(ctx context.Context, conn *pgxpool.Conn, req *workerpb.HeartbeatRequest, receivedAt time.Time) ([]string, error) {
+	receivedAgeUS := elapsedMicros(receivedAt)
 	var cancelled []string
-	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if err := observeWorker(ctx, tx, req.InstanceId, receivedAgeUS, req.ActiveExecutionIds); err != nil {
 			return err
 		}
 		if len(req.ActiveExecutionIds) == 0 {
 			return nil
 		}
-		// A confirmed execution only reads the task. Renewing the one instance
-		// timestamp above covers all RUNNING tasks owned by this worker.
 		rows, err := tx.Query(ctx, `WITH active AS (
 			SELECT t.id,t.execution_id,t.status FROM task t JOIN workflow w ON w.id=t.workflow_id
 			JOIN worker_session s ON s.instance_id=t.lease_owner
 			WHERE t.lease_owner=$1 AND t.execution_id=ANY($2::text[]) AND w.status='RUNNING'
 			AND w.deadline_at>clock_timestamp() AND s.last_heartbeat_at+`+faultInterval+`>clock_timestamp()
 			AND (t.status='RUNNING' OR (t.status='WAITING' AND t.lease_expires_at>clock_timestamp()))
-		), confirmed AS (
-			UPDATE task t SET status='RUNNING',attempt=attempt+1,lease_expires_at=NULL,
-			state_changed_at_us=`+stateTimeSQL+`
-			FROM active a WHERE t.id=a.id AND a.status='WAITING' RETURNING t.execution_id
-		) SELECT execution_id FROM confirmed UNION ALL SELECT execution_id FROM active WHERE status='RUNNING'`,
+		), confirmed AS (`+confirmWaitingTaskSQL+`)
+		SELECT execution_id FROM confirmed UNION ALL SELECT execution_id FROM active WHERE status='RUNNING'`,
 			req.InstanceId, req.ActiveExecutionIds)
 		if err != nil {
 			return err
@@ -238,15 +356,7 @@ func (s *Postgres) Heartbeat(ctx context.Context, req *workerpb.HeartbeatRequest
 		if err != nil {
 			return err
 		}
-		accepted := make(map[string]bool, len(valid))
-		for _, id := range valid {
-			accepted[id] = true
-		}
-		for _, id := range req.ActiveExecutionIds {
-			if !accepted[id] {
-				cancelled = append(cancelled, id)
-			}
-		}
+		cancelled = unacceptedExecutions(req.ActiveExecutionIds, valid)
 		return nil
 	})
 	return cancelled, err
@@ -433,7 +543,7 @@ func (s *Postgres) PruneExpiredWorkerSessions(ctx context.Context, retention tim
 	}
 	_, err := s.DB.Exec(ctx, `WITH stale AS (
 		SELECT s.instance_id FROM worker_session s
-		WHERE s.last_heartbeat_at<=clock_timestamp()-($1::bigint*interval '1 microsecond')
+		WHERE s.last_heartbeat_at<=statement_timestamp()-($1::bigint*interval '1 microsecond')
 		AND NOT EXISTS (
 			SELECT 1 FROM task t WHERE t.lease_owner=s.instance_id AND t.status='RUNNING'
 		)
