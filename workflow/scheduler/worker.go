@@ -33,7 +33,7 @@ func (s *workerService) PullTask(ctx context.Context, req *pb.PullTaskRequest) (
 	if req.GetInstanceId() == "" || req.GetTaskType() == "" || req.GetTaskVersion() <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "instance_id, task_type and a positive task_version are required")
 	}
-	task, err := s.repo.ClaimTask(ctx, req, newID())
+	task, err := s.repo.PullTaskImpl(ctx, req, newID())
 	if err != nil {
 		return nil, workerRPCError(ctx, err)
 	}

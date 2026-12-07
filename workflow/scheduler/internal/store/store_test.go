@@ -53,8 +53,8 @@ func TestPruneExpiredSessionsAndCompletedWorkflows(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedDAG("wf-running", "tp-busy")
-	if assigned, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "stale-busy", TaskType: "tp-busy", TaskVersion: 1}, "exec-busy"); err != nil || assigned == nil {
-		t.Fatalf("ClaimTask: %v, %v", assigned, err)
+	if assigned, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "stale-busy", TaskType: "tp-busy", TaskVersion: 1}, "exec-busy"); err != nil || assigned == nil {
+		t.Fatalf("PullTaskImpl: %v, %v", assigned, err)
 	}
 	if _, err := s.Heartbeat(ctx, &workerpb.HeartbeatRequest{InstanceId: "stale-busy", ActiveExecutionIds: []string{"exec-busy"}}, time.Now()); err != nil {
 		t.Fatal(err)
@@ -131,11 +131,11 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 		t.Fatal(err)
 	}
 
-	first, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp", TaskVersion: 1}, "exec-1")
+	first, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp", TaskVersion: 1}, "exec-1")
 	if err != nil || first == nil || first.WorkflowId != "wf-hi" || first.StepName != "s1" {
 		t.Fatalf("first claim = (%+v, %v), want wf-hi/s1", first, err)
 	}
-	second, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp", TaskVersion: 1}, "exec-2")
+	second, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp", TaskVersion: 1}, "exec-2")
 	if err != nil || second == nil || second.WorkflowId != "wf-lo" || second.StepName != "only" {
 		t.Fatalf("second claim = (%+v, %v), want wf-lo/only", second, err)
 	}
@@ -180,7 +180,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 	}); err != nil {
 		t.Fatalf("FinishExecution(wf-hi/s1): %v", err)
 	}
-	third, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp", TaskVersion: 1}, "exec-3")
+	third, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp", TaskVersion: 1}, "exec-3")
 	if err != nil || third == nil || third.WorkflowId != "wf-hi" || third.StepName != "s2" {
 		t.Fatalf("third claim = (%+v, %v), want wf-hi/s2", third, err)
 	}
@@ -196,7 +196,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 		t.Fatalf("wf-hi after finish = (%+v, %v), want SUCCEEDED with hi-s1-result", wfHi, err)
 	}
 
-	// 4. Concurrent ClaimTask burst over a shared multi-step workflow claims every task without false empty returns.
+	// 4. Concurrent PullTaskImpl burst over a shared multi-step workflow claims every task without false empty returns.
 	const n = 12
 	tasks := make([]NewTask, n)
 	for i := range n {
@@ -218,7 +218,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			got, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
+			got, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{
 				InstanceId: "w-race", TaskType: "race", TaskVersion: 1,
 			}, "exec-race-"+string(rune('a'+idx)))
 			if err != nil {
@@ -246,7 +246,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 	// Each goroutine ran concurrently on a single workflow row with SKIP LOCKED, so some
 	// may legitimately skip while another holds w's lock; drain remaining sequentially to verify conservation.
 	for i := len(seen); i < n; i++ {
-		got, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{
+		got, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{
 			InstanceId: "w-race", TaskType: "race", TaskVersion: 1,
 		}, "exec-drain-"+string(rune('a'+i)))
 		if err != nil || got == nil {
@@ -275,11 +275,11 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		a1, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "wd", TaskType: "d-branch", TaskVersion: 1}, wid+"-e1")
+		a1, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "wd", TaskType: "d-branch", TaskVersion: 1}, wid+"-e1")
 		if err != nil || a1 == nil {
 			t.Fatalf("round %d claim 1: (%+v, %v)", round, a1, err)
 		}
-		a2, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "wd", TaskType: "d-branch", TaskVersion: 1}, wid+"-e2")
+		a2, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "wd", TaskType: "d-branch", TaskVersion: 1}, wid+"-e2")
 		if err != nil || a2 == nil {
 			t.Fatalf("round %d claim 2: (%+v, %v)", round, a2, err)
 		}
@@ -306,7 +306,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 		for err := range derrs {
 			t.Fatalf("round %d finish branch: %v", round, err)
 		}
-		joinTask, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "wd", TaskType: "d-join", TaskVersion: 1}, wid+"-ej")
+		joinTask, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "wd", TaskType: "d-join", TaskVersion: 1}, wid+"-ej")
 		if err != nil || joinTask == nil || joinTask.WorkflowId != wid {
 			t.Fatalf("round %d join step not promoted after concurrent branch completions: (%+v, %v)", round, joinTask, err)
 		}
@@ -329,7 +329,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp-nores", TaskVersion: 1}, "exec-nores"); err != nil || got == nil {
+	if got, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp-nores", TaskVersion: 1}, "exec-nores"); err != nil || got == nil {
 		t.Fatalf("claim nores: (%+v, %v)", got, err)
 	}
 	simplePool := pgtest.NewPoolInSchema(t, pgtest.SchemaOf(pool), func(cfg *pgxpool.Config) {
@@ -356,7 +356,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp-fr1", TaskVersion: 1}, "exec-fr1"); err != nil || got == nil {
+	if got, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp-fr1", TaskVersion: 1}, "exec-fr1"); err != nil || got == nil {
 		t.Fatalf("claim fr1: (%+v, %v)", got, err)
 	}
 	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{
@@ -365,7 +365,7 @@ func TestClaimQuotaSkipConcurrentAndSingleStatementFinishSucceeded(t *testing.T)
 	}); err != nil {
 		t.Fatalf("fail fr1: %v", err)
 	}
-	if got, err := s.ClaimTask(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp-fr2", TaskVersion: 1}, "exec-fr2"); err != nil || got == nil {
+	if got, err := s.PullTaskImpl(ctx, &workerpb.PullTaskRequest{InstanceId: "w1", TaskType: "tp-fr2", TaskVersion: 1}, "exec-fr2"); err != nil || got == nil {
 		t.Fatalf("claim fr2: (%+v, %v)", got, err)
 	}
 	if err := s.FinishExecution(ctx, &workerpb.CompleteRequest{

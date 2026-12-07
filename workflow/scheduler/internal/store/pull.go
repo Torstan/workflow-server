@@ -23,7 +23,7 @@ const (
 	faultInterval = "interval '20 seconds'"
 	stateTimeSQL  = "(extract(epoch FROM clock_timestamp()) * 1000000)::bigint"
 
-	// claimTaskSQL drives directly from idx_task_pull (task_type, task_version,
+	// pullTaskSQL drives directly from idx_task_pull (task_type, task_version,
 	// workflow_priority DESC, created_at, priority DESC, id) so empty pulls touch
 	// only 2-3 index pages with zero workflow scan and prepared statements stay
 	// plan-stable. It locks workflow before task (FOR UPDATE OF w SKIP LOCKED in
@@ -32,8 +32,8 @@ const (
 	// updates only workflow.running_tasks (eligible for PostgreSQL HOT updates).
 	// If another transaction claimed and committed the candidate task between
 	// snapshot and locking w, the trailing UNION ALL returns retry=true with zero
-	// writes so ClaimTask immediately retries on a fresh snapshot.
-	claimTaskSQL = `WITH locked_wf AS MATERIALIZED (
+	// writes so PullTaskImpl immediately retries on a fresh snapshot.
+	pullTaskSQL = `WITH locked_wf AS MATERIALIZED (
 		SELECT w.id,t.id AS task_id
 		FROM task t
 		JOIN workflow w ON w.id=t.workflow_id
@@ -204,15 +204,15 @@ const (
 	LIMIT GREATEST(0, 100-(SELECT count(*) FROM waiting_candidates))`
 )
 
-const maxClaimRetries = 8
+const maxPullRetries = 8
 
-// ClaimTask reserves one workflow slot, attaches workflow input and direct
+// PullTaskImpl reserves one workflow slot, attaches workflow input and direct
 // dependency outcomes, and commits WAITING with a finite first-report deadline
 // in a single autocommit prepared SQL statement driven by idx_task_pull.
 // Worker liveness is recorded only by Heartbeat.
-func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, error) {
-	for range maxClaimRetries {
-		assigned, retry, err := s.claimTaskOnce(ctx, req, executionID)
+func (s *Postgres) PullTaskImpl(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, error) {
+	for range maxPullRetries {
+		assigned, retry, err := s.pullTaskOnce(ctx, req, executionID)
 		if err != nil || !retry {
 			return assigned, err
 		}
@@ -220,8 +220,8 @@ func (s *Postgres) ClaimTask(ctx context.Context, req *workerpb.PullTaskRequest,
 	return nil, nil
 }
 
-func (s *Postgres) claimTaskOnce(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, bool, error) {
-	rows, err := s.DB.Query(ctx, claimTaskSQL, req.TaskType, req.TaskVersion, req.InstanceId, executionID)
+func (s *Postgres) pullTaskOnce(ctx context.Context, req *workerpb.PullTaskRequest, executionID string) (*workerpb.AssignedTask, bool, error) {
+	rows, err := s.DB.Query(ctx, pullTaskSQL, req.TaskType, req.TaskVersion, req.InstanceId, executionID)
 	if err != nil {
 		return nil, false, err
 	}
