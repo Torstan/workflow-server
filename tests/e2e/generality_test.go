@@ -15,8 +15,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	demopb "workflowmvp/gen/demo"
 	pb "workflowmvp/gen/workflow/worker"
 	"workflowmvp/workflow"
 	"workflowmvp/workflow/worker"
@@ -26,29 +26,29 @@ func TestE2EBusinessHTTPSubmitAndQuery(t *testing.T) {
 	sys := startLocalCluster(t, 10*time.Millisecond)
 	startWorker(t, sys.WorkerGRPCAddr(1), 2,
 		worker.Handler{
-			TaskType: "enrich", TaskVersion: 1,
+			TaskType: "e2e_enrich", TaskVersion: 1,
 			Execute: func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
-				var in demopb.EnrichInput
+				var in wrapperspb.StringValue
 				if err := task.GetWorkflowInput().UnmarshalTo(&in); err != nil {
 					return nil, err
 				}
-				return anypb.New(&demopb.EnrichOutput{Text: strings.TrimSpace(in.GetText()) + in.GetSuffix()})
+				return anypb.New(wrapperspb.String(strings.TrimSpace(in.GetValue()) + "-ok"))
 			},
 		},
 		worker.Handler{
-			TaskType: "format", TaskVersion: 1,
+			TaskType: "e2e_format", TaskVersion: 1,
 			Execute: func(_ context.Context, task *pb.AssignedTask) (*anypb.Any, error) {
-				var in demopb.EnrichOutput
+				var in wrapperspb.StringValue
 				if dep := task.GetDependencies()["enrich"]; dep == nil || dep.GetOutput() == nil || dep.GetOutput().UnmarshalTo(&in) != nil {
 					return nil, errors.New("invalid enrich dependency")
 				}
-				return anypb.New(&demopb.FormatOutput{Text: "[grpc:" + strings.TrimSpace(in.GetText()) + "]"})
+				return anypb.New(wrapperspb.String("[grpc:" + strings.TrimSpace(in.GetValue()) + "]"))
 			},
 		},
 	)
 
-	rawIn, _ := proto.Marshal(&demopb.EnrichInput{Text: "  hello-e2e ", Suffix: "-ok"})
-	submitBody := fmt.Sprintf(`{"type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":%q}`,
+	rawIn, _ := proto.Marshal(wrapperspb.String("  hello-e2e "))
+	submitBody := fmt.Sprintf(`{"type":"e2e.async","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":%q}`,
 		base64.StdEncoding.EncodeToString(rawIn))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -92,11 +92,11 @@ func TestE2EBusinessHTTPSubmitAndQuery(t *testing.T) {
 		}
 		return queried.Status == string(workflow.Succeeded)
 	})
-	var out demopb.FormatOutput
+	var out wrapperspb.StringValue
 	if queried.WorkflowID != accepted.WorkflowID || queried.Result == nil ||
 		(&anypb.Any{TypeUrl: queried.Result.TypeURL, Value: queried.Result.Payload}).UnmarshalTo(&out) != nil ||
-		out.GetText() != "[grpc:hello-e2e-ok]" {
-		t.Fatalf("cross-instance query mismatch: %+v text=%q", queried, out.GetText())
+		out.GetValue() != "[grpc:hello-e2e-ok]" {
+		t.Fatalf("cross-instance query mismatch: %+v value=%q", queried, out.GetValue())
 	}
 }
 
@@ -106,8 +106,8 @@ func TestE2EBusinessHTTPCancelAndWorkerStatus(t *testing.T) {
 	defer cancel()
 
 	// 1. Submit on instance 0, then cancel atomically via instance 1.
-	rawIn, _ := proto.Marshal(&demopb.EnrichInput{Text: "cancel-me", Suffix: "-e2e"})
-	submitBody := fmt.Sprintf(`{"type":"demo.async","type_url":"type.googleapis.com/demo.EnrichInput","payload":%q}`,
+	rawIn, _ := proto.Marshal(wrapperspb.String("cancel-me"))
+	submitBody := fmt.Sprintf(`{"type":"e2e.async","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":%q}`,
 		base64.StdEncoding.EncodeToString(rawIn))
 	subReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, sys.HTTPBaseURL(0)+"/v1/submit", strings.NewReader(submitBody))
 	subReq.Header.Set("Content-Type", "application/json")

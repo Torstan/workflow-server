@@ -11,10 +11,10 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
 go run ./cmd/app
 ```
 
-后端使用必填的 `DATABASE_URL`（启动前执行 5 秒 `Ping` 探活；未在 DSN 中显式指定时，默认设置 `pool_max_conns=max(16,4*NumCPU)`、`statement_timeout=30s`、`lock_timeout=5s`、`idle_in_transaction_session_timeout=30s`）。业务 HTTP 监听 `HTTP_ADDR`（默认 `:8080`），worker gRPC 监听 `WORKER_GRPC_ADDR`（默认 `127.0.0.1:9090`），明文 gRPC 仅允许回环地址。可选 `WORKFLOW_RETENTION` 控制终态工作流保留期（默认 `168h` 即 7 天，设为 `0` 可关闭清理；超期清理后查询对应工作流 ID 返回 404）。另开终端启动支持下列两个 DAG 的示例 worker。
+后端使用必填的 `DATABASE_URL`（启动前执行 5 秒 `Ping` 探活；未在 DSN 中显式指定时，默认设置 `pool_max_conns=max(16,4*NumCPU)`、`statement_timeout=30s`、`lock_timeout=5s`、`idle_in_transaction_session_timeout=30s`）。业务 HTTP 监听 `HTTP_ADDR`（默认 `:8080`），worker gRPC 监听 `WORKER_GRPC_ADDR`（默认 `127.0.0.1:9090`），明文 gRPC 仅允许回环地址。可选 `WORKFLOW_RETENTION` 控制终态工作流保留期（默认 `168h` 即 7 天，设为 `0` 可关闭清理；超期清理后查询对应工作流 ID 返回 404）。另开终端启动订单示例 worker（或业务自研 worker）：
 
 ```bash
-go run ./cmd/demo/pull-worker -scheduler 127.0.0.1:9090 -slots 2
+go run ./examples/order/worker -scheduler 127.0.0.1:9090 -slots 8
 ```
 
 每个工作进程调用一次 `worker.Run` 注册全部 handler，每个槽位最多持有一次领取。部署多个 Scheduler 时，让它们连接同一 PostgreSQL，每个 worker 可以连接其中任一实例。
@@ -31,10 +31,10 @@ WORKER_GRPC_ADDR=0.0.0.0:9090 \
   go run ./cmd/app
 ```
 
-示例 worker 同时指定客户端证书、私钥和服务端 CA。`-scheduler` 中的主机名或 IP 必须与服务端证书中的主题备用名称（SAN）匹配。未配置证书时，示例 worker 仅允许连接回环地址。
+示例 worker 同时指定客户端证书、私钥和服务端 CA。`-scheduler` 中的主机名或 IP 必须与服务端证书中的主题备用名称（SAN）匹配。未配置证书时，仅应在回环地址使用明文连接。
 
 ```bash
-go run ./cmd/demo/pull-worker -scheduler scheduler.example.internal:9090 -slots 2 \
+go run ./examples/order/worker -scheduler scheduler.example.internal:9090 -slots 8 \
   -tls-cert worker.pem -tls-key worker-key.pem -tls-ca scheduler-ca.pem
 ```
 
@@ -42,19 +42,14 @@ go run ./cmd/demo/pull-worker -scheduler scheduler.example.internal:9090 -slots 
 
 ## 业务提交与结果
 
-| `POST /v1/submit` 的 `type` | 输入消息 | 步骤名与依赖 | 工作流到期返回的消息 |
-| --- | --- | --- | --- |
-| `demo.process` | `google.protobuf.StringValue` | `http → grpc` | `google.protobuf.StringValue`，值为 `fallback` |
-| `demo.async` | `demo.EnrichInput` | `enrich → format` | `demo.WorkflowFallback` |
+`cmd/app` 默认不内置业务 `Builder`。业务接入时，通过实现 `business/app.Builder` 并在组装入口调用 `business.Register(typeName, builder)` 注册自有 DAG，或直接通过进程内 Go API `workflow.Service.Create` 动态提交（完整可执行参考见 [业务接入指南](INTEGRATION.md) 与 [examples/order](examples/order)）。首步成功后，Scheduler 在下游领取时透传工作流输入与直接前置步骤结果，由下游 worker 直接解码处理。[汇聚与透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚)
 
-表中的业务类型和步骤名沿用提交及查询契约。每个 DAG 的总期限均为一分钟。首步成功后，Scheduler 在下游领取时透传工作流输入与首步结果，由下游 worker 直接解码处理。[业务定义](business/demo) · [汇聚与透传决策 D018](DECISIONS.md#d018-调度器透传原始依赖结果并用单开关-joinpolicy-管理汇聚)
-
-提交工作流。下例的 `payload` 是 `StringValue("hello")` 的二进制 protobuf 经 Base64 编码的结果。
+注册自定义 `Builder`（例如 `order.fulfill`）后，可通过 `POST /v1/submit` 提交工作流。下例的 `payload` 是 `StringValue("hello")` 的二进制 protobuf 经 Base64 编码的结果。
 
 ```bash
 curl -i http://127.0.0.1:8080/v1/submit \
   -H 'Content-Type: application/json' \
-  -d '{"type":"demo.process","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":"CgVoZWxsbw=="}'
+  -d '{"type":"order.fulfill","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":"CgVoZWxsbw=="}'
 ```
 
 后端完成建图事务后返回 HTTP 202，正文形如 `{"WorkflowID":"…","Status":"SUBMITTED"}`。业务方持久保存返回的 `WorkflowID`，用它向任一连接同一 PostgreSQL 的后端定期查询。
@@ -67,13 +62,11 @@ curl -i "http://127.0.0.1:8080/v1/workflows/$WORKFLOW_ID"
 
 业务 HTTP 面向可信调用方。部署时通过 `HTTP_ADDR` 或网络入口限制访问范围。跨信任边界需要由入口验证调用方身份和工作流归属。`POST /v1/submit` 限制请求体上限为 4 MiB（超限返回 413），参数或载荷校验失败返回 400，底层存储故障返回通用 500。
 
-自带客户端可以用一次调用提交 `demo.async` 并轮询 `GET /v1/workflows/{id}` 直到终态。提交和等待结果共用 75 秒的默认期限，可通过 `-timeout` 与 `-poll-interval` 调整。
+可使用订单示例 CLI 快速体验完整动态 DAG 编排、容错降级与状态查询（详见 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)）：
 
 ```bash
-go run ./cmd/demo/async-client
+DATABASE_URL="$DATABASE_URL" go run ./examples/order/pipeline-demo
 ```
-
-示例 worker 在线时，该命令先打印 `SUBMITTED`，随后打印 `status=SUCCEEDED` 和 `text="[grpc:hello-async]"`。没有匹配的 worker 时，到工作流期限后会查询到 `FAILED` 和 fallback。部署在不同主机时，使用 `-backend` 指定后端地址。[客户端参数与结果处理](cmd/demo/async-client/main.go)
 
 ## Worker 执行与故障接管
 
@@ -241,12 +234,12 @@ make test
 
 ### 跨实例查询验证
 
-现有契约测试从第一个 HTTP 入口提交 `demo.async`，关闭该入口后，从共享同一 PostgreSQL 的第二个实例领取步骤并查询原工作流 ID。测试核对下游透传的依赖输出和查询返回的终态、结果类型及 protobuf 字节。[跨实例用例](tests/contract_postgres/workflow_query_test.go)
+现有黑盒 E2E 测试从第一个 HTTP 入口提交两步工作流，关闭该入口后，从共享同一 PostgreSQL 的第二个实例领取步骤并查询原工作流 ID，同时验证跨实例取消与 Worker 在线观测。[跨实例用例](tests/e2e/generality_test.go)
 
 按下文配置 `TEST_DATABASE_URL` 后，可单独运行该用例。
 
 ```bash
-go test -race -count=1 ./tests/contract_postgres -run '^TestWorkflowQueryAfterHTTPReplacement$'
+go test -race -count=1 ./tests/e2e -run '^TestE2EBusinessHTTP'
 ```
 
 ### 真实 PostgreSQL 调度器测试

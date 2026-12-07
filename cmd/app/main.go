@@ -21,7 +21,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"workflowmvp/business/app"
-	"workflowmvp/business/demo"
 	"workflowmvp/cmd/internal/workertls"
 	"workflowmvp/workflow"
 	"workflowmvp/workflow/scheduler"
@@ -85,8 +84,7 @@ func run() error {
 	}
 
 	business := app.New(wf)
-	business.Register("demo.process", demo.Builder{})
-	business.Register("demo.async", demo.AsyncBuilder{})
+	// Register business app.Builder implementations here (see INTEGRATION.md and examples/order).
 	httpAPI := &app.HTTPServer{App: business, WorkerStatus: sched}
 	srv := newHTTPServer(getenv("HTTP_ADDR", ":8080"), httpAPI.Handler())
 	workerServer := scheduler.NewWorkerServer(sched, workerOptions...)

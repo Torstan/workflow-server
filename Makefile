@@ -1,12 +1,11 @@
 PROTOC ?= protoc
 
-.PHONY: proto test _test-checks demo-help
+.PHONY: proto test _test-checks
 
 proto:
 	$(PROTOC) \
 	  --go_out=. --go_opt=module=workflowmvp \
 	  -I proto \
-	  proto/demo/demo.proto \
 	  proto/workflow/worker/worker.proto
 	$(PROTOC) --go-grpc_out=. --go-grpc_opt=module=workflowmvp \
 	  -I proto proto/workflow/worker/worker.proto
@@ -21,13 +20,6 @@ test:
 
 _test-checks:
 	bash tests/scripts/test-postgres-contract.sh ./...
-
-demo-help:
-	@echo "1. make proto"
-	@echo '2. psql "$$DATABASE_URL" -f schema.sql'
-	@echo "3. go run ./cmd/app"
-	@echo "4. go run ./cmd/demo/pull-worker -scheduler 127.0.0.1:9090 -slots 2"
-	@echo "5. go run ./cmd/demo/async-client"
 
 .PHONY: pbt e2e-perf
 pbt:

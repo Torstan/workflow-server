@@ -32,7 +32,7 @@ flowchart LR
 
 ## 2. 5 分钟本地快速跑通
 
-在正式接入自有业务前，可先用仓库自带的 `demo.async` 示例跑通完整链路：
+在正式接入自有业务前，可先用仓库自带的 [examples/order](examples/order) 订单示例跑通完整链路（含 6 步动态 DAG、多版本路由与 `ALL_SETTLED` 降级）：
 
 ```bash
 # 1. 初始化 PostgreSQL 表结构（需指向空库）
@@ -42,28 +42,19 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
 # 2. 终端 A：启动调度后端（默认 HTTP :8080，Worker gRPC 127.0.0.1:9090）
 go run ./cmd/app
 
-# 3. 终端 B：启动示例 Worker（注册 demo_http / demo_grpc / enrich / format）
-go run ./cmd/demo/pull-worker -scheduler 127.0.0.1:9090 -slots 2
+# 3. 终端 B：启动订单示例 Worker（加 -fail-coupon 可演示 coupon 失败后的 ALL_SETTLED 降级）
+go run ./examples/order/worker -scheduler 127.0.0.1:9090 -slots 8 -fail-coupon
 
-# 4. 终端 C：提交 demo.async 并自动轮询至终态
-go run ./cmd/demo/async-client -text "hello" -suffix "-world"
+# 4. 终端 C：提交 6 步订单流水线并打印步骤详情与终态输出
+DATABASE_URL="$DATABASE_URL" go run ./examples/order/pipeline-demo
 ```
 
-正常情况下，终端 C 会先输出 `SUBMITTED workflow=<id>`，随后输出：
+正常情况下，终端 C 会先输出 `SUBMITTED workflow=<id>`，随后打印各步骤的 `status` / `policy` / `deps` 与最终 `TERMINAL status=SUCCEEDED` 输出。
 
-```text
-RESULT workflow=<id> status=SUCCEEDED type=demo.FormatOutput text="[grpc:hello-world]"
-```
-
-也可以直接用 `curl` 提交内置的 `demo.process`（`payload` 为 `StringValue("hello")` 的 Base64 编码）并查询结果：
+拿到 `<WorkflowID>` 后，即可直接通过 `curl` 体验统一 HTTP 查询、DAG 详情、主动取消与 Worker 在线观测接口（若已在 `cmd/app` 注册自定义 `Builder`，例如 `order.fulfill`，也可用 `POST /v1/submit` 提交）：
 
 ```bash
-# 提交任务（返回 HTTP 202 和 WorkflowID）
-curl -s http://127.0.0.1:8080/v1/submit \
-  -H 'Content-Type: application/json' \
-  -d '{"type":"demo.process","type_url":"type.googleapis.com/google.protobuf.StringValue","payload":"CgVoZWxsbw=="}'
-
-# 按返回的 WorkflowID 轮询状态与终态结果
+# 按返回的 WorkflowID 查询状态与终态结果
 curl -s "http://127.0.0.1:8080/v1/workflows/<WorkflowID>"
 
 # 查询步骤级实时进展与完整 DAG 依赖边
@@ -76,7 +67,7 @@ curl -s -X POST "http://127.0.0.1:8080/v1/workflows/<WorkflowID>/cancel"
 curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
 ```
 
-相关演示源码见 [cmd/app/main.go](cmd/app/main.go)、[cmd/demo/pull-worker/main.go](cmd/demo/pull-worker/main.go) 和 [cmd/demo/async-client/main.go](cmd/demo/async-client/main.go)。
+相关源码见 [cmd/app/main.go](cmd/app/main.go)、[examples/order/worker/main.go](examples/order/worker/main.go) 和 [examples/order/pipeline-demo/main.go](examples/order/pipeline-demo/main.go)。
 
 ---
 
@@ -101,7 +92,7 @@ curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
 
 #### 第一步：在后端注册业务 DAG 构建器
 
-实现 `business/app.Builder` 接口，把业务请求转换成 `workflow.CreateRequest`（完整可编译源码见 [examples/order/builder.go](examples/order/builder.go)，另可参考内置示例 [business/demo/async_builder.go](business/demo/async_builder.go)）：
+实现 `business/app.Builder` 接口，把业务请求转换成 `workflow.CreateRequest`（完整可编译源码见 [examples/order/builder.go](examples/order/builder.go)）：
 
 ```go
 package order
@@ -415,8 +406,8 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
     "workflow_id": "a1b2c3d4e5f6...",
     "status": "SUCCEEDED",
     "result": {
-      "type_url": "type.googleapis.com/demo.FormatOutput",
-      "payload": "ChNbZ3JwYzpoZWxsby1hc3luY10="
+      "type_url": "type.googleapis.com/order.DispatchOutJSON",
+      "payload": "eyJkaXNwYXRjaGVkIjp0cnVlfQ=="
     }
   }
   ```
@@ -427,8 +418,8 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
     "status": "FAILED",
     "error_message": "workflow deadline exceeded",
     "result": {
-      "type_url": "type.googleapis.com/demo.WorkflowFallback",
-      "payload": "CgZGQUlMRUQSGGFzeW5jIGRlbW8gZGlkIG5vdCBjb21wbGV0ZQ=="
+      "type_url": "type.googleapis.com/order.FallbackJSON",
+      "payload": "eyJzdGF0dXMiOiJkZWdyYWRlZCJ9"
     }
   }
   ```
@@ -442,7 +433,7 @@ func SubmitDynamicOrderDAG(ctx context.Context, wf workflow.Service, req OrderRe
   ```
 - **其他状态码**：`404 Not Found` 表示工作流 ID 不存在或已超过保留期（`WORKFLOW_RETENTION`）被清理；`500` 表示数据库查询异常。
 
-Go 轮询并解码 Protobuf 结果示例（完整源码见 [examples/order/http_client.go](examples/order/http_client.go)，另可参考 [cmd/demo/async-client/main.go](cmd/demo/async-client/main.go)）：
+Go 轮询并解码 Protobuf 结果示例（完整源码见 [examples/order/http_client.go](examples/order/http_client.go)）：
 
 ```go
 package order
@@ -825,10 +816,10 @@ export WORKFLOW_RETENTION='168h'
 ./app
 ```
 
-启动跨主机 Worker（以示例 Worker 为例，自研 Worker 同样加载三份证书文件）：
+启动跨主机 Worker（以 `examples/order/worker` 为例，自研 Worker 同样加载三份证书文件）：
 
 ```bash
-./pull-worker \
+go run ./examples/order/worker \
   -scheduler scheduler.example.internal:9090 \
   -slots 16 \
   -tls-cert /etc/workflow/tls/worker.pem \

@@ -197,7 +197,7 @@
         <a class="node" href="#submission" aria-label="业务服务和 Builder，查看 DAG 定义">
           <rect x="392" y="206" width="276" height="48" rx="4"/>
           <text class="node-title" x="408" y="226">业务提交与 Builder</text>
-          <text class="sub mono" x="408" y="247">business/app · business/demo</text>
+          <text class="sub mono" x="408" y="247">business/app · 自定义 Builder</text>
         </a>
         <a class="node" href="#submission" aria-label="workflow.Service，查看进程内接口">
           <rect x="392" y="290" width="276" height="48" rx="4"/>
@@ -330,23 +330,23 @@
   </figure>
   <p class="lead">HTTP 200 始终返回 <code>workflow_id</code> 和 <code>status</code>。<code>SUCCEEDED</code>、<code>FAILED</code>、<code>CANCELLED</code> 表示可以停止轮询。成功或失败时若有输出，<code>result</code> 包含 <code>type_url</code> 和 Base64 编码的 <code>payload</code>。超时可同时返回 fallback 和 <code>error_message</code>，取消可返回原因。未知 ID 返回 404，存储查询失败返回 500。</p>
   <figure>
-    <div class="stage flow" role="img" aria-label="两个业务 DAG 的步骤和依赖透传，两个结果步骤的业务类型都是 FormatOutput。">
+    <div class="stage flow" role="img" aria-label="业务 DAG 的步骤定义与上游依赖透传示例，基于 examples/order。">
       <div class="track">
-        <div><strong><code>demo.process</code></strong><small><code>StringValue</code></small></div>
-        <div><strong><code>http</code> · demo_http</strong><small>读取 <code>workflow_input</code></small></div>
-        <div><strong><code>grpc</code> · demo_grpc</strong><small>读取 <code>dependencies["http"]</code></small></div>
-        <div><strong><code>demo.FormatOutput</code></strong><small>来自 <code>grpc</code> 步骤</small></div>
+        <div><strong><code>order.fulfill</code></strong><small><code>StringValue</code></small></div>
+        <div><strong><code>validate</code> · order_validate</strong><small>读取 <code>workflow_input</code></small></div>
+        <div><strong><code>dispatch</code> · order_dispatch</strong><small>读取 <code>dependencies["validate"]</code></small></div>
+        <div><strong><code>ResultTaskKey</code></strong><small>来自 <code>dispatch</code> 步骤</small></div>
       </div>
       <div class="track">
-        <div><strong><code>demo.async</code></strong><small><code>EnrichInput</code></small></div>
-        <div><strong><code>enrich</code></strong><small>读取 <code>workflow_input</code></small></div>
-        <div><strong><code>format</code></strong><small>读取 <code>dependencies["enrich"]</code></small></div>
-        <div><strong><code>demo.FormatOutput</code></strong><small>来自 <code>format</code> 步骤</small></div>
+        <div><strong><code>order.pipeline</code></strong><small><code>OrderRequestJSON</code></small></div>
+        <div><strong><code>validate → 3 路并行</code></strong><small><code>inventory / pricing v2 / coupon</code></small></div>
+        <div><strong><code>aggregate</code> · ALL_SETTLED</strong><small>读取 <code>dependencies[*]</code> 容错降级</small></div>
+        <div><strong><code>dispatch</code></strong><small>写入终态结果</small></div>
       </div>
     </div>
-    <figcaption><span class="fig">图 3</span>两个业务定义都选择下游步骤作为结果来源。worker 执行首步后，Scheduler 在下游领取时透传工作流输入和直接前置结果。工作流到期时使用配置的 fallback。</figcaption>
+    <figcaption><span class="fig">图 3</span>业务方通过注册 <code>Builder</code> 或调用 <code>workflow.Service.Create</code> 定义 DAG 并指定结果步骤。worker 执行前置步骤后，Scheduler 在下游领取时透传工作流输入和直接前置结果；工作流到期时使用配置的 fallback。</figcaption>
   </figure>
-  <p class="refs"><a href="cmd/app/main.go">cmd/app · main</a><a href="business/app/http.go">HTTPServer.Handler</a><a href="business/app/service.go">Service.Submit</a><a href="business/demo/builder.go">Builder.Build</a><a href="business/demo/async_builder.go">AsyncBuilder.Build</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a></p>
+  <p class="refs"><a href="cmd/app/main.go">cmd/app · main</a><a href="business/app/http.go">HTTPServer.Handler</a><a href="business/app/service.go">Service.Submit</a><a href="examples/order/builder.go">order.FulfillBuilder</a><a href="examples/order/pipeline.go">order.SubmitDynamicOrderDAG</a><a href="workflow/service.go">workflow.Service.GetResult</a><a href="DECISIONS.md#d009-业务方按工作流-id-查询状态和结果">查询决策 D009</a></p>
 </section>
 
 <section id="scheduler" tabindex="-1">

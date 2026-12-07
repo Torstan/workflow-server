@@ -1,9 +1,0 @@
-syntax = "proto3";
-package demo;
-option go_package = "workflowmvp/gen/demo;demo";
-
-// Business messages used by the demo workflows.
-message WorkflowFallback { string code = 1; string message = 2; }
-message EnrichInput { string text = 1; string suffix = 2; }
-message EnrichOutput { string text = 1; }
-message FormatOutput { string text = 1; }
