@@ -9,87 +9,72 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"workflow-server/workflow/internal/model"
+	"workflow-server/workflow"
 )
-
-// ErrInvalidWorkflow marks caller-provided workflow definition or DAG errors.
-var ErrInvalidWorkflow = errors.New("invalid workflow")
 
 // Postgres locks workflow rows before task rows when a transaction updates both.
 type Postgres struct{ DB *pgxpool.Pool }
+
 type NewTask struct {
-	ID, Key, Type         string
-	Version               int
-	DependsOn             []string
-	JoinPolicy            model.JoinPolicy
-	Priority, MaxAttempts int
+	ID string
+	workflow.TaskDefinition
 }
 
-func (s *Postgres) CreateWorkflow(ctx context.Context, w model.Workflow, timeout time.Duration, tasks []NewTask) error {
-	if timeout <= 0 {
-		return fmt.Errorf("%w: workflow timeout must be > 0", ErrInvalidWorkflow)
-	}
-	timeoutUS := timeout.Microseconds()
-	if timeoutUS <= 0 {
-		timeoutUS = 1
-	}
+func (s *Postgres) CreateWorkflow(ctx context.Context, id string, c workflow.CreateRequest, tasks []NewTask) error {
+	timeoutUS := max(int64(1), c.Timeout.Microseconds())
 	batch := &pgx.Batch{}
 	batch.Queue(`INSERT INTO workflow(id,workflow_type,workflow_version,priority,max_concurrency,status,input_type_url,input_data,fallback_type_url,fallback_data,deadline_at,result_task_key) VALUES($1,$2,$3,$4,$5,'RUNNING',$6,COALESCE($7,''::bytea),$8,$9,clock_timestamp()+($10::bigint*interval '1 microsecond'),$11)`,
-		w.ID, w.Type, w.Version, w.Priority, w.MaxConcurrency, w.Input.TypeURL, w.Input.Data, nullstr(w.Fallback.TypeURL), nullbytes(w.Fallback.Data), timeoutUS, nullstr(w.ResultTaskKey))
+		id, c.Type, c.Version, c.Priority, c.MaxConcurrency, c.Input.TypeURL, c.Input.Data, nullstr(c.Fallback.TypeURL), nullbytes(c.Fallback.Data), timeoutUS, nullstr(c.ResultTaskKey))
 	ids := make(map[string]string, len(tasks))
 	for _, t := range tasks {
 		if t.Key == "" {
-			return fmt.Errorf("%w: task key required", ErrInvalidWorkflow)
+			return fmt.Errorf("%w: task key required", workflow.ErrInvalidWorkflow)
 		}
 		if _, ok := ids[t.Key]; ok {
-			return fmt.Errorf("%w: duplicate task key %s", ErrInvalidWorkflow, t.Key)
+			return fmt.Errorf("%w: duplicate task key %s", workflow.ErrInvalidWorkflow, t.Key)
 		}
 		ids[t.Key] = t.ID
-		status := model.Ready
+		status := workflow.Ready
 		if len(t.DependsOn) > 0 {
-			status = model.Blocked
+			status = workflow.Blocked
 		}
 		batch.Queue(`INSERT INTO task(
 			id,workflow_id,task_key,task_type,task_version,status,join_policy,workflow_priority,priority,max_attempts
 		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-			t.ID, w.ID, t.Key, t.Type, t.Version, status, t.JoinPolicy, w.Priority, t.Priority, t.MaxAttempts)
+			t.ID, id, t.Key, t.Type, t.Version, status, t.JoinPolicy, c.Priority, t.Priority, t.MaxAttempts)
 	}
 	for _, t := range tasks {
 		seenDeps := make(map[string]struct{}, len(t.DependsOn))
 		for _, p := range t.DependsOn {
 			pid, ok := ids[p]
 			if !ok {
-				return fmt.Errorf("%w: unknown dependency %s", ErrInvalidWorkflow, p)
+				return fmt.Errorf("%w: unknown dependency %s", workflow.ErrInvalidWorkflow, p)
 			}
 			if p == t.Key {
-				return fmt.Errorf("%w: self dependency %s", ErrInvalidWorkflow, p)
+				return fmt.Errorf("%w: self dependency %s", workflow.ErrInvalidWorkflow, p)
 			}
 			if _, dup := seenDeps[p]; dup {
-				return fmt.Errorf("%w: duplicate dependency %s on %s", ErrInvalidWorkflow, p, t.Key)
+				return fmt.Errorf("%w: duplicate dependency %s on %s", workflow.ErrInvalidWorkflow, p, t.Key)
 			}
 			seenDeps[p] = struct{}{}
 			batch.Queue(`INSERT INTO task_dependency(task_id,depends_on_task_id) VALUES($1,$2)`, t.ID, pid)
 		}
 	}
-	if e := validateAcyclic(tasks); e != nil {
-		return e
+	if err := validateAcyclic(tasks); err != nil {
+		return err
 	}
-	tx, e := s.DB.Begin(ctx)
-	if e != nil {
-		return e
-	}
-	defer tx.Rollback(ctx)
-	if e = tx.SendBatch(ctx, batch).Close(); e != nil {
-		return e
-	}
-	return tx.Commit(ctx)
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		return tx.SendBatch(ctx, batch).Close()
+	})
 }
+
 func nullstr(s string) any {
 	if s == "" {
 		return nil
 	}
 	return s
 }
+
 func nullbytes(b []byte) any {
 	if len(b) == 0 {
 		return nil
@@ -97,7 +82,7 @@ func nullbytes(b []byte) any {
 	return b
 }
 
-// validateAcyclic runs after the task keys and dependency edges have been validated.
+// validateAcyclic runs after task keys and dependency edges have been validated.
 func validateAcyclic(tasks []NewTask) error {
 	remaining := make(map[string]int, len(tasks))
 	dependents := make(map[string][]string)
@@ -107,20 +92,19 @@ func validateAcyclic(tasks []NewTask) error {
 		if len(task.DependsOn) == 0 {
 			ready = append(ready, task.Key)
 		}
-		for _, prerequisite := range task.DependsOn {
-			dependents[prerequisite] = append(dependents[prerequisite], task.Key)
+		for _, pre := range task.DependsOn {
+			dependents[pre] = append(dependents[pre], task.Key)
 		}
 	}
 	for i := 0; i < len(ready); i++ {
-		for _, dependent := range dependents[ready[i]] {
-			remaining[dependent]--
-			if remaining[dependent] == 0 {
-				ready = append(ready, dependent)
+		for _, dep := range dependents[ready[i]] {
+			if remaining[dep]--; remaining[dep] == 0 {
+				ready = append(ready, dep)
 			}
 		}
 	}
 	if len(ready) != len(tasks) {
-		return fmt.Errorf("%w: dependency cycle", ErrInvalidWorkflow)
+		return fmt.Errorf("%w: dependency cycle", workflow.ErrInvalidWorkflow)
 	}
 	return nil
 }
@@ -152,7 +136,7 @@ func failWorkflow(ctx context.Context, tx pgx.Tx, wid string) error {
 // index range scans. Single-statement EPQ safety relies on tasks being created
 // atomically with the workflow and terminal task states being irreversible.
 func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
-	_, e := s.DB.Exec(ctx, `WITH locked AS (
+	_, err := s.DB.Exec(ctx, `WITH locked AS (
 			SELECT id FROM workflow
 			WHERE status='RUNNING' AND deadline_at<=statement_timestamp()
 			ORDER BY deadline_at LIMIT 100 FOR UPDATE SKIP LOCKED
@@ -165,7 +149,7 @@ func (s *Postgres) ExpireWorkflows(ctx context.Context) error {
 		) UPDATE task t SET `+cancelOpenStepsSetSQL+`
 		FROM expired WHERE t.workflow_id=expired.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`,
 		"workflow deadline exceeded")
-	return e
+	return err
 }
 
 // PruneCompletedWorkflows deletes up to 100 terminal workflows whose
@@ -175,10 +159,6 @@ func (s *Postgres) PruneCompletedWorkflows(ctx context.Context, retention time.D
 	if retention <= 0 {
 		return errors.New("workflow retention must be > 0")
 	}
-	retentionUS := retention.Microseconds()
-	if retentionUS <= 0 {
-		retentionUS = 1
-	}
 	_, err := s.DB.Exec(ctx, `WITH stale AS (
 		SELECT w.id FROM workflow w
 		WHERE w.completed_at IS NOT NULL
@@ -186,27 +166,27 @@ func (s *Postgres) PruneCompletedWorkflows(ctx context.Context, retention time.D
 		ORDER BY w.completed_at,w.id
 		LIMIT 100
 		FOR UPDATE OF w SKIP LOCKED
-	) DELETE FROM workflow w USING stale WHERE w.id=stale.id`, retentionUS)
+	) DELETE FROM workflow w USING stale WHERE w.id=stale.id`, max(int64(1), retention.Microseconds()))
 	return err
 }
 
-func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, error) {
-	var w model.Workflow
+func (s *Postgres) GetWorkflow(ctx context.Context, id string) (workflow.Info, workflow.ProtoEnvelope, error) {
+	var info workflow.Info
 	var resultType *string
 	var resultData []byte
-	e := s.DB.QueryRow(ctx, `SELECT id,workflow_type,workflow_version,status,
+	err := s.DB.QueryRow(ctx, `SELECT id,workflow_type,workflow_version,status,
 		result_type_url,result_data,deadline_at,COALESCE(error_message,'')
 		FROM workflow WHERE id=$1`, id).Scan(
-		&w.ID, &w.Type, &w.Version, &w.Status,
-		&resultType, &resultData, &w.DeadlineAt, &w.ErrorMessage)
-	if e != nil {
-		return model.Workflow{}, e
+		&info.ID, &info.Type, &info.Version, &info.Status,
+		&resultType, &resultData, &info.DeadlineAt, &info.ErrorMessage)
+	if err != nil {
+		return workflow.Info{}, workflow.ProtoEnvelope{}, err
 	}
+	var out workflow.ProtoEnvelope
 	if resultType != nil {
-		w.Result.TypeURL = *resultType
-		w.Result.Data = resultData
+		out = workflow.ProtoEnvelope{TypeURL: *resultType, Data: resultData}
 	}
-	return w, nil
+	return info, out, nil
 }
 
 // CancelWorkflow cancels a running workflow and its open steps in one statement,
@@ -214,7 +194,7 @@ func (s *Postgres) GetWorkflow(ctx context.Context, id string) (model.Workflow, 
 // three-way return contract (ErrNoRows / false / true).
 func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) {
 	var cancelled bool
-	e := s.DB.QueryRow(ctx, `WITH target AS (
+	err := s.DB.QueryRow(ctx, `WITH target AS (
 			SELECT id,status FROM workflow WHERE id=$2 FOR UPDATE
 		), cancelled_wf AS (
 			UPDATE workflow w SET status='CANCELLED',running_tasks=0,error_message=$1,
@@ -225,18 +205,13 @@ func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) 
 			UPDATE task t SET `+cancelOpenStepsSetSQL+`
 			FROM cancelled_wf WHERE t.workflow_id=cancelled_wf.id AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
 		) SELECT status='RUNNING' FROM target`, "workflow cancelled", id).Scan(&cancelled)
-	if e != nil {
-		return false, e
-	}
-	return cancelled, nil
+	return cancelled, err
 }
 
 // WorkflowDetail reads workflow summary, steps, and direct DAG edges from one
-// snapshot via a single SQL statement, returning result_data only on the first row.
-func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflow, []model.Step, error) {
+// snapshot via a single SQL statement.
+func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (workflow.Detail, error) {
 	rows, err := s.DB.Query(ctx, `SELECT w.id,w.workflow_type,w.workflow_version,w.status,
-		w.result_type_url,
-		CASE WHEN row_number() OVER (ORDER BY t.created_at,t.task_key) = 1 THEN w.result_data END,
 		w.deadline_at,COALESCE(w.error_message,''),
 		t.task_key,t.status,COALESCE(t.error_message,''),t.result_type_url,t.result_data,
 		t.state_changed_at_us,t.join_policy,
@@ -250,65 +225,52 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (model.Workflo
 		FROM workflow w LEFT JOIN task t ON t.workflow_id=w.id
 		WHERE w.id=$1 ORDER BY t.created_at,t.task_key`, id)
 	if err != nil {
-		return model.Workflow{}, nil, err
+		return workflow.Detail{}, err
 	}
 	defer rows.Close()
-	var w model.Workflow
-	var steps []model.Step
+	var detail workflow.Detail
 	found := false
 	for rows.Next() {
-		var wid, wtype, wstatus, werr string
-		var wver int
-		var wdeadline time.Time
-		var resultType *string
-		var resultData []byte
+		var info workflow.Info
 		var stepName, stepStatus, stepResultType, stepJoinPolicy *string
 		var stepMsg string
 		var stepResultData []byte
 		var stepChangedAt *int64
 		var stepDeps []string
 		if err := rows.Scan(
-			&wid, &wtype, &wver, &wstatus, &resultType, &resultData, &wdeadline, &werr,
+			&info.ID, &info.Type, &info.Version, &info.Status, &info.DeadlineAt, &info.ErrorMessage,
 			&stepName, &stepStatus, &stepMsg, &stepResultType, &stepResultData, &stepChangedAt, &stepJoinPolicy, &stepDeps,
 		); err != nil {
-			return model.Workflow{}, nil, err
+			return workflow.Detail{}, err
 		}
 		if !found {
 			found = true
-			w = model.Workflow{
-				ID: wid, Type: wtype, Version: wver, Status: model.Status(wstatus),
-				DeadlineAt: wdeadline, ErrorMessage: werr,
-			}
-			if resultType != nil {
-				w.Result.TypeURL = *resultType
-				w.Result.Data = resultData
-			}
+			detail.Info = info
 		}
 		if stepName != nil {
 			if len(stepDeps) == 0 {
 				stepDeps = nil
 			}
-			var output model.ProtoEnvelope
+			var output workflow.ProtoEnvelope
 			if stepResultType != nil {
-				output.TypeURL = *stepResultType
-				output.Data = stepResultData
+				output = workflow.ProtoEnvelope{TypeURL: *stepResultType, Data: stepResultData}
 			}
-			steps = append(steps, model.Step{
+			detail.Steps = append(detail.Steps, workflow.Step{
 				Name:                    *stepName,
-				Status:                  model.Status(*stepStatus),
+				Status:                  workflow.Status(*stepStatus),
 				Message:                 stepMsg,
 				Output:                  output,
 				DependsOn:               stepDeps,
-				JoinPolicy:              model.JoinPolicy(*stepJoinPolicy),
+				JoinPolicy:              workflow.JoinPolicy(*stepJoinPolicy),
 				StateChangedAtUnixMicro: *stepChangedAt,
 			})
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return model.Workflow{}, nil, err
+		return workflow.Detail{}, err
 	}
 	if !found {
-		return model.Workflow{}, nil, pgx.ErrNoRows
+		return workflow.Detail{}, pgx.ErrNoRows
 	}
-	return w, steps, nil
+	return detail, nil
 }

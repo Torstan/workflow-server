@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
@@ -20,9 +21,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+
 	"workflow-server/business/app"
-	"workflow-server/cmd/internal/workertls"
-	"workflow-server/workflow"
 	"workflow-server/workflow/scheduler"
 )
 
@@ -52,11 +52,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	workerAddr, workerOptions, err := prepareWorkerListener(getenv("WORKER_GRPC_ADDR", "127.0.0.1:9090"), workertls.Files{
-		Cert: os.Getenv("WORKER_GRPC_TLS_CERT"),
-		Key:  os.Getenv("WORKER_GRPC_TLS_KEY"),
-		CA:   os.Getenv("WORKER_GRPC_CLIENT_CA"),
-	})
+	workerAddr, workerOptions, err := prepareWorkerListener(
+		getenv("WORKER_GRPC_ADDR", "127.0.0.1:9090"),
+		os.Getenv("WORKER_GRPC_TLS_CERT"), os.Getenv("WORKER_GRPC_TLS_KEY"), os.Getenv("WORKER_GRPC_CLIENT_CA"),
+	)
 	if err != nil {
 		return err
 	}
@@ -76,15 +75,13 @@ func run() error {
 		return err
 	}
 	sched := scheduler.NewPostgres(pool)
-	wf := workflow.NewService(sched)
-
-	runCfg := scheduler.RunConfig{
-		PollInterval:      time.Second,
-		WorkflowRetention: retention,
+	srv := &http.Server{
+		Addr:              getenv("HTTP_ADDR", ":8080"),
+		Handler:           (&app.HTTPServer{Workflow: sched, WorkerStatus: sched}).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
-
-	httpAPI := &app.HTTPServer{Workflow: wf, WorkerStatus: sched}
-	srv := newHTTPServer(getenv("HTTP_ADDR", ":8080"), httpAPI.Handler())
 	workerServer := scheduler.NewWorkerServer(sched, workerOptions...)
 
 	errCh := make(chan error, 3)
@@ -100,7 +97,9 @@ func run() error {
 			}
 		}()
 	}
-	start("scheduler", func() error { return sched.Run(ctx, runCfg) })
+	start("scheduler", func() error {
+		return sched.Run(ctx, scheduler.RunConfig{PollInterval: time.Second, WorkflowRetention: retention})
+	})
 	start("worker gRPC server", func() error {
 		if err := workerServer.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			return err
@@ -150,38 +149,38 @@ func shutdownServers(timeout time.Duration, workerServer *grpc.Server, httpServe
 	wg.Wait()
 }
 
-func newHTTPServer(addr string, handler http.Handler) *http.Server {
-	return &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-}
-
-func prepareWorkerListener(address string, files workertls.Files) (*net.TCPAddr, []grpc.ServerOption, error) {
+func prepareWorkerListener(address, certFile, keyFile, caFile string) (*net.TCPAddr, []grpc.ServerOption, error) {
 	addr, err := net.ResolveTCPAddr("tcp", address)
 	if err != nil {
 		return nil, nil, err
 	}
-	cert, ca, err := files.Load()
+	if certFile == "" && keyFile == "" && caFile == "" {
+		if !addr.IP.IsLoopback() {
+			return nil, nil, errors.New("non-loopback address requires mutual TLS (WORKER_GRPC_TLS_CERT, WORKER_GRPC_TLS_KEY, WORKER_GRPC_CLIENT_CA)")
+		}
+		return addr, nil, nil
+	}
+	if certFile == "" || keyFile == "" || caFile == "" {
+		return nil, nil, errors.New("certificate, key and CA files must be configured together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("load TLS key pair: %w", err)
 	}
-	if cert == nil && !addr.IP.IsLoopback() {
-		return nil, nil, errors.New("non-loopback address requires mutual TLS (WORKER_GRPC_TLS_CERT, WORKER_GRPC_TLS_KEY, WORKER_GRPC_CLIENT_CA)")
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read TLS CA: %w", err)
 	}
-	var options []grpc.ServerOption
-	if cert != nil {
-		options = append(options, grpc.Creds(credentials.NewTLS(&tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{*cert},
-			ClientAuth:   tls.RequireAndVerifyClientCert,
-			ClientCAs:    ca,
-		})))
+	ca := x509.NewCertPool()
+	if !ca.AppendCertsFromPEM(pem) {
+		return nil, nil, errors.New("TLS CA file contains no valid certificates")
 	}
-	return addr, options, nil
+	return addr, []grpc.ServerOption{grpc.Creds(credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    ca,
+	}))}, nil
 }
 
 func parseWorkflowRetention(raw string) (time.Duration, error) {
@@ -215,20 +214,18 @@ func parsePoolConfig(dsn string) (*pgxpool.Config, error) {
 		"lock_timeout":                        "5s",
 		"idle_in_transaction_session_timeout": "30s",
 	} {
-		if !hasRuntimeParam(cfg.ConnConfig.RuntimeParams, k) {
+		found := false
+		for existing := range cfg.ConnConfig.RuntimeParams {
+			if strings.EqualFold(existing, k) {
+				found = true
+				break
+			}
+		}
+		if !found {
 			cfg.ConnConfig.RuntimeParams[k] = v
 		}
 	}
 	return cfg, nil
-}
-
-func hasRuntimeParam(params map[string]string, key string) bool {
-	for k := range params {
-		if strings.EqualFold(k, key) {
-			return true
-		}
-	}
-	return false
 }
 
 func getenv(k, d string) string {

@@ -10,7 +10,7 @@ import (
 
 	workerpb "workflow-server/gen/workflow/worker"
 	"workflow-server/tests/pgtest"
-	"workflow-server/workflow/internal/model"
+	"workflow-server/workflow"
 )
 
 func TestPruneExpiredSessionsAndCompletedWorkflows(t *testing.T) {
@@ -30,12 +30,12 @@ func TestPruneExpiredSessionsAndCompletedWorkflows(t *testing.T) {
 
 	seedDAG := func(wid, taskType string) {
 		t.Helper()
-		if err := s.CreateWorkflow(ctx, model.Workflow{
-			ID: wid, Type: "prune", Version: 1, MaxConcurrency: 1,
-			Input: model.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
-		}, time.Hour, []NewTask{
-			{ID: wid + "-t1", Key: "s1", Type: taskType, Version: 1, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
-			{ID: wid + "-t2", Key: "s2", Type: taskType, Version: 1, DependsOn: []string{"s1"}, JoinPolicy: model.JoinPolicyAllSucceeded, MaxAttempts: 1},
+		if err := s.CreateWorkflow(ctx, wid, workflow.CreateRequest{
+			Type: "prune", Version: 1, MaxConcurrency: 1, Timeout: time.Hour,
+			Input: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.In"},
+		}, []NewTask{
+			{ID: wid + "-t1", TaskDefinition: workflow.TaskDefinition{Key: "s1", Type: taskType, Version: 1, JoinPolicy: workflow.JoinPolicyAllSucceeded, MaxAttempts: 1}},
+			{ID: wid + "-t2", TaskDefinition: workflow.TaskDefinition{Key: "s2", Type: taskType, Version: 1, DependsOn: []string{"s1"}, JoinPolicy: workflow.JoinPolicyAllSucceeded, MaxAttempts: 1}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -73,13 +73,13 @@ func TestPruneExpiredSessionsAndCompletedWorkflows(t *testing.T) {
 	// Completed workflow pruning: cascade-delete expired terminal workflows, keep recent terminal and RUNNING.
 	for _, tc := range []struct {
 		id     string
-		status model.Status
+		status workflow.Status
 		age    string
 	}{
-		{"wf-ok", model.Succeeded, "2 hours"},
-		{"wf-fail", model.Failed, "2 hours"},
-		{"wf-cancel", model.Cancelled, "2 hours"},
-		{"wf-recent", model.Succeeded, "5 minutes"},
+		{"wf-ok", workflow.Succeeded, "2 hours"},
+		{"wf-fail", workflow.Failed, "2 hours"},
+		{"wf-cancel", workflow.Cancelled, "2 hours"},
+		{"wf-recent", workflow.Succeeded, "5 minutes"},
 	} {
 		seedDAG(tc.id, "tp-prune")
 		if _, err := pool.Exec(ctx, `UPDATE workflow SET status=$2,completed_at=clock_timestamp()-$3::interval WHERE id=$1`, tc.id, tc.status, tc.age); err != nil {
@@ -96,7 +96,7 @@ func TestPruneExpiredSessionsAndCompletedWorkflows(t *testing.T) {
 	if wfCount != 2 || taskCount != 4 || depCount != 2 {
 		t.Fatalf("after prune: wf=%d task=%d dep=%d, want 2/4/2", wfCount, taskCount, depCount)
 	}
-	if _, err := s.GetWorkflow(ctx, "wf-ok"); !errors.Is(err, pgx.ErrNoRows) {
+	if _, _, err := s.GetWorkflow(ctx, "wf-ok"); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("pruned workflow lookup err = %v, want pgx.ErrNoRows", err)
 	}
 }

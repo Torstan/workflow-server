@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -24,9 +25,9 @@ const (
 	heartbeatInterval = time.Second
 	emptyPollInterval = 20 * time.Millisecond
 	lossTimeout       = 20 * time.Second
-	// Keep one heartbeat tick of margin so the heartbeat loop cancels local work
-	// before the scheduler's 20-second reclamation threshold elapses.
-	localLossTimeout = lossTimeout - heartbeatInterval
+	// Keep two heartbeat ticks of margin so the 1s heartbeat loop cancels local
+	// work in [18s, 19s], strictly before the scheduler's 20s reclamation threshold.
+	localLossTimeout = lossTimeout - 2*heartbeatInterval
 )
 
 // Handler executes one business task type and version. Execute owns the task
@@ -38,13 +39,12 @@ type Handler struct {
 	Execute     func(context.Context, *pb.AssignedTask) (*anypb.Any, error)
 }
 
-func newInstanceID(host string) (string, error) {
-	started := time.Now().UnixMicro()
+func newInstanceID(host string) string {
 	var random [12]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		return "", err
+		panic(err)
 	}
-	return fmt.Sprintf("%s-%d-%x", host, started, random), nil
+	return fmt.Sprintf("%s-%d-%x", host, time.Now().UnixMicro(), random)
 }
 
 // Run serves all the process's task types with at most slots concurrent grants.
@@ -63,14 +63,10 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 	if err != nil {
 		return fmt.Errorf("create worker instance ID: %w", err)
 	}
-	initialID, err := newInstanceID(host)
-	if err != nil {
-		return fmt.Errorf("create worker instance ID: %w", err)
-	}
 	r := runner{
 		client:     client,
 		host:       host,
-		instanceID: initialID,
+		instanceID: newInstanceID(host),
 		active:     make(map[string]*execution),
 		handlers:   make([]handlerState, len(handlers)),
 		wake:       make(chan struct{}),
@@ -79,9 +75,7 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 	stopped := make(chan error)
 	go func() { stopped <- r.heartbeat(ctx) }()
 	for range slots {
-		go func() {
-			stopped <- r.pull(ctx, handlers)
-		}()
+		go func() { stopped <- r.pull(ctx, handlers) }()
 	}
 	err = <-stopped
 	stop()
@@ -92,9 +86,8 @@ func Run(ctx context.Context, client pb.WorkerSchedulerClient, slots int, handle
 }
 
 type handlerState struct {
-	empty         bool
 	probing       bool
-	cooldownUntil time.Time
+	cooldownUntil time.Time // non-zero means handler is cooling down after an empty pull
 }
 
 type runner struct {
@@ -104,7 +97,7 @@ type runner struct {
 	instanceID string                // guarded by mu; rotated on local lease expiry
 	active     map[string]*execution // guarded by mu; executions for current instanceID
 	next       int                   // guarded by mu; round-robin cursor across handlers
-	handlers   []handlerState        // guarded by mu; per-handler empty/probe/cooldown state
+	handlers   []handlerState        // guarded by mu; per-handler probe/cooldown state
 	wake       chan struct{}         // guarded by mu; closed and replaced to broadcast wakeups
 }
 
@@ -114,26 +107,18 @@ type execution struct {
 	leaseEnds time.Time // guarded by runner.mu; advanced and expired only by heartbeat
 }
 
-func (r *runner) currentInstanceID() string {
-	r.mu.Lock()
-	id := r.instanceID
-	r.mu.Unlock()
-	return id
-}
-
 // A slot stays with the same goroutine through Pull, Execute and result receipt.
 // Hot handlers are pulled concurrently across free slots, while each empty
 // handler cools down independently with a single probe token so idle polling
 // stays O(handlers) without starving busy handlers.
 func (r *runner) pull(ctx context.Context, handlers []Handler) error {
 	for ctx.Err() == nil {
-		idx, probed, wait, wake := r.acquireHandler(time.Now())
+		idx, instID, probed, wait, wake := r.acquireHandler(time.Now())
 		if idx < 0 {
-			waitOrWake(ctx, wait, wake)
+			waitCtx(ctx, wait, wake)
 			continue
 		}
 		h := handlers[idx]
-		instID := r.currentInstanceID()
 		start := time.Now()
 		call, cancel := context.WithTimeout(ctx, lossTimeout)
 		reply, err := r.client.PullTask(call, &pb.PullTaskRequest{InstanceId: instID, TaskType: h.TaskType, TaskVersion: h.TaskVersion})
@@ -155,7 +140,7 @@ func (r *runner) pull(ctx context.Context, handlers []Handler) error {
 	return ctx.Err()
 }
 
-func (r *runner) acquireHandler(now time.Time) (int, bool, time.Duration, <-chan struct{}) {
+func (r *runner) acquireHandler(now time.Time) (int, string, bool, time.Duration, <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := len(r.handlers)
@@ -163,9 +148,9 @@ func (r *runner) acquireHandler(now time.Time) (int, bool, time.Duration, <-chan
 	for off := range n {
 		i := (r.next + off) % n
 		st := &r.handlers[i]
-		if !st.empty {
+		if st.cooldownUntil.IsZero() {
 			r.next = (i + 1) % n
-			return i, false, 0, nil
+			return i, r.instanceID, false, 0, nil
 		}
 		if st.probing {
 			if minWait == 0 || emptyPollInterval < minWait {
@@ -181,12 +166,12 @@ func (r *runner) acquireHandler(now time.Time) (int, bool, time.Duration, <-chan
 		}
 		st.probing = true
 		r.next = (i + 1) % n
-		return i, true, 0, nil
+		return i, r.instanceID, true, 0, nil
 	}
 	if minWait <= 0 {
 		minWait = emptyPollInterval
 	}
-	return -1, false, minWait, r.wake
+	return -1, "", false, minWait, r.wake
 }
 
 func (r *runner) recordPullResult(idx int, probed, found bool) {
@@ -196,22 +181,19 @@ func (r *runner) recordPullResult(idx int, probed, found bool) {
 		st.probing = false
 	}
 	if found {
-		wasEmpty := st.empty
-		st.empty = false
+		wasCold := !st.cooldownUntil.IsZero()
 		st.cooldownUntil = time.Time{}
-		if wasEmpty {
+		if wasCold {
 			close(r.wake)
 			r.wake = make(chan struct{})
 		}
-		r.mu.Unlock()
-		return
+	} else {
+		st.cooldownUntil = time.Now().Add(emptyPollInterval)
 	}
-	st.empty = true
-	st.cooldownUntil = time.Now().Add(emptyPollInterval)
 	r.mu.Unlock()
 }
 
-func waitOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) {
+func waitCtx(ctx context.Context, d time.Duration, wake <-chan struct{}) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
@@ -221,33 +203,26 @@ func waitOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) {
 	}
 }
 
-const (
-	maxSafeRemainingMs int64 = 9223372036854
-	maxDurationNanos   int64 = 9223372036854775807
-)
-
-func remainingDurationNanos(remainingMs int64) int64 {
-	if remainingMs <= 0 {
+func remainingDuration(ms int64) time.Duration {
+	if ms <= 0 {
 		return 0
 	}
-	if remainingMs > maxSafeRemainingMs {
-		return maxDurationNanos
+	if ms > math.MaxInt64/int64(time.Millisecond) {
+		return math.MaxInt64
 	}
-	return remainingMs * 1000000
+	return time.Duration(ms) * time.Millisecond
 }
 
 func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, instID string, start time.Time) error {
 	if task.GetExecutionId() == "" || task.GetWorkflowId() == "" || task.GetStepName() == "" {
 		return errors.New("scheduler returned task without workflow, step or execution ID")
 	}
-	deadline := start.Add(time.Duration(remainingDurationNanos(task.GetWorkflowRemainingMs())))
-	execCtx, cancel := context.WithDeadline(ctx, deadline)
+	execCtx, cancel := context.WithDeadline(ctx, start.Add(remainingDuration(task.GetWorkflowRemainingMs())))
 	defer cancel()
 	e := &execution{ctx: execCtx, cancel: cancel, leaseEnds: start.Add(localLossTimeout)}
 	id := task.GetExecutionId()
 	r.mu.Lock()
-	now := time.Now()
-	if instID != r.instanceID || execCtx.Err() != nil || !now.Before(e.leaseEnds) {
+	if instID != r.instanceID || execCtx.Err() != nil || !time.Now().Before(e.leaseEnds) {
 		r.mu.Unlock()
 		return nil
 	}
@@ -285,7 +260,7 @@ func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, 
 		if !transient(err) {
 			return fmt.Errorf("report result for %s: %w", id, err)
 		}
-		pause(execCtx, heartbeatInterval)
+		waitCtx(execCtx, heartbeatInterval, nil)
 	}
 	return nil
 }
@@ -293,87 +268,36 @@ func (r *runner) execute(ctx context.Context, h Handler, task *pb.AssignedTask, 
 // expireOrRotateLocked rotates the worker session to a fresh instance ID whenever
 // any active execution hits its local heartbeat-loss deadline. Leaving the old
 // instance ID permanently silent guarantees the scheduler reclaims all old RUNNING
-// tasks after 20s even if network connectivity returns inside [19s, 20s) or an
+// tasks after 20s even if network connectivity returns before reclamation or an
 // ambiguous Heartbeat RPC was accepted by the server just before client timeout.
-func (r *runner) expireOrRotateLocked(now time.Time) error {
+func (r *runner) expireOrRotateLocked(now time.Time) {
 	for _, e := range r.active {
 		if e.ctx.Err() == nil && !now.Before(e.leaseEnds) {
-			nextID, err := newInstanceID(r.host)
-			if err != nil {
-				return err
-			}
 			for _, act := range r.active {
 				act.cancel()
 			}
 			clear(r.active)
-			r.instanceID = nextID
-			return nil
+			r.instanceID = newInstanceID(r.host)
+			return
 		}
 	}
-	return nil
-}
-
-func (r *runner) earliestLeaseLocked() (time.Time, bool) {
-	var earliest time.Time
-	for _, e := range r.active {
-		if e.ctx.Err() != nil {
-			continue
-		}
-		if earliest.IsZero() || e.leaseEnds.Before(earliest) {
-			earliest = e.leaseEnds
-		}
-	}
-	return earliest, !earliest.IsZero()
 }
 
 func (r *runner) heartbeat(ctx context.Context) error {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
-	leaseTimer := time.NewTimer(0)
-	leaseTimer.Stop()
-	defer leaseTimer.Stop()
 	for {
-		var expireC <-chan time.Time
-		var wait time.Duration
-		r.mu.Lock()
-		now := time.Now()
-		if earliest, ok := r.earliestLeaseLocked(); ok {
-			wait = earliest.Sub(now)
-			if wait <= 0 {
-				rotErr := r.expireOrRotateLocked(now)
-				r.mu.Unlock()
-				if rotErr != nil {
-					return fmt.Errorf("rotate worker instance ID: %w", rotErr)
-				}
-				continue
-			}
-		}
-		r.mu.Unlock()
-		if wait > 0 {
-			leaseTimer.Reset(wait)
-			expireC = leaseTimer.C
-		}
-
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-expireC:
-			r.mu.Lock()
-			rotErr := r.expireOrRotateLocked(time.Now())
-			r.mu.Unlock()
-			if rotErr != nil {
-				return fmt.Errorf("rotate worker instance ID: %w", rotErr)
-			}
-			continue
 		case <-ticker.C:
-			leaseTimer.Stop()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		start := time.Now()
 		r.mu.Lock()
-		if err := r.expireOrRotateLocked(start); err != nil {
-			r.mu.Unlock()
-			return fmt.Errorf("rotate worker instance ID: %w", err)
-		}
+		r.expireOrRotateLocked(start)
 		instID := r.instanceID
 		ids := make([]string, 0, len(r.active))
 		for id, e := range r.active {
@@ -390,15 +314,11 @@ func (r *runner) heartbeat(ctx context.Context) error {
 				return fmt.Errorf("worker heartbeat: %w", err)
 			}
 			r.mu.Lock()
-			rotErr := r.expireOrRotateLocked(time.Now())
+			r.expireOrRotateLocked(time.Now())
 			r.mu.Unlock()
-			if rotErr != nil {
-				return fmt.Errorf("rotate worker instance ID: %w", rotErr)
-			}
 			continue
 		}
 		r.mu.Lock()
-		now = time.Now()
 		newLease := start.Add(localLossTimeout)
 		for _, id := range ids {
 			e := r.active[id]
@@ -413,18 +333,8 @@ func (r *runner) heartbeat(ctx context.Context) error {
 			// lease even if the reply arrived just past the previous leaseEnds.
 			e.leaseEnds = newLease
 		}
-		rotErr := r.expireOrRotateLocked(now)
+		r.expireOrRotateLocked(time.Now())
 		r.mu.Unlock()
-		if rotErr != nil {
-			return fmt.Errorf("rotate worker instance ID: %w", rotErr)
-		}
-	}
-}
-
-func pause(ctx context.Context, d time.Duration) {
-	select {
-	case <-time.After(d):
-	case <-ctx.Done():
 	}
 }
 

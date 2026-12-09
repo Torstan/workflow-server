@@ -21,15 +21,18 @@ import (
 	"workflow-server/workflow"
 )
 
+// EnvelopeJSON mirrors the {"type_url","payload"} envelope in HTTP requests and responses.
+type EnvelopeJSON struct {
+	TypeURL string `json:"type_url"`
+	Payload []byte `json:"payload"`
+}
+
 // QueryResponse mirrors the JSON payload returned by GET /v1/workflows/{id}.
 type QueryResponse struct {
-	WorkflowID   string `json:"workflow_id"`
-	Status       string `json:"status"`
-	ErrorMessage string `json:"error_message"`
-	Result       *struct {
-		TypeURL string `json:"type_url"`
-		Payload []byte `json:"payload"`
-	} `json:"result"`
+	WorkflowID   string        `json:"workflow_id"`
+	Status       string        `json:"status"`
+	ErrorMessage string        `json:"error_message"`
+	Result       *EnvelopeJSON `json:"result"`
 }
 
 // WorkflowDetail mirrors the JSON payload returned by GET /v1/workflows/{id}/detail.
@@ -45,100 +48,73 @@ type WorkflowDetail struct {
 
 // WorkflowStep mirrors each step entry returned by GET /v1/workflows/{id}/detail.
 type WorkflowStep struct {
-	Name    string `json:"name"`
-	Status  string `json:"status"`
-	Message string `json:"message"`
-	Result  *struct {
-		TypeURL string `json:"type_url"`
-		Payload []byte `json:"payload"`
-	} `json:"result"`
-	DependsOn      []string `json:"depends_on"`
-	JoinPolicy     string   `json:"join_policy"`
-	StateChangedAt string   `json:"state_changed_at"`
+	Name           string        `json:"name"`
+	Status         string        `json:"status"`
+	Message        string        `json:"message"`
+	Result         *EnvelopeJSON `json:"result"`
+	DependsOn      []string      `json:"depends_on"`
+	JoinPolicy     string        `json:"join_policy"`
+	StateChangedAt string        `json:"state_changed_at"`
 }
 
-type createEnvelopeJSON struct {
-	TypeURL string `json:"type_url"`
-	Payload []byte `json:"payload"`
-}
-
-type createTaskJSON struct {
-	Key         string              `json:"key"`
-	Type        string              `json:"type"`
-	Version     int                 `json:"version"`
-	DependsOn   []string            `json:"depends_on,omitempty"`
-	JoinPolicy  workflow.JoinPolicy `json:"join_policy,omitempty"`
-	Priority    int                 `json:"priority,omitempty"`
-	MaxAttempts int                 `json:"max_attempts,omitempty"`
-}
-
-type createWorkflowJSON struct {
-	Type           string              `json:"type"`
-	Version        int                 `json:"version"`
-	Priority       int                 `json:"priority,omitempty"`
-	MaxConcurrency int                 `json:"max_concurrency"`
-	TimeoutMS      int64               `json:"timeout_ms"`
-	Input          *createEnvelopeJSON `json:"input,omitempty"`
-	Fallback       *createEnvelopeJSON `json:"fallback,omitempty"`
-	ResultTaskKey  string              `json:"result_task_key,omitempty"`
-	Tasks          []createTaskJSON    `json:"tasks"`
+func doJSON(ctx context.Context, method, url string, reqBody any, wantStatus int, notFoundMsg string, dst any) error {
+	var body io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if notFoundMsg != "" && resp.StatusCode == http.StatusNotFound {
+		return errors.New(notFoundMsg)
+	}
+	if resp.StatusCode != wantStatus {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%s %s: status=%d body=%q", method, url, resp.StatusCode, msg)
+	}
+	return json.NewDecoder(resp.Body).Decode(dst)
 }
 
 // CreateWorkflow submits a dynamic workflow DAG via POST /v1/workflows and returns its workflow ID.
 func CreateWorkflow(ctx context.Context, baseURL string, def workflow.CreateRequest) (string, error) {
-	payload := createWorkflowJSON{
-		Type:           def.Type,
-		Version:        def.Version,
-		Priority:       def.Priority,
-		MaxConcurrency: def.MaxConcurrency,
-		TimeoutMS:      def.Timeout.Milliseconds(),
-		ResultTaskKey:  def.ResultTaskKey,
-		Tasks:          make([]createTaskJSON, len(def.Tasks)),
+	payload := struct {
+		Type           string                    `json:"type"`
+		Version        int                       `json:"version"`
+		Priority       int                       `json:"priority,omitempty"`
+		MaxConcurrency int                       `json:"max_concurrency"`
+		TimeoutMS      int64                     `json:"timeout_ms"`
+		Input          *EnvelopeJSON             `json:"input,omitempty"`
+		Fallback       *EnvelopeJSON             `json:"fallback,omitempty"`
+		ResultTaskKey  string                    `json:"result_task_key,omitempty"`
+		Tasks          []workflow.TaskDefinition `json:"tasks"`
+	}{
+		Type: def.Type, Version: def.Version, Priority: def.Priority, MaxConcurrency: def.MaxConcurrency,
+		TimeoutMS: def.Timeout.Milliseconds(), ResultTaskKey: def.ResultTaskKey, Tasks: def.Tasks,
 	}
 	if def.Input.TypeURL != "" || len(def.Input.Data) > 0 {
-		payload.Input = &createEnvelopeJSON{TypeURL: def.Input.TypeURL, Payload: def.Input.Data}
+		payload.Input = &EnvelopeJSON{TypeURL: def.Input.TypeURL, Payload: def.Input.Data}
 	}
 	if def.Fallback.TypeURL != "" || len(def.Fallback.Data) > 0 {
-		payload.Fallback = &createEnvelopeJSON{TypeURL: def.Fallback.TypeURL, Payload: def.Fallback.Data}
-	}
-	for i, t := range def.Tasks {
-		payload.Tasks[i] = createTaskJSON{
-			Key:         t.Key,
-			Type:        t.Type,
-			Version:     t.Version,
-			DependsOn:   t.DependsOn,
-			JoinPolicy:  t.JoinPolicy,
-			Priority:    t.Priority,
-			MaxAttempts: t.MaxAttempts,
-		}
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-
-	url := strings.TrimRight(baseURL, "/") + "/v1/workflows"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusAccepted {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("create workflow failed: status=%d body=%q", resp.StatusCode, msg)
+		payload.Fallback = &EnvelopeJSON{TypeURL: def.Fallback.TypeURL, Payload: def.Fallback.Data}
 	}
 	var created struct {
 		WorkflowID string `json:"workflow_id"`
-		Status     string `json:"status"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+	url := strings.TrimRight(baseURL, "/") + "/v1/workflows"
+	if err := doJSON(ctx, http.MethodPost, url, payload, http.StatusAccepted, "", &created); err != nil {
 		return "", err
 	}
 	if created.WorkflowID == "" {
@@ -149,70 +125,25 @@ func CreateWorkflow(ctx context.Context, baseURL string, def workflow.CreateRequ
 
 // GetWorkflowDetail fetches step-level progress and DAG topology via GET /v1/workflows/{id}/detail.
 func GetWorkflowDetail(ctx context.Context, baseURL, workflowID string) (WorkflowDetail, error) {
-	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID + "/detail"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return WorkflowDetail{}, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return WorkflowDetail{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return WorkflowDetail{}, fmt.Errorf("workflow %s not found", workflowID)
-	}
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return WorkflowDetail{}, fmt.Errorf("detail status=%d body=%q", resp.StatusCode, msg)
-	}
 	var detail WorkflowDetail
-	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
-		return WorkflowDetail{}, fmt.Errorf("decode detail response: %w", err)
-	}
-	return detail, nil
+	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID + "/detail"
+	err := doJSON(ctx, http.MethodGet, url, nil, http.StatusOK, fmt.Sprintf("workflow %s not found", workflowID), &detail)
+	return detail, err
 }
 
 // CancelWorkflow requests atomic workflow cancellation via POST /v1/workflows/{id}/cancel.
 func CancelWorkflow(ctx context.Context, baseURL, workflowID string) (bool, error) {
-	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID + "/cancel"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
-	if err != nil {
-		return false, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return false, fmt.Errorf("workflow %s not found", workflowID)
-	}
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return false, fmt.Errorf("cancel status=%d body=%q", resp.StatusCode, msg)
-	}
 	var res struct {
 		Cancelled bool `json:"cancelled"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return false, fmt.Errorf("decode cancel response: %w", err)
-	}
-	return res.Cancelled, nil
+	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID + "/cancel"
+	err := doJSON(ctx, http.MethodPost, url, nil, http.StatusOK, fmt.Sprintf("workflow %s not found", workflowID), &res)
+	return res.Cancelled, err
 }
 
 const localMicroLayout = "2006-01-02T15:04:05.000000Z07:00"
 
-func formatLocalMicro(t time.Time) string {
-	return t.Local().Format(localMicroLayout)
-}
-
-var protoJSONOpts = protojson.MarshalOptions{
-	UseProtoNames:     true,
-	EmitDefaultValues: true,
-}
+var protoJSONOpts = protojson.MarshalOptions{UseProtoNames: true, EmitDefaultValues: true}
 
 // FormatPayload formats a ProtoEnvelope/Any payload for human-readable display.
 // Registered protobuf messages are rendered as compact protojson; unregistered payloads
@@ -247,30 +178,23 @@ func isPrintableUTF8(data []byte) bool {
 	return true
 }
 
-func formatStepResult(typeURL string, data []byte) string {
-	if typeURL == "" && len(data) == 0 {
-		return ""
-	}
-	return fmt.Sprintf(" result=%s(%s)", typeURL, FormatPayload(typeURL, data))
-}
-
 // PrintWorkflowDetail formats a WorkflowDetail snapshot to out (defaults to os.Stdout).
 func PrintWorkflowDetail(out io.Writer, detail WorkflowDetail) {
 	if out == nil {
 		out = os.Stdout
 	}
 	fmt.Fprintf(out, "Workflow %s [%s] status=%s deadline=%s\n",
-		detail.WorkflowID, detail.Type, detail.Status, formatLocalMicro(detail.DeadlineAt))
+		detail.WorkflowID, detail.Type, detail.Status, detail.DeadlineAt.Local().Format(localMicroLayout))
 	for _, step := range detail.Steps {
 		changedAt := step.StateChangedAt
 		if parsed, err := time.Parse(time.RFC3339Nano, changedAt); err == nil {
-			changedAt = formatLocalMicro(parsed)
+			changedAt = parsed.Local().Format(localMicroLayout)
 		} else if changedAt == "" {
 			changedAt = "-"
 		}
 		var resultSummary string
-		if step.Result != nil {
-			resultSummary = formatStepResult(step.Result.TypeURL, step.Result.Payload)
+		if step.Result != nil && (step.Result.TypeURL != "" || len(step.Result.Payload) > 0) {
+			resultSummary = fmt.Sprintf(" result=%s(%s)", step.Result.TypeURL, FormatPayload(step.Result.TypeURL, step.Result.Payload))
 		}
 		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q%s\n",
 			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message, resultSummary)
@@ -284,12 +208,13 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
 		return QueryResponse{}, errors.New("poll interval must be > 0")
 	}
 	url := strings.TrimRight(baseURL, "/") + "/v1/workflows/" + workflowID
+	notFound := fmt.Sprintf("workflow %s not found", workflowID)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
-		cur, err := queryWorkflowOnce(ctx, url, workflowID)
-		if err != nil {
+		var cur QueryResponse
+		if err := doJSON(ctx, http.MethodGet, url, nil, http.StatusOK, notFound, &cur); err != nil {
 			return QueryResponse{}, err
 		}
 		switch cur.Status {
@@ -304,36 +229,10 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
 		case "FAILED", "CANCELLED":
 			return cur, nil
 		}
-
 		select {
 		case <-ctx.Done():
 			return QueryResponse{}, ctx.Err()
 		case <-ticker.C:
 		}
 	}
-}
-
-func queryWorkflowOnce(ctx context.Context, url, workflowID string) (QueryResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return QueryResponse{}, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return QueryResponse{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return QueryResponse{}, fmt.Errorf("workflow %s not found", workflowID)
-	}
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return QueryResponse{}, fmt.Errorf("query status=%d body=%q", resp.StatusCode, msg)
-	}
-	var cur QueryResponse
-	if err := json.NewDecoder(resp.Body).Decode(&cur); err != nil {
-		return QueryResponse{}, fmt.Errorf("decode query response: %w", err)
-	}
-	return cur, nil
 }

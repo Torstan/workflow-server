@@ -31,51 +31,39 @@ func (s *Scheduler) Run(ctx context.Context, c RunConfig) error {
 	log := slog.Default()
 	maint := time.NewTicker(c.PollInterval)
 	defer maint.Stop()
-	type maintenanceStep struct {
-		name string
-		fn   func(context.Context) error
-	}
-	steps := []maintenanceStep{
-		{"expire workflows", s.repo.ExpireWorkflows},
-		{"reclaim worker executions", s.repo.ReclaimExpiredTasks},
-		{"prune worker sessions", func(stepCtx context.Context) error {
-			return s.repo.PruneExpiredWorkerSessions(stepCtx, workerSessionRetention)
-		}},
-	}
-	if c.WorkflowRetention > 0 {
-		steps = append(steps, maintenanceStep{
-			"prune completed workflows",
-			func(stepCtx context.Context) error {
-				return s.repo.PruneCompletedWorkflows(stepCtx, c.WorkflowRetention)
-			},
-		})
+	run := func(name string, fn func(context.Context) error) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		stepCtx, cancel := context.WithTimeout(ctx, maintenanceStepTimeout)
+		err := fn(stepCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == context.Canceled && onlyContextError(ctx, err, context.Canceled) {
+				log.Info(name, "err", err)
+			} else {
+				log.Error(name, "err", err)
+			}
+		}
+		return true
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-maint.C:
-			for _, step := range steps {
-				if ctx.Err() != nil {
-					return nil
-				}
-				stepCtx, cancelStep := context.WithTimeout(ctx, maintenanceStepTimeout)
-				err := step.fn(stepCtx)
-				cancelStep()
-				if err != nil {
-					logMaintenanceError(log, ctx, step.name, err)
-				}
+			if !run("expire workflows", s.repo.ExpireWorkflows) ||
+				!run("reclaim worker executions", s.repo.ReclaimExpiredTasks) ||
+				!run("prune worker sessions", func(stepCtx context.Context) error {
+					return s.repo.PruneExpiredWorkerSessions(stepCtx, workerSessionRetention)
+				}) ||
+				(c.WorkflowRetention > 0 && !run("prune completed workflows", func(stepCtx context.Context) error {
+					return s.repo.PruneCompletedWorkflows(stepCtx, c.WorkflowRetention)
+				})) {
+				return nil
 			}
 		}
 	}
-}
-
-func logMaintenanceError(log *slog.Logger, ctx context.Context, operation string, err error) {
-	if ctx.Err() == context.Canceled && onlyContextError(ctx, err, context.Canceled) {
-		log.Info(operation, "err", err)
-		return
-	}
-	log.Error(operation, "err", err)
 }
 
 // onlyContextError reports whether every leaf cause in err matches target (or

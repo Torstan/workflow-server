@@ -193,6 +193,8 @@ func TestHTTPQueryAndCancelWireContracts(t *testing.T) {
 				return workflow.Result{Status: workflow.Running}, nil
 			case "cancel":
 				return workflow.Result{Status: workflow.Cancelled, ErrorMessage: "workflow cancelled"}, nil
+			case "empty":
+				return workflow.Result{Status: workflow.Succeeded, Output: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.Empty"}}, nil
 			default:
 				return workflow.Result{Status: workflow.Succeeded, Output: workflow.ProtoEnvelope{TypeURL: "type.googleapis.com/demo.Out", Data: []byte("ok")}}, nil
 			}
@@ -230,6 +232,7 @@ func TestHTTPQueryAndCancelWireContracts(t *testing.T) {
 	}{
 		{http.MethodGet, "/v1/workflows/run", []string{`"status":"RUNNING"`}, []string{`"result":`}},
 		{http.MethodGet, "/v1/workflows/cancel", []string{`"status":"CANCELLED"`, `"error_message":"workflow cancelled"`}, nil},
+		{http.MethodGet, "/v1/workflows/empty", []string{`"status":"SUCCEEDED"`, `"result":{"type_url":"type.googleapis.com/demo.Empty","payload":""}`}, nil},
 		{http.MethodGet, "/v1/workflows/ok", []string{`"status":"SUCCEEDED"`, `"type_url":"type.googleapis.com/demo.Out"`}, nil},
 		{
 			http.MethodGet, "/v1/workflows/wf-dag/detail",

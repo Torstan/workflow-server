@@ -44,7 +44,7 @@ func startDriver(t *testing.T, pool *pgxpool.Pool) *pgDriver {
 	for i := range d.Schedulers {
 		s := scheduler.NewPostgres(pool)
 		d.Schedulers[i] = s
-		d.Services[i] = workflow.NewService(s)
+		d.Services[i] = s
 		go func() {
 			stopped <- s.Run(ctx, scheduler.RunConfig{PollInterval: 5 * time.Millisecond})
 		}()

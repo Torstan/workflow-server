@@ -36,7 +36,6 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) *localCluster {
 	c := &localCluster{}
 	for i := range c.instances {
 		sched := scheduler.NewPostgres(pool)
-		wf := workflow.NewService(sched)
 		mCtx, mCancel := context.WithCancel(context.Background())
 		mDone := make(chan error, 1)
 		go func() { mDone <- sched.Run(mCtx, scheduler.RunConfig{PollInterval: pollInterval}) }()
@@ -49,9 +48,9 @@ func startLocalCluster(t *testing.T, pollInterval time.Duration) *localCluster {
 		grpcSrv := scheduler.NewWorkerServer(sched)
 		gDone := make(chan error, 1)
 		go func() { gDone <- grpcSrv.Serve(lis) }()
-		httpSrv := httptest.NewServer((&app.HTTPServer{Workflow: wf, WorkerStatus: sched, Log: quiet}).Handler())
+		httpSrv := httptest.NewServer((&app.HTTPServer{Workflow: sched, WorkerStatus: sched, Log: quiet}).Handler())
 		inst := &localInstance{
-			wf: wf, grpcAddr: lis.Addr().String(), httpURL: httpSrv.URL,
+			wf: sched, grpcAddr: lis.Addr().String(), httpURL: httpSrv.URL,
 			stop: sync.OnceFunc(func() {
 				httpSrv.Close()
 				grpcSrv.GracefulStop()

@@ -25,7 +25,7 @@ flowchart LR
   - 工作流/步骤双层调度优先级（`Priority`，值越大越优先，同优先级按公平轮转调度）
   - 步骤级重试（`MaxAttempts`）与多版本路由灰度（`TaskType` + `Version`）
   - 单开关汇聚策略（`ALL_SUCCEEDED` 严格成功 vs `ALL_SETTLED` 容错降级）
-- **极简 Worker SDK，托管全部分布式脏活**：业务只需编写一个 `func(ctx, *AssignedTask) (*anypb.Any, error)` 交给 `worker.Run`，SDK 自动负责多槽位并发拉取、每秒心跳续约、失联防脑裂（本地 19 秒自熔断并轮换 `instance_id`、服务端 20 秒回收）、同工作流兄弟任务实时取消以及结果幂等重报。
+- **极简 Worker SDK，托管全部分布式脏活**：业务只需编写一个 `func(ctx, *AssignedTask) (*anypb.Any, error)` 交给 `worker.Run`，SDK 自动负责多槽位并发拉取、每秒心跳续约、失联防脑裂（本地 18 秒自熔断并轮换 `instance_id`、服务端 20 秒回收）、同工作流兄弟任务实时取消以及结果幂等重报。
 - **无状态水平扩展**：全部状态持久化在 PostgreSQL，无进程内易失回调队列；业务方保存 `WorkflowID` 后可向连接同一数据库的**任意后端实例**查询结果，Scheduler 与 Worker 均可独立扩缩容。
 
 ---
@@ -514,58 +514,31 @@ func WaitResult(ctx context.Context, baseURL, workflowID string, interval time.D
 
 ### 5.5 自建调度服务端进程内的 Go API（`workflow.Service`）
 
-若需自建调度服务端进程（与 `cmd/app` 同级，直接管理 PostgreSQL 连接池与 `Scheduler.Run`），可通过进程内 `workflow.Service` 操作工作流（见 [workflow/service.go](workflow/service.go)）：
+若需自建调度服务端进程（与 `cmd/app` 同级，直接管理 PostgreSQL 连接池与 `Scheduler.Run`），`scheduler.NewPostgres(pool)` 返回的 `*scheduler.Scheduler` 直接实现进程内 `workflow.Service` 接口（见 [workflow/workflow.go](workflow/workflow.go)）：
 
 - `Get(ctx, id)`：返回工作流摘要（状态、`DeadlineAt`、`ErrorMessage`）。
 - `GetResult(ctx, id)`：返回终态状态、输出 `ProtoEnvelope` 与 `ErrorMessage`。
 - `Detail(ctx, id)`：在单次数据库快照内同时返回工作流摘要和**全部步骤的当前状态**（`BLOCKED` / `READY` / `WAITING` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`）、有序直接前置依赖（`DependsOn`，根步骤为 `nil`）、汇聚策略（`JoinPolicy`）、步骤输出（`Output`，`ProtoEnvelope`）、步骤消息及最近一次状态变更时间（`StateChangedAtUnixMicro`），适合 DAG 可视化渲染、进度条展示和排障。HTTP 侧对应 `GET /v1/workflows/{id}/detail`（时间戳以服务端本地微秒级 RFC3339 字段 `state_changed_at` 返回）。
 - `Cancel(ctx, id)`：原子取消运行中的工作流及全部未完成步骤，返回 `(true, nil)`；若工作流已处于终态则返回 `(false, nil)`。
 
-所有方法在遇到未知或已过期清理的工作流 ID 时，均统一返回 `workflow.ErrWorkflowNotFound`（完整源码见 [examples/order/pipeline.go](examples/order/pipeline.go)）：
+所有方法在遇到未知或已过期清理的工作流 ID 时，均统一返回 `workflow.ErrWorkflowNotFound`：
 
 ```go
-package order
+var wf workflow.Service = scheduler.NewPostgres(pool)
 
-import (
-	"context"
-	"errors"
-	"fmt"
-	"io"
-	"os"
-	"time"
-
-	"workflow-server/workflow"
-)
-
-func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflowID string, cancelNow bool, out io.Writer) error {
-	if out == nil {
-		out = os.Stdout
-	}
-	detail, err := wf.Detail(ctx, workflowID)
-	if errors.Is(err, workflow.ErrWorkflowNotFound) {
-		return fmt.Errorf("workflow %s does not exist or has been pruned", workflowID)
-	}
+detail, err := wf.Detail(ctx, workflowID)
+if errors.Is(err, workflow.ErrWorkflowNotFound) {
+	return fmt.Errorf("workflow %s does not exist or has been pruned", workflowID)
+}
+if err != nil {
+	return err
+}
+if cancelNow && detail.Info.Status == workflow.Running {
+	cancelled, err := wf.Cancel(ctx, workflowID)
 	if err != nil {
 		return err
 	}
-
-	fmt.Fprintf(out, "Workflow %s [%s] status=%s deadline=%s\n",
-		detail.Info.ID, detail.Info.Type, detail.Info.Status, formatLocalMicro(detail.Info.DeadlineAt))
-	for _, step := range detail.Steps {
-		changedAt := formatLocalMicro(time.UnixMicro(step.StateChangedAtUnixMicro))
-		resultSummary := formatStepResult(step.Output.TypeURL, step.Output.Data)
-		fmt.Fprintf(out, "  - step=%-12s status=%-10s policy=%-13s deps=%v changed_at=%s msg=%q%s\n",
-			step.Name, step.Status, step.JoinPolicy, step.DependsOn, changedAt, step.Message, resultSummary)
-	}
-
-	if cancelNow && detail.Info.Status == workflow.Running {
-		cancelled, err := wf.Cancel(ctx, workflowID)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Cancel requested: transitioned=%v\n", cancelled)
-	}
-	return nil
+	fmt.Printf("Cancel requested: transitioned=%v\n", cancelled)
 }
 ```
 
@@ -578,7 +551,7 @@ func InspectAndCancelIfNeeded(ctx context.Context, wf workflow.Service, workflow
 `workflow/worker` SDK 把拉取轮询、槽位并发控制、独立心跳协程、失联自熔断、同工作流兄弟取消与结果幂等重报全部封装在 `worker.Run` 中。业务只需关注三件事：
 
 1. **解析输入与直接前置依赖**：`task.GetWorkflowInput()` 为工作流原始输入；`task.GetDependencies()[stepKey]` 为直接前置步骤的终态 `StepOutcome`（包含 `Status`、`Output`、`ErrorMessage`）。
-2. **响应 `ctx.Done()`**：工作流取消、到期、兄弟失败、本地心跳连续 19 秒失联或进程收到停机信号时，`ctx` 会被立即取消，Handler 应尽快停止下游调用并返回。
+2. **响应 `ctx.Done()`**：工作流取消、到期、兄弟失败、本地心跳连续 18 秒失联（1s 巡检在 18–19 秒内触发）或进程收到停机信号时，`ctx` 会被立即取消，Handler 应尽快停止下游调用并返回。
 3. **外部副作用做幂等**：遇到节点宕机或网络分区，步骤会在 20 秒后由其他 Worker 重试；对外写入（扣库存、发通知、写账单等）应以 `workflow_id + step_name + 业务操作标识` 作为幂等键。
 
 完整可执行 Worker 源码见 [examples/order/worker/main.go](examples/order/worker/main.go) 与 [examples/order/handlers.go](examples/order/handlers.go)（覆盖 4.2 全部 6 个步骤）：
@@ -692,7 +665,7 @@ func handleAggregate(ctx context.Context, task *workerpb.AssignedTask) (*anypb.A
 
 自研非 Go Worker 必须遵守的安全边界：
 
-1. **实例级失联防脑裂**：若连续 `< 20s`（推荐 `19s`）未收到覆盖在途执行的有效 `Heartbeat` 确认，立即取消本地全部在途任务，并**轮换生成新的 `instance_id`**，使旧会话彻底静默以便服务端按 20 秒门槛回收旧任务。
+1. **实例级失联防脑裂**：若连续 `< 20s`（Go SDK 采用 `18s` 阈值配合 1s 巡检，在 `18s–19s` 内触发）未收到覆盖在途执行的有效 `Heartbeat` 确认，立即取消本地全部在途任务，并**轮换生成新的 `instance_id`**，使旧会话彻底静默以便服务端按 20 秒门槛回收旧任务。
 2. **工作流剩余时间限制**：结合 `workflow_remaining_ms` 为本地执行设置截止时间，超时即中止。
 
 ---

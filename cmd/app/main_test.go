@@ -4,12 +4,10 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"workflow-server/cmd/internal/workertls"
 )
 
 func TestWorkerListenerAndRetentionValidation(t *testing.T) {
-	if _, _, err := prepareWorkerListener(":0", workertls.Files{}); err == nil || !strings.Contains(err.Error(), "non-loopback address requires mutual TLS") {
+	if _, _, err := prepareWorkerListener(":0", "", "", ""); err == nil || !strings.Contains(err.Error(), "non-loopback address requires mutual TLS") {
 		t.Fatalf("prepareWorkerListener(:0) err = %v, want non-loopback mutual TLS rejection", err)
 	}
 	for _, tc := range []struct {
