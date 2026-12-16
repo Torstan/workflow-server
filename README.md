@@ -67,7 +67,18 @@ go run ./examples/order/pipeline-demo
 
 正常情况下，终端 C 会先输出 `SUBMITTED workflow=<id>`，随后打印各步骤的 `status` / `policy` / `deps` 与最终 `TERMINAL status=SUCCEEDED` 输出。
 
-拿到 `<WorkflowID>` 后，可以直接在浏览器打开内嵌 Web 控制台 **`http://127.0.0.1:8080/`**（支持浏览工作流列表、基于内置模板新建工作流、查看实时 SVG DAG 执行图、主动取消及对失败节点原地重试），也可以通过 `curl` 体验统一 HTTP 接口：
+### 内嵌 Web 控制台（`http://127.0.0.1:8080/`）
+
+启动 `cmd/app` 后，直接在浏览器访问 **`http://127.0.0.1:8080/`** 即可使用零构建内嵌的 Web 控制台（单二进制同源托管，无额外前端构建或跨域配置）：
+
+![Workflow Server Web 控制台](docs/web-console.png)
+
+- **工作流列表与检索**：左侧按状态（`RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`）、`workflow type` 筛选及游标分页，并支持输入 `Workflow ID` 直达。
+- **动态创建工作流**：点击右上角 **`+ 新建 Workflow`**，支持表单与 JSON 模式编辑，内置 `examples/order` 6 步订单流水线模板。
+- **实时 DAG 图与步骤详情**：中央画布展示分层 SVG DAG（支持拖拽缩放、状态着色、`ALL_SETTLED` 标识与运行中自动轮询）；点击任意节点可在右侧查看尝试次数、依赖关系、错误信息与 `result` 载荷。
+- **主动取消与失败节点原地重试**：运行中支持一键取消工作流；工作流 `FAILED` 时支持在失败节点上发起原地重试，恢复未完成下游并保留已成功节点输出。
+
+也可以通过 `curl` 体验统一 HTTP 接口：
 
 ```bash
 # 分页查询工作流列表（支持 status / type / limit / cursor）
