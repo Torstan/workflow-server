@@ -67,9 +67,12 @@ go run ./examples/order/pipeline-demo
 
 正常情况下，终端 C 会先输出 `SUBMITTED workflow=<id>`，随后打印各步骤的 `status` / `policy` / `deps` 与最终 `TERMINAL status=SUCCEEDED` 输出。
 
-拿到 `<WorkflowID>` 后，即可直接通过 `curl` 体验统一 HTTP 创建、查询、DAG 详情、主动取消与 Worker 在线观测接口：
+拿到 `<WorkflowID>` 后，可以直接在浏览器打开内嵌 Web 控制台 **`http://127.0.0.1:8080/`**（支持浏览工作流列表、基于内置模板新建工作流、查看实时 SVG DAG 执行图、主动取消及对失败节点原地重试），也可以通过 `curl` 体验统一 HTTP 接口：
 
 ```bash
+# 分页查询工作流列表（支持 status / type / limit / cursor）
+curl -s "http://127.0.0.1:8080/v1/workflows?limit=20"
+
 # 按返回的 WorkflowID 查询状态与终态结果
 curl -s "http://127.0.0.1:8080/v1/workflows/<WorkflowID>"
 
@@ -78,6 +81,9 @@ curl -s "http://127.0.0.1:8080/v1/workflows/<WorkflowID>/detail"
 
 # 主动取消运行中的工作流及未完成步骤
 curl -s -X POST "http://127.0.0.1:8080/v1/workflows/<WorkflowID>/cancel"
+
+# 对 FAILED 工作流中的失败步骤发起原地重试并续跑（可选 {"timeout_ms":90000}）
+curl -s -X POST "http://127.0.0.1:8080/v1/workflows/<WorkflowID>/steps/<StepKey>/retry"
 
 # 查询指定 Worker 实例在线状态与最近心跳时间
 curl -s "http://127.0.0.1:8080/v1/workers/<InstanceID>"
@@ -95,9 +101,12 @@ PostgreSQL 仅由调度服务进程（如 `cmd/app`）直接访问；外部业�
 | -------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 适用场景             | 跨语言业务服务、按请求动态编排 DAG、前端查询实时 DAG 与运维观测（零 DB 依赖） | 需要自行组装调度服务进程（与 `cmd/app` 同级，内置 `Scheduler.Run` 与 Worker gRPC 服务）                                                                            |
 | 创建工作流           | `POST /v1/workflows`（JSON 动态 DAG 定义 + Base64 载荷）                    | `wf.Create(ctx, workflow.CreateRequest{...})`                                                                                                                        |
+| 分页列表查询         | `GET /v1/workflows`（支持 `status`/`type`/`limit`/`cursor`）                | `wf.List(ctx, workflow.ListRequest{...})`                                                                                                                            |
 | 查询状态与结果       | `GET /v1/workflows/{id}`                                                    | `wf.Get` / `wf.GetResult`                                                                                                                                          |
-| 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail`                                             | `wf.Detail(ctx, id)` 返回每个步骤状态、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）、步骤输出（`result`）与本地微秒级状态变更时间（`state_changed_at`） |
+| 步骤级实时进展与 DAG | `GET /v1/workflows/{id}/detail`                                             | `wf.Detail(ctx, id)` 返回每个步骤状态、类型/版本、尝试次数、前置依赖（`DependsOn`）、汇聚策略（`JoinPolicy`）、步骤输出（`result`）与状态变更时间（`state_changed_at`） |
 | 主动取消工作流       | `POST /v1/workflows/{id}/cancel` 原子取消工作流及未完成步骤                 | `wf.Cancel(ctx, id)` 原子取消工作流及未完成步骤                                                                                                                      |
+| 失败节点原地重试     | `POST /v1/workflows/{id}/steps/{step_key}/retry` 原地重试失败节点并续跑     | `wf.RetryStep(ctx, id, stepKey, req)` 重置失败节点与被级联取消的下游，已成功节点不重跑                                                                               |
+| Web 控制台           | 浏览器直连 `http://<HTTP_ADDR>/`（`cmd/app` 通过 `go:embed` 同源托管）      | 嵌入 `app.HTTPServer{WebUI: web.Handler()}`                                                                                                                          |
 | Worker 在线观测      | `GET /v1/workers/{instance_id}` 查询最近心跳时间与在线状态                  | `sched.GetWorkerStatus(ctx, instanceID)`                                                                                                                             |
 
 ---

@@ -48,9 +48,10 @@
 
 | 位置 | 职责与约束 |
 | --- | --- |
-| `cmd/app` | 后端组装入口（HTTP 入口、Worker gRPC 服务与 Scheduler 维护循环）。 |
+| `cmd/app` | 后端组装入口（HTTP 入口、内嵌 Web 控制台、Worker gRPC 服务与 Scheduler 维护循环）。 |
+| `web` | 零构建内嵌 Web 控制台（`go:embed` 静态页 + 分层 SVG DAG 视图，直调同源 `/v1/workflows*`）。 |
 | `examples/order` | [INTEGRATION.md](INTEGRATION.md) 对应的可执行订单业务接入示例（纯 HTTP 客户端、6 步动态 DAG 与 `ALL_SETTLED` 降级、`worker` 与无 DB 依赖的 `pipeline-demo` CLI）。 |
-| `business/app` | 工作流创建（`POST /v1/workflows`）、状态/详情查询、主动取消与 Worker 在线观测 HTTP 入口，直接通过公开 `workflow.Service` 使用引擎。 |
+| `business/app` | 工作流创建（`POST /v1/workflows`）、列表分页（`GET /v1/workflows`）、状态/详情查询、主动取消、失败节点重试（`POST /v1/workflows/{id}/steps/{step_key}/retry`）、Worker 在线观测与可选静态 Web UI 挂载 HTTP 入口，直接通过公开 `workflow.Service` 使用引擎。 |
 | `workflow` | 面向业务的零内部依赖 Workflow／Step 公共契约（`Service` 接口、类型与 sentinel 错误）及 protobuf 辅助入口。 |
 | `workflow/scheduler`、`workflow/scheduler/internal/store` | `*scheduler.Scheduler`（直接实现 `workflow.Service`）、维护循环、worker gRPC 协议与 PostgreSQL 所有权事务。 |
 | `workflow/worker` | worker SDK 的本地槽位、独立心跳、handler 取消与结果重报。 |

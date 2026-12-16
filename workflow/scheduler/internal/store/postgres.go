@@ -213,7 +213,8 @@ func (s *Postgres) CancelWorkflow(ctx context.Context, id string) (bool, error) 
 func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (workflow.Detail, error) {
 	rows, err := s.DB.Query(ctx, `SELECT w.id,w.workflow_type,w.workflow_version,w.status,
 		w.deadline_at,COALESCE(w.error_message,''),
-		t.task_key,t.status,COALESCE(t.error_message,''),t.result_type_url,t.result_data,
+		t.task_key,t.task_type,t.task_version,t.status,t.attempt,t.max_attempts,
+		COALESCE(t.error_message,''),t.result_type_url,t.result_data,
 		t.state_changed_at_us,t.join_policy,
 		COALESCE(ARRAY(
 			SELECT up.task_key
@@ -232,14 +233,16 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (workflow.Deta
 	found := false
 	for rows.Next() {
 		var info workflow.Info
-		var stepName, stepStatus, stepResultType, stepJoinPolicy *string
+		var stepName, stepType, stepStatus, stepResultType, stepJoinPolicy *string
+		var stepVersion, stepAttempt, stepMaxAttempts *int
 		var stepMsg string
 		var stepResultData []byte
 		var stepChangedAt *int64
 		var stepDeps []string
 		if err := rows.Scan(
 			&info.ID, &info.Type, &info.Version, &info.Status, &info.DeadlineAt, &info.ErrorMessage,
-			&stepName, &stepStatus, &stepMsg, &stepResultType, &stepResultData, &stepChangedAt, &stepJoinPolicy, &stepDeps,
+			&stepName, &stepType, &stepVersion, &stepStatus, &stepAttempt, &stepMaxAttempts,
+			&stepMsg, &stepResultType, &stepResultData, &stepChangedAt, &stepJoinPolicy, &stepDeps,
 		); err != nil {
 			return workflow.Detail{}, err
 		}
@@ -257,7 +260,11 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (workflow.Deta
 			}
 			detail.Steps = append(detail.Steps, workflow.Step{
 				Name:                    *stepName,
+				Type:                    *stepType,
+				Version:                 *stepVersion,
 				Status:                  workflow.Status(*stepStatus),
+				Attempt:                 *stepAttempt,
+				MaxAttempts:             *stepMaxAttempts,
 				Message:                 stepMsg,
 				Output:                  output,
 				DependsOn:               stepDeps,
@@ -273,4 +280,150 @@ func (s *Postgres) WorkflowDetail(ctx context.Context, id string) (workflow.Deta
 		return workflow.Detail{}, pgx.ErrNoRows
 	}
 	return detail, nil
+}
+
+// ListWorkflows queries workflows ordered by (created_at DESC, id DESC) with optional
+// status/type filters and keyset cursor pagination.
+func (s *Postgres) ListWorkflows(ctx context.Context, status workflow.Status, workflowType string, cursorAt *time.Time, cursorID string, limit int) ([]workflow.ListItem, bool, error) {
+	rows, err := s.DB.Query(ctx, `SELECT id,workflow_type,workflow_version,status,
+		created_at,deadline_at,completed_at,COALESCE(error_message,'')
+		FROM workflow
+		WHERE ($1='' OR status=$1)
+			AND ($2='' OR workflow_type=$2)
+			AND ($3::timestamptz IS NULL OR (created_at,id)<($3,$4))
+		ORDER BY created_at DESC,id DESC
+		LIMIT $5`, string(status), workflowType, cursorAt, cursorID, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	items := make([]workflow.ListItem, 0, min(limit, 32))
+	hasMore := false
+	for rows.Next() {
+		var item workflow.ListItem
+		if err := rows.Scan(
+			&item.ID, &item.Type, &item.Version, &item.Status,
+			&item.CreatedAt, &item.DeadlineAt, &item.CompletedAt, &item.ErrorMessage,
+		); err != nil {
+			return nil, false, err
+		}
+		if len(items) == limit {
+			hasMore = true
+			break
+		}
+		items = append(items, item)
+	}
+	return items, hasMore, rows.Err()
+}
+
+// RetryFailedStep atomically resets a FAILED step in a FAILED workflow to READY,
+// restores cascade-CANCELLED steps according to their dependency readiness, and
+// transitions the workflow back to RUNNING while preserving workflow->task lock order.
+func (s *Postgres) RetryFailedStep(ctx context.Context, workflowID, stepKey string, timeout time.Duration) error {
+	var timeoutUS int64
+	if timeout > 0 {
+		timeoutUS = max(int64(1), timeout.Microseconds())
+	}
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var wfStatus workflow.Status
+		if err := tx.QueryRow(ctx, `SELECT status FROM workflow WHERE id=$1 FOR UPDATE`, workflowID).Scan(&wfStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return workflow.ErrWorkflowNotFound
+			}
+			return err
+		}
+		if wfStatus != workflow.Failed {
+			return fmt.Errorf("%w: workflow status is %s", workflow.ErrRetryConflict, wfStatus)
+		}
+
+		rows, err := tx.Query(ctx, `SELECT id,task_key,status FROM task WHERE workflow_id=$1 ORDER BY id FOR UPDATE`, workflowID)
+		if err != nil {
+			return err
+		}
+		var targetID string
+		var targetStatus workflow.Status
+		found := false
+		for rows.Next() {
+			var id, key string
+			var st workflow.Status
+			if err := rows.Scan(&id, &key, &st); err != nil {
+				rows.Close()
+				return err
+			}
+			if key == stepKey {
+				targetID = id
+				targetStatus = st
+				found = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if !found {
+			return workflow.ErrStepNotFound
+		}
+		if targetStatus != workflow.Failed {
+			return fmt.Errorf("%w: step %q status is %s", workflow.ErrRetryConflict, stepKey, targetStatus)
+		}
+
+		var otherFatalFailed bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM task t
+			WHERE t.workflow_id=$1 AND t.id<>$2 AND t.status='FAILED'
+				AND (
+					NOT EXISTS (SELECT 1 FROM task_dependency d WHERE d.depends_on_task_id=t.id)
+					OR EXISTS (SELECT 1 FROM task_dependency d JOIN task c ON c.id=d.task_id WHERE d.depends_on_task_id=t.id AND c.join_policy<>'ALL_SETTLED')
+				)
+		)`, workflowID, targetID).Scan(&otherFatalFailed); err != nil {
+			return err
+		}
+		if otherFatalFailed {
+			return fmt.Errorf("%w: another fatal failed step remains in workflow", workflow.ErrRetryConflict)
+		}
+
+		var settledDownstream bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM task_dependency d
+			JOIN task c ON c.id=d.task_id
+			WHERE d.depends_on_task_id=$1 AND c.status IN ('SUCCEEDED','FAILED')
+		)`, targetID).Scan(&settledDownstream); err != nil {
+			return err
+		}
+		if settledDownstream {
+			return fmt.Errorf("%w: downstream step already settled for %q", workflow.ErrRetryConflict, stepKey)
+		}
+
+		if _, err := tx.Exec(ctx, `UPDATE workflow SET
+			status='RUNNING',running_tasks=0,error_message=NULL,completed_at=NULL,
+			result_type_url=NULL,result_data=NULL,updated_at=clock_timestamp(),
+			deadline_at=CASE
+				WHEN $2::bigint>0 THEN clock_timestamp()+($2::bigint*interval '1 microsecond')
+				WHEN deadline_at>clock_timestamp() THEN deadline_at
+				ELSE clock_timestamp()+GREATEST(deadline_at-created_at,interval '1 second')
+			END
+			WHERE id=$1`, workflowID, timeoutUS); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE task SET
+			status=CASE WHEN id=$2 THEN 'READY' ELSE 'BLOCKED' END,
+			max_attempts=CASE WHEN id=$2 THEN GREATEST(max_attempts,attempt)+1 ELSE GREATEST(max_attempts,attempt+1) END,
+			lease_owner=NULL,execution_id=NULL,lease_expires_at=NULL,
+			error_message=NULL,receipt_error_message=NULL,
+			result_type_url=NULL,result_data=NULL,completed_at=NULL,
+			state_changed_at_us=`+stateTimeSQL+`
+			WHERE workflow_id=$1 AND (id=$2 OR status='CANCELLED')`, workflowID, targetID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE task t SET
+			status='READY',state_changed_at_us=`+stateTimeSQL+`
+			WHERE t.workflow_id=$1 AND t.status='BLOCKED'
+				AND NOT EXISTS (
+					SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.depends_on_task_id
+					WHERE d.task_id=t.id AND (
+						(t.join_policy='ALL_SUCCEEDED' AND p.status<>'SUCCEEDED')
+						OR (t.join_policy='ALL_SETTLED' AND p.status NOT IN ('SUCCEEDED','FAILED'))
+					)
+				)`, workflowID)
+		return err
+	})
 }

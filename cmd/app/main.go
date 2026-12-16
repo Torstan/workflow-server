@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"workflow-server/business/app"
+	"workflow-server/web"
 	"workflow-server/workflow/scheduler"
 )
 
@@ -77,7 +78,7 @@ func run() error {
 	sched := scheduler.NewPostgres(pool)
 	srv := &http.Server{
 		Addr:              getenv("HTTP_ADDR", ":8080"),
-		Handler:           (&app.HTTPServer{Workflow: sched, WorkerStatus: sched}).Handler(),
+		Handler:           (&app.HTTPServer{Workflow: sched, WorkerStatus: sched, WebUI: web.Handler()}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,

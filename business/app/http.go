@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"workflow-server/workflow"
@@ -15,6 +16,7 @@ import (
 
 const (
 	maxCreateBodyBytes = 4 << 20
+	maxRetryBodyBytes  = 64 << 10
 	rfc3339Micro       = "2006-01-02T15:04:05.000000Z07:00"
 )
 
@@ -26,6 +28,7 @@ type WorkerStatusReader interface {
 type HTTPServer struct {
 	Workflow     workflow.Service
 	WorkerStatus WorkerStatusReader // optional; nil leaves GET /v1/workers/{instance_id} unregistered
+	WebUI        http.Handler       // optional; nil leaves GET / and GET /assets/* unregistered
 	Log          *slog.Logger
 }
 
@@ -56,7 +59,11 @@ type httpCreateWorkflow struct {
 
 type httpWorkflowStep struct {
 	Name           string              `json:"name"`
+	Type           string              `json:"type,omitempty"`
+	Version        int                 `json:"version,omitempty"`
 	Status         workflow.Status     `json:"status"`
+	Attempt        int                 `json:"attempt"`
+	MaxAttempts    int                 `json:"max_attempts,omitempty"`
 	Message        string              `json:"message,omitempty"`
 	Result         *httpEnvelope       `json:"result,omitempty"`
 	DependsOn      []string            `json:"depends_on"`
@@ -64,14 +71,31 @@ type httpWorkflowStep struct {
 	StateChangedAt string              `json:"state_changed_at,omitempty"`
 }
 
+type httpWorkflowListItem struct {
+	WorkflowID   string          `json:"workflow_id"`
+	Type         string          `json:"type"`
+	Version      int             `json:"version"`
+	Status       workflow.Status `json:"status"`
+	CreatedAt    time.Time       `json:"created_at"`
+	DeadlineAt   time.Time       `json:"deadline_at"`
+	CompletedAt  *time.Time      `json:"completed_at,omitempty"`
+	ErrorMessage string          `json:"error_message,omitempty"`
+}
+
 func (s *HTTPServer) Handler() http.Handler {
 	m := http.NewServeMux()
+	m.HandleFunc("GET /v1/workflows", s.listWorkflows)
 	m.HandleFunc("POST /v1/workflows", s.createWorkflow)
 	m.HandleFunc("GET /v1/workflows/{id}", s.getWorkflow)
 	m.HandleFunc("GET /v1/workflows/{id}/detail", s.getWorkflowDetail)
 	m.HandleFunc("POST /v1/workflows/{id}/cancel", s.cancelWorkflow)
+	m.HandleFunc("POST /v1/workflows/{id}/steps/{step_key}/retry", s.retryWorkflowStep)
 	if s.WorkerStatus != nil {
 		m.HandleFunc("GET /v1/workers/{instance_id}", s.getWorkerStatus)
+	}
+	if s.WebUI != nil {
+		m.Handle("GET /{$}", s.WebUI)
+		m.Handle("GET /assets/", s.WebUI)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -98,11 +122,13 @@ func (s *HTTPServer) writeServiceError(w http.ResponseWriter, r *http.Request, o
 	http.Error(w, msg, http.StatusInternalServerError)
 }
 
-func (s *HTTPServer) createWorkflow(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxCreateBodyBytes)
-	var q httpCreateWorkflow
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, allowEmpty bool, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
-	err := dec.Decode(&q)
+	err := dec.Decode(dst)
+	if allowEmpty && errors.Is(err, io.EOF) {
+		return true
+	}
 	if err == nil {
 		var trailing any
 		if tailErr := dec.Decode(&trailing); !errors.Is(tailErr, io.EOF) {
@@ -115,9 +141,17 @@ func (s *HTTPServer) createWorkflow(w http.ResponseWriter, r *http.Request) {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			return
+			return false
 		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (s *HTTPServer) createWorkflow(w http.ResponseWriter, r *http.Request) {
+	var q httpCreateWorkflow
+	if !decodeJSONBody(w, r, maxCreateBodyBytes, false, &q) {
 		return
 	}
 	if q.TimeoutMS <= 0 || q.TimeoutMS > math.MaxInt64/int64(time.Millisecond) {
@@ -196,7 +230,8 @@ func (s *HTTPServer) getWorkflowDetail(w http.ResponseWriter, r *http.Request) {
 			changedAt = time.UnixMicro(step.StateChangedAtUnixMicro).Local().Format(rfc3339Micro)
 		}
 		steps[i] = httpWorkflowStep{
-			Name: step.Name, Status: step.Status, Message: step.Message, Result: res,
+			Name: step.Name, Type: step.Type, Version: step.Version, Status: step.Status,
+			Attempt: step.Attempt, MaxAttempts: step.MaxAttempts, Message: step.Message, Result: res,
 			DependsOn: deps, JoinPolicy: step.JoinPolicy, StateChangedAt: changedAt,
 		}
 	}
@@ -226,6 +261,88 @@ func (s *HTTPServer) cancelWorkflow(w http.ResponseWriter, r *http.Request) {
 		WorkflowID string `json:"workflow_id"`
 		Cancelled  bool   `json:"cancelled"`
 	}{WorkflowID: id, Cancelled: cancelled})
+}
+
+func (s *HTTPServer) listWorkflows(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	req := workflow.ListRequest{
+		Status: workflow.Status(q.Get("status")),
+		Type:   q.Get("type"),
+		Cursor: q.Get("cursor"),
+	}
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			http.Error(w, "limit must be an integer", http.StatusBadRequest)
+			return
+		}
+		req.Limit = limit
+	}
+	res, err := s.Workflow.List(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, workflow.ErrInvalidWorkflow) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.writeServiceError(w, r, "list workflows", "workflow list failed", err)
+		return
+	}
+	items := make([]httpWorkflowListItem, len(res.Items))
+	for i, it := range res.Items {
+		items[i] = httpWorkflowListItem{
+			WorkflowID:   it.ID,
+			Type:         it.Type,
+			Version:      it.Version,
+			Status:       it.Status,
+			CreatedAt:    it.CreatedAt.UTC(),
+			DeadlineAt:   it.DeadlineAt.UTC(),
+			ErrorMessage: it.ErrorMessage,
+		}
+		if it.CompletedAt != nil {
+			utc := it.CompletedAt.UTC()
+			items[i].CompletedAt = &utc
+		}
+	}
+	s.writeJSON(w, http.StatusOK, struct {
+		Workflows  []httpWorkflowListItem `json:"workflows"`
+		NextCursor string                 `json:"next_cursor,omitempty"`
+	}{Workflows: items, NextCursor: res.NextCursor})
+}
+
+func (s *HTTPServer) retryWorkflowStep(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	stepKey := r.PathValue("step_key")
+	var body struct {
+		TimeoutMS int64 `json:"timeout_ms"`
+	}
+	if !decodeJSONBody(w, r, maxRetryBodyBytes, true, &body) {
+		return
+	}
+	if body.TimeoutMS < 0 || body.TimeoutMS > math.MaxInt64/int64(time.Millisecond) {
+		http.Error(w, "timeout_ms must be >= 0 and within duration range", http.StatusBadRequest)
+		return
+	}
+	err := s.Workflow.RetryStep(r.Context(), id, stepKey, workflow.RetryStepRequest{
+		Timeout: time.Duration(body.TimeoutMS) * time.Millisecond,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, workflow.ErrInvalidWorkflow):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, workflow.ErrStepNotFound):
+			http.Error(w, "workflow step not found", http.StatusNotFound)
+		case errors.Is(err, workflow.ErrRetryConflict):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			s.writeServiceError(w, r, "retry workflow step", "workflow step retry failed", err)
+		}
+		return
+	}
+	s.writeJSON(w, http.StatusOK, struct {
+		WorkflowID string          `json:"workflow_id"`
+		StepName   string          `json:"step_name"`
+		Status     workflow.Status `json:"status"`
+	}{WorkflowID: id, StepName: stepKey, Status: workflow.Running})
 }
 
 func (s *HTTPServer) getWorkerStatus(w http.ResponseWriter, r *http.Request) {

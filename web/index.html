@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Workflow Server Console</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span class="brand-name">Workflow Server</span>
+        <span class="brand-sub">DAG Console</span>
+      </div>
+      <div class="topbar-workflow" id="active-workflow-bar">
+        <span class="muted">从左侧选择一个工作流，或新建工作流</span>
+      </div>
+      <div class="topbar-actions">
+        <label class="poll-toggle" title="工作流运行中每秒自动刷新">
+          <input type="checkbox" id="auto-poll-checkbox" checked />
+          <span>自动轮询</span>
+        </label>
+        <button class="btn btn-secondary" id="btn-refresh" type="button">刷新</button>
+        <button class="btn btn-danger" id="btn-cancel-wf" type="button" hidden>取消工作流</button>
+        <button class="btn btn-primary" id="btn-open-create" type="button">+ 新建 Workflow</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-controls">
+          <form class="jump-form" id="jump-form">
+            <input type="text" id="jump-id-input" placeholder="输入 Workflow ID 直达..." autocomplete="off" />
+            <button class="btn btn-secondary btn-sm" type="submit">查询</button>
+          </form>
+          <input type="text" id="filter-type-input" placeholder="按 workflow type 精确筛选..." autocomplete="off" />
+          <div class="status-filters" id="status-filters">
+            <button class="chip active" data-status="" type="button">全部</button>
+            <button class="chip" data-status="RUNNING" type="button">RUNNING</button>
+            <button class="chip" data-status="SUCCEEDED" type="button">SUCCEEDED</button>
+            <button class="chip" data-status="FAILED" type="button">FAILED</button>
+            <button class="chip" data-status="CANCELLED" type="button">CANCELLED</button>
+          </div>
+        </div>
+        <div class="workflow-list" id="workflow-list">
+          <div class="empty-state">加载中...</div>
+        </div>
+        <div class="sidebar-footer">
+          <button class="btn btn-secondary btn-full" id="btn-load-more" type="button" hidden>加载更多</button>
+        </div>
+      </aside>
+
+      <main class="canvas-pane">
+        <div class="canvas-toolbar">
+          <div class="legend">
+            <span class="legend-item"><i class="dot st-BLOCKED"></i>BLOCKED</span>
+            <span class="legend-item"><i class="dot st-READY"></i>READY</span>
+            <span class="legend-item"><i class="dot st-WAITING"></i>WAITING</span>
+            <span class="legend-item"><i class="dot st-RUNNING"></i>RUNNING</span>
+            <span class="legend-item"><i class="dot st-SUCCEEDED"></i>SUCCEEDED</span>
+            <span class="legend-item"><i class="dot st-FAILED"></i>FAILED</span>
+            <span class="legend-item"><i class="dot st-CANCELLED"></i>CANCELLED</span>
+          </div>
+          <div class="zoom-controls">
+            <button class="btn btn-secondary btn-sm" id="btn-zoom-out" type="button" title="缩小">−</button>
+            <button class="btn btn-secondary btn-sm" id="btn-zoom-fit" type="button" title="适应画布">适应</button>
+            <button class="btn btn-secondary btn-sm" id="btn-zoom-in" type="button" title="放大">+</button>
+          </div>
+        </div>
+        <div class="dag-stage" id="dag-stage">
+          <div class="empty-state" id="dag-empty">选择或创建一个 Workflow 以查看实时 DAG 执行图</div>
+        </div>
+      </main>
+
+      <aside class="inspector" id="inspector-pane">
+        <div class="inspector-tabs">
+          <button class="tab active" data-tab="step" type="button">步骤详情</button>
+          <button class="tab" data-tab="workflow" type="button">工作流摘要</button>
+        </div>
+        <div class="inspector-body" id="inspector-body">
+          <div class="empty-state">点击 DAG 中的任意节点查看状态、输出与重试操作</div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="create-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="create-modal-title">
+      <div class="modal-header">
+        <h2 id="create-modal-title">新建 Workflow</h2>
+        <div class="modal-header-right">
+          <select id="template-select" aria-label="选择模板">
+            <option value="order">模板：examples/order（6步订单流水线）</option>
+            <option value="simple">模板：简单 2 步串行</option>
+            <option value="blank">模板：空白 DAG</option>
+          </select>
+          <div class="mode-switch">
+            <button class="btn btn-sm active" id="btn-mode-form" type="button">表单模式</button>
+            <button class="btn btn-sm" id="btn-mode-json" type="button">JSON 模式</button>
+          </div>
+          <button class="btn-icon" id="btn-close-create" type="button" aria-label="关闭">✕</button>
+        </div>
+      </div>
+
+      <div class="modal-body">
+        <div id="create-error" class="alert-error" hidden></div>
+
+        <div id="create-form-panel">
+          <div class="form-grid">
+            <label>
+              <span>Workflow Type</span>
+              <input type="text" id="wf-type" maxlength="64" placeholder="order.pipeline" />
+            </label>
+            <label>
+              <span>Version</span>
+              <input type="number" id="wf-version" value="1" />
+            </label>
+            <label>
+              <span>Priority</span>
+              <input type="number" id="wf-priority" value="10" />
+            </label>
+            <label>
+              <span>Max Concurrency *</span>
+              <input type="number" id="wf-max-concurrency" min="1" value="2" />
+            </label>
+            <label>
+              <span>Timeout (ms) *</span>
+              <input type="number" id="wf-timeout-ms" min="1" value="90000" />
+            </label>
+            <label>
+              <span>Result Task Key</span>
+              <input type="text" id="wf-result-task-key" maxlength="128" placeholder="可选，如 dispatch" />
+            </label>
+          </div>
+
+          <div class="payload-grid">
+            <div class="payload-box">
+              <div class="payload-header">
+                <span>Workflow Input（可选）</span>
+                <select id="wf-input-encoding">
+                  <option value="utf8">UTF-8 / JSON 文本（自动 Base64）</option>
+                  <option value="base64">原始 Base64</option>
+                </select>
+              </div>
+              <input type="text" id="wf-input-type-url" placeholder="type_url，如 type.googleapis.com/order.v1.OrderRequest" />
+              <textarea id="wf-input-payload" rows="2" placeholder='载荷内容，如 {"order_id":"ord-1001","user_id":"usr-42","vip":true}'></textarea>
+            </div>
+            <div class="payload-box">
+              <div class="payload-header">
+                <span>Timeout Fallback（可选）</span>
+                <select id="wf-fallback-encoding">
+                  <option value="utf8">UTF-8 / JSON 文本（自动 Base64）</option>
+                  <option value="base64">原始 Base64</option>
+                </select>
+              </div>
+              <input type="text" id="wf-fallback-type-url" placeholder="type_url，如 type.googleapis.com/order.v1.OrderFallback" />
+              <textarea id="wf-fallback-payload" rows="2" placeholder='超时兜底载荷，如 {"status":"degraded","reason":"workflow timeout"}'></textarea>
+            </div>
+          </div>
+
+          <div class="tasks-section">
+            <div class="tasks-header">
+              <span>DAG 步骤定义（Tasks）</span>
+              <button class="btn btn-secondary btn-sm" id="btn-add-task" type="button">+ 添加步骤</button>
+            </div>
+            <div class="tasks-table-wrap">
+              <table class="tasks-table">
+                <thead>
+                  <tr>
+                    <th>Key *</th>
+                    <th>Type *</th>
+                    <th>Ver *</th>
+                    <th>Depends On（逗号分隔）</th>
+                    <th>Join Policy</th>
+                    <th>Priority</th>
+                    <th>Max Attempts</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="tasks-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="create-json-panel" hidden>
+          <p class="muted hint">直接编辑发送到 <code>POST /v1/workflows</code> 的请求体 JSON（<code>payload</code> 字段为标准 Base64）：</p>
+          <textarea id="create-json-editor" class="json-editor" spellcheck="false"></textarea>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="btn-cancel-create" type="button">取消</button>
+        <button class="btn btn-primary" id="btn-submit-create" type="button">提交创建</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

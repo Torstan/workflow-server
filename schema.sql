@@ -137,6 +137,7 @@ COMMENT ON COLUMN task_dependency.depends_on_task_id IS
 
 CREATE INDEX IF NOT EXISTS idx_workflow_deadline ON workflow(deadline_at) WHERE status='RUNNING';
 CREATE INDEX IF NOT EXISTS idx_workflow_completed ON workflow(completed_at,id) WHERE completed_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_workflow_created ON workflow(created_at DESC,id DESC);
 
 CREATE TABLE IF NOT EXISTS worker_session (
   instance_id text PRIMARY KEY,

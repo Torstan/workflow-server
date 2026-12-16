@@ -26,10 +26,14 @@ const (
 )
 
 var (
-	// ErrWorkflowNotFound is returned by Get, GetResult, Detail, and Cancel for an unknown workflow ID.
+	// ErrWorkflowNotFound is returned by Get, GetResult, Detail, Cancel, and RetryStep for an unknown workflow ID.
 	ErrWorkflowNotFound = errors.New("workflow not found")
-	// ErrInvalidWorkflow is returned by Create when the workflow definition or DAG is invalid.
+	// ErrInvalidWorkflow is returned by Create, List, and RetryStep when parameters or the DAG are invalid.
 	ErrInvalidWorkflow = errors.New("invalid workflow")
+	// ErrStepNotFound is returned by RetryStep when the named step does not exist in the workflow.
+	ErrStepNotFound = errors.New("workflow step not found")
+	// ErrRetryConflict is returned by RetryStep when the workflow or step is not in a retryable FAILED state.
+	ErrRetryConflict = errors.New("workflow or step is not retryable")
 )
 
 type ProtoEnvelope struct {
@@ -71,12 +75,16 @@ type Result struct {
 }
 
 type Step struct {
-	Name       string
-	Status     Status
-	Message    string
-	Output     ProtoEnvelope
-	DependsOn  []string
-	JoinPolicy JoinPolicy
+	Name        string
+	Type        string
+	Version     int
+	Status      Status
+	Attempt     int
+	MaxAttempts int
+	Message     string
+	Output      ProtoEnvelope
+	DependsOn   []string
+	JoinPolicy  JoinPolicy
 	// StateChangedAtUnixMicro is when the step last entered its current status.
 	StateChangedAtUnixMicro int64
 }
@@ -86,10 +94,39 @@ type Detail struct {
 	Steps []Step
 }
 
+type ListRequest struct {
+	Status Status
+	Type   string
+	Limit  int
+	Cursor string
+}
+
+type ListItem struct {
+	ID           string
+	Type         string
+	Version      int
+	Status       Status
+	CreatedAt    time.Time
+	DeadlineAt   time.Time
+	CompletedAt  *time.Time
+	ErrorMessage string
+}
+
+type ListResult struct {
+	Items      []ListItem
+	NextCursor string
+}
+
+type RetryStepRequest struct {
+	Timeout time.Duration
+}
+
 type Service interface {
 	Create(context.Context, CreateRequest) (string, error)
 	Get(context.Context, string) (Info, error)
 	GetResult(context.Context, string) (Result, error)
 	Cancel(context.Context, string) (bool, error)
 	Detail(context.Context, string) (Detail, error)
+	List(context.Context, ListRequest) (ListResult, error)
+	RetryStep(ctx context.Context, workflowID, stepKey string, req RetryStepRequest) error
 }

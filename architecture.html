@@ -173,24 +173,24 @@
         <text class="edge-label" x="439" y="486">处理期限、回收执行与清理</text>
         <text class="edge-label mono" x="443" y="79">POST /v1/workflows</text>
         <text class="edge-label mono" x="443" y="98">202 + workflow_id</text>
-        <text class="edge-label mono query-label" x="662" y="79">GET /v1/workflows/{id}[/detail] · /v1/workers/{id}</text>
-        <text class="edge-label query-label" x="662" y="98">POST /v1/workflows/{id}/cancel · 200 状态/取消/活性</text>
+        <text class="edge-label mono query-label" x="662" y="79">GET /v1/workflows[/{id}[/detail]] · /v1/workers/{id}</text>
+        <text class="edge-label query-label" x="662" y="98">POST .../cancel · .../steps/{key}/retry · Web UI (/)</text>
         <text class="edge-label mono" x="543" y="235">Create</text>
-        <text class="edge-label mono query-label" x="697" y="235">GetResult / Detail / Cancel</text>
+        <text class="edge-label mono query-label" x="697" y="235">List / GetResult / Detail / Cancel / RetryStep</text>
         <text class="edge-label mono query-label" x="918" y="277">GetWorkerStatus</text>
-        <text class="edge-label" x="543" y="357">创建、查询、取消</text>
+        <text class="edge-label" x="543" y="357">创建、列表、查询、取消、重试</text>
         <text class="edge-label" x="710" y="415" text-anchor="middle">工作流读写</text>
         <text class="edge-label" x="969" y="536">读写调度状态</text>
 
-        <a class="node" href="#submission" aria-label="业务调用方，查看提交与查询">
+        <a class="node" href="#submission" aria-label="业务调用方与浏览器，查看提交与查询">
           <rect x="392" y="12" width="276" height="48" rx="4"/>
-          <text class="node-title" x="408" y="32">业务调用方</text>
-          <text class="sub" x="408" y="53">仅经 HTTP 通信，保存 workflow_id</text>
+          <text class="node-title" x="408" y="32">业务调用方 / 浏览器</text>
+          <text class="sub" x="408" y="53">仅经 HTTP 通信，支持内嵌 Web 控制台</text>
         </a>
-        <a class="node" href="#submission" aria-label="HTTPServer，查看业务创建、查询、取消和 Worker 观测入口">
+        <a class="node" href="#submission" aria-label="HTTPServer，查看业务创建、列表、查询、取消、重试、Web UI 和 Worker 观测入口">
           <rect x="392" y="123" width="276" height="48" rx="4"/>
-          <text class="node-title mono" x="408" y="143">HTTPServer</text>
-          <text class="sub" x="408" y="164">business/app · 创建 · 查询 · 取消 · 观测</text>
+          <text class="node-title mono" x="408" y="143">HTTPServer + web</text>
+          <text class="sub" x="408" y="164">business/app · REST API · 内嵌 Web UI</text>
         </a>
         <a class="node" href="#submission" aria-label="workflow.Service，查看进程内接口">
           <rect x="392" y="290" width="276" height="48" rx="4"/>

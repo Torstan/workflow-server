@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"workflow-server/web"
 	"workflow-server/workflow"
 )
 
@@ -27,6 +28,8 @@ type stubWorkflowService struct {
 	getResult func(context.Context, string) (workflow.Result, error)
 	detail    func(context.Context, string) (workflow.Detail, error)
 	cancel    func(context.Context, string) (bool, error)
+	list      func(context.Context, workflow.ListRequest) (workflow.ListResult, error)
+	retryStep func(context.Context, string, string, workflow.RetryStepRequest) error
 }
 
 func (s stubWorkflowService) Create(ctx context.Context, r workflow.CreateRequest) (string, error) {
@@ -40,6 +43,12 @@ func (s stubWorkflowService) Detail(ctx context.Context, id string) (workflow.De
 }
 func (s stubWorkflowService) Cancel(ctx context.Context, id string) (bool, error) {
 	return s.cancel(ctx, id)
+}
+func (s stubWorkflowService) List(ctx context.Context, r workflow.ListRequest) (workflow.ListResult, error) {
+	return s.list(ctx, r)
+}
+func (s stubWorkflowService) RetryStep(ctx context.Context, id, stepKey string, r workflow.RetryStepRequest) error {
+	return s.retryStep(ctx, id, stepKey, r)
 }
 
 type stubWorkerStatusFunc func(context.Context, string) (time.Time, bool, error)
@@ -77,7 +86,7 @@ func TestHTTPWorkflowCreateValidationAndErrorMapping(t *testing.T) {
 		method, body string
 		want         int
 	}{
-		{http.MethodGet, "", http.StatusMethodNotAllowed},
+		{http.MethodDelete, "", http.StatusMethodNotAllowed},
 		{http.MethodPost, `{bad-json`, http.StatusBadRequest},
 		{http.MethodPost, `{"max_concurrency":1,"timeout_ms":1000,"tasks":[{"key":"s","type":"t","version":1}]}{"trailing":true}`, http.StatusBadRequest},
 		{http.MethodPost, `{"max_concurrency":1,"timeout_ms":0,"tasks":[{"key":"s","type":"t","version":1}]}`, http.StatusBadRequest},
@@ -144,12 +153,16 @@ func TestHTTPWorkflowCreateValidationAndErrorMapping(t *testing.T) {
 		getResult: func(context.Context, string) (workflow.Result, error) { return workflow.Result{}, dbErr },
 		detail:    func(context.Context, string) (workflow.Detail, error) { return workflow.Detail{}, dbErr },
 		cancel:    func(context.Context, string) (bool, error) { return false, dbErr },
+		list:      func(context.Context, workflow.ListRequest) (workflow.ListResult, error) { return workflow.ListResult{}, dbErr },
+		retryStep: func(context.Context, string, string, workflow.RetryStepRequest) error { return dbErr },
 	}, stubWorkerStatusFunc(func(context.Context, string) (time.Time, bool, error) { return time.Time{}, false, dbErr }))
 	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/v1/workflows", ""},
 		{http.MethodPost, "/v1/workflows", `{"max_concurrency":1,"timeout_ms":1000,"tasks":[{"key":"s","type":"t","version":1}]}`},
 		{http.MethodGet, "/v1/workflows/wf-1", ""},
 		{http.MethodGet, "/v1/workflows/wf-1/detail", ""},
 		{http.MethodPost, "/v1/workflows/wf-1/cancel", ""},
+		{http.MethodPost, "/v1/workflows/wf-1/steps/s/retry", ""},
 		{http.MethodGet, "/v1/workers/w-1", ""},
 	} {
 		rec := serveReq(errH, tc.method, tc.path, tc.body)
@@ -292,5 +305,114 @@ func TestHTTPQueryAndCancelWireContracts(t *testing.T) {
 	}
 	if parsed.Steps[1].Result != nil {
 		t.Fatalf("join step without output must omit result, got %+v", parsed.Steps[1].Result)
+	}
+}
+
+func TestHTTPListRetryAndEmbeddedWebUI(t *testing.T) {
+	createdAt := time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)
+	deadlineAt := createdAt.Add(time.Minute)
+	completedAt := createdAt.Add(15 * time.Second)
+	var gotListReq workflow.ListRequest
+	var gotRetryID, gotRetryStep string
+	var gotRetryReq workflow.RetryStepRequest
+
+	h := (&HTTPServer{
+		Workflow: stubWorkflowService{
+			list: func(_ context.Context, r workflow.ListRequest) (workflow.ListResult, error) {
+				gotListReq = r
+				if r.Cursor == "bad" {
+					return workflow.ListResult{}, fmt.Errorf("%w: invalid list cursor", workflow.ErrInvalidWorkflow)
+				}
+				return workflow.ListResult{
+					Items: []workflow.ListItem{{
+						ID: "wf-1", Type: "order.pipeline", Version: 1, Status: workflow.Failed,
+						CreatedAt: createdAt, DeadlineAt: deadlineAt, CompletedAt: &completedAt, ErrorMessage: "task failed",
+					}},
+					NextCursor: "cur-2",
+				}, nil
+			},
+			retryStep: func(_ context.Context, id, stepKey string, r workflow.RetryStepRequest) error {
+				gotRetryID, gotRetryStep, gotRetryReq = id, stepKey, r
+				switch id {
+				case "missing-wf":
+					return workflow.ErrWorkflowNotFound
+				case "missing-step":
+					return workflow.ErrStepNotFound
+				case "conflict":
+					return fmt.Errorf("%w: workflow status is RUNNING", workflow.ErrRetryConflict)
+				default:
+					return nil
+				}
+			},
+			detail: func(_ context.Context, id string) (workflow.Detail, error) {
+				return workflow.Detail{
+					Info: workflow.Info{ID: id, Type: "order.pipeline", Version: 1, Status: workflow.Failed, DeadlineAt: deadlineAt},
+					Steps: []workflow.Step{{
+						Name: "coupon", Type: "order.coupon", Version: 2, Status: workflow.Failed,
+						Attempt: 1, MaxAttempts: 1, JoinPolicy: workflow.JoinPolicyAllSucceeded,
+					}},
+				}, nil
+			},
+		},
+		WebUI: web.Handler(),
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}).Handler()
+
+	rec := serveReq(h, http.MethodGet, "/v1/workflows?status=FAILED&type=order.pipeline&limit=10&cursor=abc", "")
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET /v1/workflows = (HTTP %d, %s)", rec.Code, rec.Body.String())
+	}
+	if gotListReq != (workflow.ListRequest{Status: workflow.Failed, Type: "order.pipeline", Limit: 10, Cursor: "abc"}) {
+		t.Fatalf("list request = %+v", gotListReq)
+	}
+	if !strings.Contains(rec.Body.String(), `"workflow_id":"wf-1"`) || !strings.Contains(rec.Body.String(), `"next_cursor":"cur-2"`) {
+		t.Fatalf("list body = %s", rec.Body.String())
+	}
+	if rec := serveReq(h, http.MethodGet, "/v1/workflows?limit=abc", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid limit = HTTP %d, want 400", rec.Code)
+	}
+	if rec := serveReq(h, http.MethodGet, "/v1/workflows?cursor=bad", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid cursor = HTTP %d, want 400", rec.Code)
+	}
+
+	if rec := serveReq(h, http.MethodPost, "/v1/workflows/wf-1/steps/coupon/retry", ""); rec.Code != http.StatusOK || gotRetryID != "wf-1" || gotRetryStep != "coupon" || gotRetryReq.Timeout != 0 {
+		t.Fatalf("empty body retry = (HTTP %d, id=%s, step=%s, req=%+v)", rec.Code, gotRetryID, gotRetryStep, gotRetryReq)
+	}
+	if rec := serveReq(h, http.MethodPost, "/v1/workflows/wf-1/steps/coupon/retry", `{"timeout_ms":45000}`); rec.Code != http.StatusOK || gotRetryReq.Timeout != 45*time.Second {
+		t.Fatalf("timeout retry = (HTTP %d, req=%+v)", rec.Code, gotRetryReq)
+	}
+	for _, tc := range []struct {
+		path, body string
+		want       int
+	}{
+		{"/v1/workflows/wf-1/steps/coupon/retry", `{"timeout_ms":-1}`, http.StatusBadRequest},
+		{"/v1/workflows/wf-1/steps/coupon/retry", `{bad`, http.StatusBadRequest},
+		{"/v1/workflows/wf-1/steps/coupon/retry", `{}{}`, http.StatusBadRequest},
+		{"/v1/workflows/wf-1/steps/coupon/retry", `{}` + strings.Repeat(" ", (64<<10)+1), http.StatusRequestEntityTooLarge},
+		{"/v1/workflows/missing-wf/steps/coupon/retry", "", http.StatusNotFound},
+		{"/v1/workflows/missing-step/steps/coupon/retry", "", http.StatusNotFound},
+		{"/v1/workflows/conflict/steps/coupon/retry", "", http.StatusConflict},
+	} {
+		if rec := serveReq(h, http.MethodPost, tc.path, tc.body); rec.Code != tc.want {
+			t.Fatalf("POST %s (%s) = HTTP %d, want %d", tc.path, tc.body, rec.Code, tc.want)
+		}
+	}
+
+	if rec := serveReq(h, http.MethodGet, "/v1/workflows/wf-1/detail", ""); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"type":"order.coupon"`) ||
+		!strings.Contains(rec.Body.String(), `"version":2`) ||
+		!strings.Contains(rec.Body.String(), `"attempt":1`) ||
+		!strings.Contains(rec.Body.String(), `"max_attempts":1`) {
+		t.Fatalf("enriched detail body = %s", rec.Body.String())
+	}
+
+	if rec := serveReq(h, http.MethodGet, "/", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Workflow Server Console") {
+		t.Fatalf("GET / = (HTTP %d, len=%d)", rec.Code, rec.Body.Len())
+	}
+	if rec := serveReq(h, http.MethodGet, "/assets/app.js", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "DAGView") {
+		t.Fatalf("GET /assets/app.js = HTTP %d", rec.Code)
+	}
+	if rec := serveReq(h, http.MethodPost, "/v1/submit", `{}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown /v1/submit with WebUI = HTTP %d, want 404", rec.Code)
 	}
 }

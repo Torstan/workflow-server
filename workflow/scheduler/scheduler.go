@@ -3,11 +3,14 @@ package scheduler
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +26,8 @@ const (
 	maxWorkflowTypeLen = 64
 	maxTaskTypeLen     = 64
 	maxTaskKeyLen      = 128
+	defaultListLimit   = 20
+	maxListLimit       = 100
 )
 
 type Scheduler struct{ repo *store.Postgres }
@@ -104,6 +109,77 @@ func (s *Scheduler) Detail(ctx context.Context, id string) (workflow.Detail, err
 func (s *Scheduler) Cancel(ctx context.Context, id string) (bool, error) {
 	ok, err := s.repo.CancelWorkflow(ctx, id)
 	return ok, mapNotFound(err)
+}
+
+func (s *Scheduler) List(ctx context.Context, req workflow.ListRequest) (workflow.ListResult, error) {
+	if req.Status != "" {
+		switch req.Status {
+		case workflow.Running, workflow.Succeeded, workflow.Failed, workflow.Cancelled:
+		default:
+			return workflow.ListResult{}, invalidErr("unsupported workflow status filter %q", req.Status)
+		}
+	}
+	if utf8.RuneCountInString(req.Type) > maxWorkflowTypeLen {
+		return workflow.ListResult{}, invalidErr("workflow type filter exceeds %d characters", maxWorkflowTypeLen)
+	}
+	limit := req.Limit
+	if limit == 0 {
+		limit = defaultListLimit
+	}
+	if limit < 0 || limit > maxListLimit {
+		return workflow.ListResult{}, invalidErr("list limit %d out of range 1..%d", req.Limit, maxListLimit)
+	}
+	var cursorAt *time.Time
+	var cursorID string
+	if req.Cursor != "" {
+		at, id, err := decodeListCursor(req.Cursor)
+		if err != nil {
+			return workflow.ListResult{}, invalidErr("invalid list cursor")
+		}
+		cursorAt = &at
+		cursorID = id
+	}
+	items, hasMore, err := s.repo.ListWorkflows(ctx, req.Status, req.Type, cursorAt, cursorID, limit)
+	if err != nil {
+		return workflow.ListResult{}, err
+	}
+	var nextCursor string
+	if hasMore && len(items) > 0 {
+		last := items[len(items)-1]
+		nextCursor = encodeListCursor(last.CreatedAt, last.ID)
+	}
+	return workflow.ListResult{Items: items, NextCursor: nextCursor}, nil
+}
+
+func (s *Scheduler) RetryStep(ctx context.Context, workflowID, stepKey string, req workflow.RetryStepRequest) error {
+	if strings.TrimSpace(stepKey) == "" {
+		return invalidErr("step key is required")
+	}
+	if req.Timeout < 0 {
+		return invalidErr("retry timeout must be >= 0")
+	}
+	return s.repo.RetryFailedStep(ctx, workflowID, stepKey, req.Timeout)
+}
+
+func encodeListCursor(createdAt time.Time, id string) string {
+	raw := strconv.FormatInt(createdAt.UTC().UnixMicro(), 10) + ":" + id
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeListCursor(cursor string) (time.Time, string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	tsPart, id, ok := strings.Cut(string(raw), ":")
+	if !ok || id == "" {
+		return time.Time{}, "", errors.New("malformed cursor")
+	}
+	us, err := strconv.ParseInt(tsPart, 10, 64)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	return time.UnixMicro(us).UTC(), id, nil
 }
 
 func invalidErr(format string, args ...any) error {
